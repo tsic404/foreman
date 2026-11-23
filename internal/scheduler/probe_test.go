@@ -806,3 +806,49 @@ func TestRunStartupProbeCompletedJobDecidesTheWindow(t *testing.T) {
 		t.Fatalf("events = %+v, want one failure carrying the Complete condition", events)
 	}
 }
+
+// TestSweepStaleProbesKeepsAProbeInsideItsOwnWindow pins the sweep's lower
+// bound against the window a probe was actually created with. Every probe Job
+// carries StartupProbeTimeout as its budget — the startup probe and the
+// registration-discovery probe that refreshes the runtime-profile replay both
+// do. A grace derived only from the catalog budget would delete a live probe
+// in the middle of its own window, so the refresh would always fail with
+// "job not found" and the S-3 replay would stay at the startup snapshot.
+func TestSweepStaleProbesKeepsAProbeInsideItsOwnWindow(t *testing.T) {
+	cfg := probeConfig(t)
+	cfg.StartupProbeTimeout = 300 * time.Second
+	cfg.ModelCatalogTimeout = 45 * time.Second
+	cfg.ReconcileInterval = 30 * time.Second
+	p := newProbeFixture(t, cfg)
+
+	// Older than a catalog budget plus both reconciliation rounds (105s), and
+	// still well inside the 300s window its own Job was created with.
+	insideWindow := metav1.NewTime(time.Now().Add(-150 * time.Second))
+	job := batchv1.Job{ObjectMeta: metav1.ObjectMeta{
+		Name: "fm-catalog-startup-live", CreationTimestamp: insideWindow,
+		Labels: map[string]string{registry.LabelRole: registry.RoleCatalogProbe},
+	}}
+	p.jobs.jobs = []batchv1.Job{job}
+	p.jobs.existingJobs = map[string]*batchv1.Job{job.Name: &job}
+
+	if err := p.sched.SweepStaleProbes(t.Context()); err != nil {
+		t.Fatalf("SweepStaleProbes: %v", err)
+	}
+	if p.jobs.deleted("fm-catalog-startup-live") {
+		t.Fatal("the sweep deleted a probe 150s into its own 300s window: the refresh probe can never register, so the S-3 replay never updates")
+	}
+
+	// Past the window plus both reconciliation rounds the remnant is still
+	// swept; the fix must not turn the sweep into a no-op.
+	pastWindow := metav1.NewTime(time.Now().Add(-(cfg.StartupProbeTimeout + 2*cfg.ReconcileInterval + time.Second)))
+	p.jobs.jobs = []batchv1.Job{{ObjectMeta: metav1.ObjectMeta{
+		Name: "fm-catalog-startup-remnant", CreationTimestamp: pastWindow,
+		Labels: map[string]string{registry.LabelRole: registry.RoleCatalogProbe},
+	}}}
+	if err := p.sched.SweepStaleProbes(t.Context()); err != nil {
+		t.Fatalf("SweepStaleProbes: %v", err)
+	}
+	if !p.jobs.deleted("fm-catalog-startup-remnant") {
+		t.Error("a probe past its window plus the reconciliation rounds must still be swept")
+	}
+}

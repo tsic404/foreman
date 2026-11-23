@@ -31,7 +31,8 @@ func completeEnvironmentBinding() EnvironmentBinding {
 		EnvironmentID: "build-a", SlotID: "task-v2-1", RuleID: "rule-1",
 		Endpoint: "build-a.example.test:7443", TLSRef: "ref/build-a",
 		StateRoot: "/srv/rsbx/build-a", EnvironmentGen: "tree-1",
-		Platform: "linux/amd64", AgentBackend: "codex",
+		EnvironmentIdentity: "sha256:tree-1-identity",
+		Platform:            "linux/amd64", AgentBackend: "codex",
 		MulticaVersion: "0.6.1", MulticaDigest: fixedMultica,
 		AgentVersion: "0.167.1", AgentDigest: fixedAgent,
 	}
@@ -142,5 +143,48 @@ func TestFixedAttemptSpecNamesTheAttemptConfigSecret(t *testing.T) {
 	}
 	if spec.Config.FileName != "config.toml" || spec.Config.Revision != 7 {
 		t.Errorf("config = %+v, want the frozen revision/file", spec.Config)
+	}
+}
+
+// TestFixedAttemptSpecCarriesTheRuntimeProfile is the regression for the S-4
+// refusal Verity observed: a claim dispatched under a custom runtime profile
+// carries that profile id, so the Job daemon can declare the same identity
+// instead of only its backend's builtin entry. The builtin dispatch must keep
+// carrying none, because writing a profile id there would make the registration
+// answer for an identity the claim never had.
+func TestFixedAttemptSpecCarriesTheRuntimeProfile(t *testing.T) {
+	entry := fixedRegistryEntry()
+	profileID := "f526fbe5-d841-4157-a2b1-c315a70af56d"
+	entry.RealRuntimeID = "runtime-profile-1"
+	entry.RuntimeIdentity = registry.RuntimeIdentityKey("omp", profileID)
+
+	raw, fixed, err := fixedAttemptSpec(entry, completeEnvironmentBinding(), fixedTestImage, fixedTestProxy, fixedTestBudget)
+	if err != nil || !fixed {
+		t.Fatalf("fixedAttemptSpec = (fixed=%v, err=%v)", fixed, err)
+	}
+	var spec attempt.Binding
+	if err := json.Unmarshal(raw, &spec); err != nil {
+		t.Fatalf("decode the frozen binding: %v", err)
+	}
+	if spec.RuntimeProfileID != profileID {
+		t.Fatalf("frozen runtime profile = %q, want %q", spec.RuntimeProfileID, profileID)
+	}
+	if !spec.ProfileBound() {
+		t.Error("a profile-bound binding did not report ProfileBound")
+	}
+
+	builtin := fixedRegistryEntry()
+	builtin.RealRuntimeID = "runtime-builtin-1"
+	builtin.RuntimeIdentity = registry.RuntimeIdentityKey("omp", "")
+	raw, fixed, err = fixedAttemptSpec(builtin, completeEnvironmentBinding(), fixedTestImage, fixedTestProxy, fixedTestBudget)
+	if err != nil || !fixed {
+		t.Fatalf("builtin fixedAttemptSpec = (fixed=%v, err=%v)", fixed, err)
+	}
+	var builtinSpec attempt.Binding
+	if err := json.Unmarshal(raw, &builtinSpec); err != nil {
+		t.Fatalf("decode the builtin binding: %v", err)
+	}
+	if builtinSpec.RuntimeProfileID != "" || builtinSpec.ProfileBound() {
+		t.Errorf("builtin dispatch carries runtime profile %q", builtinSpec.RuntimeProfileID)
 	}
 }
