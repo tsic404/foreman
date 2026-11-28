@@ -20,7 +20,7 @@ var preflightEntries = []struct {
 	{"recycle.sh", []string{"kubectl"}},
 	{"reset.sh", []string{"kubectl", "curl", "jq"}},
 	{"selfcheck.sh", []string{"kubectl", "curl", "jq", "multica"}},
-	{"wire.sh", []string{"kubectl", "curl", "jq"}},
+	{"wire.sh", []string{"kubectl", "curl", "jq", "base64"}},
 	{"bind-agent.sh", []string{"curl", "jq"}},
 }
 

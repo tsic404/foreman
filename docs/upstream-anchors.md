@@ -16,11 +16,11 @@ on.
 Two anchors, for two different jobs:
 
 - **Protocol facts.** Everything below was read from
-  `github.com/multica-ai/multica@e1fe10d6` — the `v0.11.1` release — and is
+  `github.com/multica-ai/multica@35b54a37` — the `v0.13.0` release — and is
   re-verified against the artifact each round actually runs, not preserved from
   one old release. The round that re-validated this file ran the backend image
-  `ghcr.io/multica-ai/multica-backend@sha256:49db0b3d2b1a711fd92c440fd564c79d85a660f59b834bc6917382c86c1e32f7`
-  (`v0.11.1`), which is the provenance recorded by
+  `ghcr.io/multica-ai/multica-backend@sha256:ff3ce6c2356b4c938f9827a0753df212f36e38c9543dd83d3aabbadc4ee28c9f`
+  (`v0.13.0`), which is the provenance recorded by
   `testinfra/test-multica/README.md` §Version anchor.
 - **Test base and Job CLIs.** They are not pinned either: the test cluster
   deploys the `latest` tags of `multica-backend` and `multica-web` and records
@@ -97,7 +97,7 @@ than one exact match refuses startup as ambiguous rather than picking one.
 Premise: the workspace set a credential can act for is answered by the daemon
 workspace list, the daemon has no configuration that narrows its registration
 scope, and the cross-workspace answers are 404, never 403. Verified against the
-deployed artifact (`multica-ai/multica@e1fe10d6`, `v0.11.1`).
+deployed artifact (`multica-ai/multica@35b54a37`, `v0.13.0`).
 
 | Fact | Anchor |
 |---|---|
@@ -119,13 +119,35 @@ rows come only from Foreman's per-workspace C-1 with the deployment identity.
 Re-verify when upstream changes the daemon route group or the workspace-list
 answer shape (protocol change ⇒ 提案).
 
+
+## Custom runtime profiles and daemon identity (V2-C03, V2-C08)
+
+Premise: a custom runtime profile is a server-side workspace object bound to one
+registered machine. Foreman may declare a runtime with that profile only when
+the profile is enabled in the same workspace and its `daemon_id` is the identity
+the control plane registers with. Verified against the deployed artifact
+(`multica-ai/multica@35b54a37`, `v0.13.0`; backend digest
+`sha256:ff3ce6c2356b4c938f9827a0753df212f36e38c9543dd83d3aabbadc4ee28c9f`).
+
+| Fact | Anchor |
+|---|---|
+| A profile is created with `POST /api/workspaces/{workspaceId}/runtime-profiles` and requires `display_name`, `command_name` and a machine selector; the response carries the server-generated `id`. The CLI form is `multica runtime profile create --runtime-type omp --command-name omp --display-name … --daemon-id …` | `server/cmd/multica/cmd_runtime_profile.go` → `runRuntimeProfileCreate`, `runtimeProfileCreateCmd`; `server/internal/handler/runtime_profile.go` → `(*Handler).CreateRuntimeProfile` |
+| A profile is bound to one machine by `daemon_id`; creation resolves exactly one registered local machine, and a profile owned by another machine is not visible to this daemon. The daemon list route is `GET /api/daemon/workspaces/{workspaceId}/runtime-profiles?daemon_id=…` and returns enabled profiles only. | `server/internal/handler/runtime_profile.go` → `(*Handler).CreateRuntimeProfile`; `server/pkg/db/queries/runtime_profile.sql` → `ListRuntimeProfileMachines`, `ListEnabledRuntimeProfilesForDaemon`; `server/internal/daemon/client.go` → `(*Client).GetRuntimeProfiles` |
+| `POST /api/daemon/register` treats a non-empty `profile_id` as a custom profile. A value that is not a UUID answers `400 invalid profile_id`; a well-formed UUID with no matching profile answers `400 unknown runtime profile`; a disabled profile answers `409`. A profile whose machine binding does not match the request's `daemon_id` is skipped for that row while the rest of the registration continues, not failed as a whole. The stored profile's `runtime_type` supplies the provider. | `server/internal/handler/daemon.go` → `(*Handler).DaemonRegister`, `upsertRuntimeWithProfile`; `server/pkg/db/queries/runtime_profile.sql` → `RuntimeProfileHasDaemonInstance` |
+| The custom runtime row is keyed by `(workspace_id, daemon_id, profile_id)`, and `provider` is an updated column of that row; the daemon identity is the request's `daemon_id`, not the profile's display name. | `server/pkg/db/queries/runtime.sql` → `UpsertAgentRuntimeWithProfile`; `server/internal/handler/daemon.go` → `(*Handler).DaemonRegister` |
+
+**Scope of the premise.** The profile id is opaque and server-generated; a
+display name is not an identity and a fabricated value (such as `qa`) cannot
+stand in for the id. Re-verify when upstream changes the profile create/list
+routes or the daemon registration's profile validation.
+
 ## Multi-source directory and runtime binding (V2-C02, V2-C15, V2-C16)
 
 Premise: the management surface reads a server's workspaces, projects, agents
 and runtimes, and changes one agent's runtime association, using the same
 routes the platform's own console uses — with no Foreman-specific upstream API.
-Verified against the deployed artifact (`multica-ai/multica@e1fe10d6`,
-`v0.11.1`).
+Verified against the deployed artifact (`multica-ai/multica@35b54a37`,
+`v0.13.0`).
 
 | Fact | Anchor |
 |---|---|

@@ -20,7 +20,9 @@
 #   5. rebuild the test objects — writable repository, test agent and failure
 #      agent (both unbound), chat entry; drop the pin and witness a
 #      stopped-instance pin/restore left for the previous instance. The
-#      autopilot is not here: the server refuses an autopilot whose assignee
+#      omp runtime profile is created here too, bound to the control plane's
+#      daemon identity, and its id is recorded as the agent-config profile;
+#      the autopilot is not here: the server refuses an autopilot whose assignee
 #      agent has no runtime, and this entry leaves the runtime list empty on
 #      purpose — ./bind-agent.sh creates it once the agent is bound;
 #   6. model — one writer, one precedence: the deployment-supplied endpoint
@@ -40,10 +42,11 @@
 #      budget).
 #
 # It is idempotent: everything is looked up by name and only created when
-# missing; the provider registration is one Secret applied in place and one
-# file per node, overwritten (and removed unconditionally when the endpoint is
-# absent). The agent stays unbound on purpose — ./bind-agent.sh binds it to the
-# runtime the instance registers.
+# missing; the runtime profile is likewise reused by name, the provider
+# registration is one Secret applied in place and one file per node,
+# overwritten (and removed unconditionally when the endpoint is absent). The
+# agent stays unbound on purpose — ./bind-agent.sh binds it to the runtime the
+# instance registers.
 
 set -eu
 
@@ -70,6 +73,7 @@ done
 # The wipe below only sticks while nothing is registered: a running instance
 # re-registers the runtime row it just lost, and gate ② asserts that list is
 # empty *before* the instance starts.
+snapshot_instance_state
 stop_instance
 
 # --- 2. credentials ----------------------------------------------------------
@@ -286,6 +290,114 @@ ensure_agents() {
 		die "agent $FAULT_AGENT_NAME is missing"
 }
 
+# Upstream creates runtime profiles as server-side objects. Reuse the one with
+# this fixture's display name when the workspace already has it; a rebuilt
+# server starts with none, so the harness creates it against the control plane's
+# daemon identity and returns the server-generated id.
+ensure_runtime_profile() {
+	ws=$(workspace_id)
+	# A failed list is not an empty list: the pipeline's exit status would be
+	# jq's, so capture the response first and judge it separately.
+	profiles=$(wsapi GET "/api/workspaces/$ws/runtime-profiles") ||
+		die "cannot list runtime profiles in workspace $ws"
+	match_count=$(printf '%s' "$profiles" | jq -r --arg name "$RUNTIME_PROFILE_DISPLAY_NAME" \
+		'[.runtime_profiles[] | select(.display_name == $name)] | length') ||
+		die "runtime profile list is not JSON"
+	if [ "$match_count" -gt 1 ]; then
+		die "workspace $ws has $match_count runtime profiles named '$RUNTIME_PROFILE_DISPLAY_NAME' — keep one and rerun"
+	fi
+	if [ "$match_count" -eq 1 ]; then
+		# Reuse only an enabled omp profile bound to this daemon. A disabled or
+		# differently typed same-name object is a conflict, not an absence; a
+		# new create would answer 409 and the wrong id would be refused at
+		# registration.
+		profile_row=$(printf '%s' "$profiles" | jq -c --arg name "$RUNTIME_PROFILE_DISPLAY_NAME" \
+			'[.runtime_profiles[] | select(.display_name == $name)][0]')
+		id=$(printf '%s' "$profile_row" | jq -er '.id') ||
+			die "runtime profile $RUNTIME_PROFILE_DISPLAY_NAME carries no id"
+		bound_daemon=$(printf '%s' "$profile_row" | jq -r '.daemon_id // ""')
+		runtime_type=$(printf '%s' "$profile_row" | jq -r '.runtime_type // ""')
+		command_name=$(printf '%s' "$profile_row" | jq -r '.command_name // ""')
+		is_enabled=$(printf '%s' "$profile_row" | jq -r '.enabled // false')
+		[ "$is_enabled" = true ] ||
+			die "runtime profile $RUNTIME_PROFILE_DISPLAY_NAME ($id) is disabled — enable it or remove it before rerunning"
+		[ "$bound_daemon" = "$FOREMAN_DAEMON_ID" ] ||
+			die "runtime profile $RUNTIME_PROFILE_DISPLAY_NAME ($id) is bound to daemon '$bound_daemon', not '$FOREMAN_DAEMON_ID' — delete it or choose another TEST_MULTICA_RUNTIME_PROFILE_DISPLAY_NAME"
+		[ "$runtime_type" = omp ] ||
+			die "runtime profile $RUNTIME_PROFILE_DISPLAY_NAME ($id) has runtime_type '$runtime_type', not omp — delete it or choose another display name"
+		[ "$command_name" = omp ] ||
+			die "runtime profile $RUNTIME_PROFILE_DISPLAY_NAME ($id) has command_name '$command_name', not omp — delete it or choose another display name"
+		info "runtime profile $RUNTIME_PROFILE_DISPLAY_NAME ($id)"
+		printf '%s' "$id"
+		return 0
+	fi
+	# The server only accepts a daemon_id that selects a registered local
+	# machine. The control plane is stopped during reset, and its rows were just
+	# wiped, so register a throwaway row for its identity first; the profile keeps
+	# the binding after the row is removed.
+	seed=$(jq -nc --arg ws "$ws" --arg daemon "$FOREMAN_DAEMON_ID" \
+		'{workspace_id:$ws,daemon_id:$daemon,legacy_daemon_ids:[],
+		device_name:$daemon,cli_version:"0.13.0",launched_by:"",
+		runtimes:[{name:"profile-seed",type:"omp",version:"18.6.1",
+		status:"online",profile_id:""}],failed_profiles:[]}') ||
+		die "could not encode the profile machine seed"
+	machine=$(api POST /api/daemon/register "$seed" | jq -er '.runtimes[0].id') ||
+		die "profile machine seed registration failed"
+	body=$(jq -nc --arg daemon "$FOREMAN_DAEMON_ID" --arg name "$RUNTIME_PROFILE_DISPLAY_NAME" \
+		'{daemon_id:$daemon,display_name:$name,runtime_type:"omp",command_name:"omp"}') ||
+		die "could not encode the runtime profile body"
+	if ! id=$(wsapi POST "/api/workspaces/$ws/runtime-profiles" "$body" | jq -er .id); then
+		mcli runtime delete "$machine" --cascade >/dev/null 2>&1 || true
+		die "runtime profile creation failed"
+	fi
+	mcli runtime delete "$machine" --cascade >/dev/null ||
+		die "could not remove the profile machine seed $machine"
+	info "created runtime profile $RUNTIME_PROFILE_DISPLAY_NAME ($id) for $FOREMAN_DAEMON_ID"
+	printf '%s' "$id"
+}
+
+# Foreman reads its agent-config revisions from the admin surface, which is
+# only reachable while the instance is running. reset.sh runs with the instance
+# stopped, so it records the server-generated profile id in a fixture; ./wire.sh
+# applies the revision immediately after start and restarts the control plane so
+# startup discovery sees it.
+write_agent_config_fixture() {
+	[ -n "$1" ] || die "runtime profile id is missing"
+	ws=$(workspace_id)
+	mkdir -p "$(dirname "$AGENT_CONFIG_FIXTURE")"
+	tmp=$(mktemp)
+	jq -n --arg server "$ACCESS_URL" --arg ws "$ws" --arg profile "$1" \
+		'{server_url:$server,workspace_id:$ws,profile:$profile}' >"$tmp" &&
+		mv "$tmp" "$AGENT_CONFIG_FIXTURE" ||
+		die "could not write the agent-config fixture $AGENT_CONFIG_FIXTURE"
+	info "agent-config fixture $AGENT_CONFIG_FIXTURE (profile $1; ./wire.sh applies it)"
+}
+
+# Serialize resets for one workspace. Two overlapping resets can both observe
+# no profile, or one can delete the other's temporary seed row; mkdir is the
+# portable atomic operation, and the trap releases the lock on every exit.
+acquire_reset_lock() {
+	ws=$(workspace_id)
+	_reset_lock="${TMPDIR:-/tmp}/foreman-test-reset-$ws.lock"
+	_waited=0
+	while ! mkdir "$_reset_lock" 2>/dev/null; do
+		# A lock left by a killed run is not a live holder: its recorded pid is
+		# gone. Reclaim it instead of blocking the next round forever.
+		_holder=$(cat "$_reset_lock/pid" 2>/dev/null) || _holder=
+		if [ -n "$_holder" ] && ! kill -0 "$_holder" 2>/dev/null; then
+			rm -f "$_reset_lock/pid"
+			rmdir "$_reset_lock" 2>/dev/null || true
+			continue
+		fi
+		_waited=$((_waited + 1))
+		[ "$_waited" -lt 120 ] ||
+			die "another reset holds $_reset_lock — wait for it or remove a stale lock"
+		sleep 1
+	done
+	printf '%s\n' "$$" >"$_reset_lock/pid"
+	trap 'rm -f "$_reset_lock/pid"; rmdir "$_reset_lock" 2>/dev/null || true' EXIT INT TERM HUP
+}
+
 ensure_chat() {
 	[ -n "$agent_id" ] || die "agent $AGENT_NAME is missing"
 	id=$(wsapi GET /api/chat/sessions |
@@ -337,9 +449,13 @@ curl -fsS -m 30 "$SERVER_URL/api/config" >/dev/null ||
 
 ensure_credentials
 ensure_workspace
+acquire_reset_lock
 wipe_rows
 ensure_repo
 ensure_agents
+runtime_profile_id=$(ensure_runtime_profile) ||
+	die "runtime profile is missing"
+write_agent_config_fixture "$runtime_profile_id"
 ensure_chat
 register_model_endpoint
 isolate_fault_agent_model
@@ -347,7 +463,7 @@ isolate_fault_agent_model
 # The environment gate ①②③④⑤, the gate every round opens with. Run here, with
 # the instance under test stopped, ② is the reset-time state this entry sets
 # up; a blocked environment exits 2 through this call.
-"$TEST_MULTICA_DIR/selfcheck.sh"
+TEST_MULTICA_GATE_MODE=reset "$TEST_MULTICA_DIR/selfcheck.sh"
 
 printf '\n'
 printf 'workspace:    %s\n' "$(workspace_id)"
