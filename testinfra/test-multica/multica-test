@@ -11,6 +11,9 @@
 #   * the CLI refuses a non-task token when it finds a daemon task marker
 #     (.multica/daemon_task_context.json, searched upwards from the working
 #     directory), which every task workdir has.
+#   * 0.13.0 also overlays a task's volatile variables from MULTICA_TASK_ENV_FILE
+#     on every invocation; leaving it set resets the token and config root the
+#     wrapper just cleared to the host task's values.
 #
 # This wrapper clears both and then execs the CLI. Use it for everything the
 # acceptance side runs against the test cluster.
@@ -38,4 +41,6 @@ exec env \
 	-u MULTICA_DAEMON_PORT \
 	-u MULTICA_AGENT_NAME \
 	-u MULTICA_TASK_CONFIG_ROOT \
+	-u MULTICA_TASK_ENV_FILE \
+	-u MULTICA_TASK_SLOT \
 	multica --profile "${TEST_MULTICA_PROFILE:-test-multica}" "$@"

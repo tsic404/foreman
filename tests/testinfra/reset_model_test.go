@@ -26,6 +26,7 @@ const (
 	resetChatTitle   = "foreman-test-chat"
 	resetRepoURL     = "https://github.com/tsic404/foreman"
 	resetServerURL   = "http://server.test.local:8080"
+	resetProfileID   = "33333333-3333-4333-8333-333333333333"
 	resetNamespace   = "multica-test"
 	resetInstanceNS  = "foreman"
 	resetModelDeploy = "test-multica-ollama"
@@ -140,6 +141,16 @@ case "$method $path" in
 "GET api/chat/sessions")
 	printf '[{"id":"chat-1","title":"%s"}]' "$STUB_CHAT_TITLE"
 	;;
+"GET api/workspaces/$STUB_WORKSPACE_ID/runtime-profiles")
+	if [ -n "${STUB_PROFILES_READ_ERROR:-}" ]; then
+		printf '%s\n' "$STUB_PROFILES_READ_ERROR" >&2
+		exit 1
+	fi
+	cat "$STUB_PROFILES"
+	;;
+"POST api/workspaces/$STUB_WORKSPACE_ID/runtime-profiles")
+	printf '{"id":"%s"}' "$STUB_PROFILE_ID"
+	;;
 "POST api/agents")
 	# One more agent row, keyed by the name the entry asked for.
 	printf '{"id":"agent-%s"}' "$(printf '%s' "$body" | jq -r .name)"
@@ -158,6 +169,157 @@ case "$method $path" in
 	;;
 esac
 `
+
+type agentConfigFixture struct {
+	ServerURL   string `json:"server_url"`
+	WorkspaceID string `json:"workspace_id"`
+	Profile     string `json:"profile"`
+}
+
+func readAgentConfigFixture(t *testing.T, path string) agentConfigFixture {
+	t.Helper()
+	body, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read agent-config fixture %s: %v", path, err)
+	}
+	var fixture agentConfigFixture
+	if err := json.Unmarshal(body, &fixture); err != nil {
+		t.Fatalf("agent-config fixture is not JSON: %v\n%s", err, body)
+	}
+	return fixture
+}
+
+// TestResetCreatesAndRegistersTheRuntimeProfile judges the fixture's answer to
+// the upstream profile gate: reset.sh must create the omp profile bound to the
+// control plane's daemon and register the server-generated id as the
+// agent-config profile. A fabricated `qa` value would make the declaration
+// registration fail with `400 invalid profile_id`.
+func TestResetCreatesAndRegistersTheRuntimeProfile(t *testing.T) {
+	run := runReset(t, resetOptions{})
+	if run.err != nil {
+		t.Fatalf("reset.sh did not finish: %v\n--- stderr ---\n%s\n--- calls ---\n%v", run.err, run.stderr, run.calls)
+	}
+	creates := run.requests("POST", "/api/workspaces/"+resetWorkspaceID+"/runtime-profiles")
+	if len(creates) != 1 {
+		t.Fatalf("reset.sh sent %d profile creates, want 1", len(creates))
+	}
+	var profile struct {
+		DaemonID    string `json:"daemon_id"`
+		DisplayName string `json:"display_name"`
+		RuntimeType string `json:"runtime_type"`
+		CommandName string `json:"command_name"`
+	}
+	decodeResetBody(t, creates[0], &profile)
+	if profile.DaemonID != "foreman-test-multica" || profile.RuntimeType != "omp" || profile.CommandName != "omp" {
+		t.Errorf("profile create = %+v, want the control plane's omp profile", profile)
+	}
+	if profile.DisplayName == "" {
+		t.Error("profile create carries no display_name")
+	}
+	fixture := readAgentConfigFixture(t, run.fixture)
+	if fixture.Profile != resetProfileID {
+		t.Errorf("agent-config profile = %q, want the created profile id %q", fixture.Profile, resetProfileID)
+	}
+	if fixture.ServerURL != "http://test-multica-server."+resetNamespace+".svc:8080" {
+		t.Errorf("agent-config server_url = %q, want the access point", fixture.ServerURL)
+	}
+	if fixture.WorkspaceID != resetWorkspaceID {
+		t.Errorf("agent-config workspace_id = %q, want %q", fixture.WorkspaceID, resetWorkspaceID)
+	}
+	if want := "agent-config fixture"; !strings.Contains(run.stderr, want) {
+		t.Errorf("reset.sh does not report the agent-config fixture\n--- stderr ---\n%s", run.stderr)
+	}
+	if want := "runtime delete seed-runtime --cascade"; !strings.Contains(run.mcli, want) {
+		t.Errorf("reset.sh did not remove the profile machine seed (%q)\n--- mcli calls ---\n%s", want, run.mcli)
+	}
+}
+
+// TestResetReusesAnExistingRuntimeProfile is the idempotence case: a second
+// round must not create another server-side profile, and the registration must
+// still carry the id the server already owns.
+func TestResetReusesAnExistingRuntimeProfile(t *testing.T) {
+	run := runReset(t, resetOptions{existingProfiles: `{"runtime_profiles":[{"id":"` + resetProfileID + `","display_name":"Foreman test omp","daemon_id":"foreman-test-multica","runtime_type":"omp","command_name":"omp","enabled":true}]}`})
+	if run.err != nil {
+		t.Fatalf("reset.sh did not finish: %v\n--- stderr ---\n%s", run.err, run.stderr)
+	}
+	if creates := run.requests("POST", "/api/workspaces/"+resetWorkspaceID+"/runtime-profiles"); len(creates) != 0 {
+		t.Fatalf("reset.sh created %d duplicate profiles on an existing fixture", len(creates))
+	}
+	fixture := readAgentConfigFixture(t, run.fixture)
+	if fixture.Profile != resetProfileID {
+		t.Errorf("agent-config profile = %q, want the existing profile id %q", fixture.Profile, resetProfileID)
+	}
+}
+
+// TestResetRejectsAProfileBoundToAnotherDaemon guards the reuse path: a profile
+// carrying the fixture's display name but bound to a different machine is not
+// usable by the control plane, so the round must stop with that binding named
+// rather than register an id the daemon cannot reach.
+func TestResetRejectsAProfileBoundToAnotherDaemon(t *testing.T) {
+	run := runReset(t, resetOptions{existingProfiles: `{"runtime_profiles":[{"id":"` + resetProfileID + `","display_name":"Foreman test omp","daemon_id":"some-other-machine","runtime_type":"omp","command_name":"omp","enabled":true}]}`})
+	if run.err == nil {
+		t.Fatalf("reset.sh accepted a profile bound to another machine\n--- stderr ---\n%s", run.stderr)
+	}
+	if !strings.Contains(run.stderr, "some-other-machine") {
+		t.Errorf("reset.sh does not name the conflicting binding\n--- stderr ---\n%s", run.stderr)
+	}
+}
+
+// TestResetRefusesAProfileItCannotSafelyReuse covers the three conditions the
+// old lookup collapsed into "absent": a disabled object, a same-name profile
+// of another runtime type, and a failed list request. Each must stop before a
+// seed row or a profile create is written; a new create on a same-name object
+// would be a 409, and the wrong id would poison the agent-config fixture.
+func TestResetRefusesAProfileItCannotSafelyReuse(t *testing.T) {
+	for _, tc := range []struct {
+		name, profiles, readError, want string
+	}{
+		{
+			name:     "disabled",
+			profiles: `{"runtime_profiles":[{"id":"` + resetProfileID + `","display_name":"Foreman test omp","daemon_id":"foreman-test-multica","runtime_type":"omp","command_name":"omp","enabled":false}]}`,
+			want:     "is disabled",
+		},
+		{
+			name:     "wrong runtime type",
+			profiles: `{"runtime_profiles":[{"id":"` + resetProfileID + `","display_name":"Foreman test omp","daemon_id":"foreman-test-multica","runtime_type":"codex","command_name":"omp","enabled":true}]}`,
+			want:     "runtime_type 'codex', not omp",
+		},
+		{
+			name:     "wrong command",
+			profiles: `{"runtime_profiles":[{"id":"` + resetProfileID + `","display_name":"Foreman test omp","daemon_id":"foreman-test-multica","runtime_type":"omp","command_name":"codex","enabled":true}]}`,
+			want:     "command_name 'codex', not omp",
+		},
+		{
+			name:      "lookup failed",
+			readError: "Unable to connect to the server: net/http: TLS handshake timeout",
+			want:      "cannot list runtime profiles",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			run := runReset(t, resetOptions{
+				existingProfiles: tc.profiles,
+				profileReadError: tc.readError,
+			})
+			if run.err == nil {
+				t.Fatalf("reset.sh accepted the profile state\n--- stderr ---\n%s", run.stderr)
+			}
+			if !strings.Contains(run.stderr, tc.want) {
+				t.Errorf("reset.sh does not report %q\n--- stderr ---\n%s", tc.want, run.stderr)
+			}
+			if creates := run.requests("POST", "/api/workspaces/"+resetWorkspaceID+"/runtime-profiles"); len(creates) != 0 {
+				t.Errorf("reset.sh created %d profiles after the conflict (%v)", len(creates), creates)
+			}
+			for _, seed := range run.requests("POST", "/api/daemon/register") {
+				if strings.Contains(seed.body, "profile-seed") {
+					t.Errorf("reset.sh registered a profile seed after the conflict (%v)", seed.body)
+				}
+			}
+			if _, err := os.Stat(run.fixture); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("reset.sh wrote an agent-config fixture after the conflict (stat err = %v)", err)
+			}
+		})
+	}
+}
 
 // TestResetPinsTheServedModelTagAndTheBackendAddress judges the agent writes
 // reset.sh sends when no endpoint is configured. A selector that drops the
@@ -377,6 +539,11 @@ type resetOptions struct {
 	// agents, when set, is the agent list GET /api/agents answers; empty means
 	// the test agent alone, which is the state a first round sees.
 	agents string
+	// existingProfiles, when set, is the runtime-profile list the server
+	// answers; empty means the rebuilt server starts with no profile.
+	existingProfiles string
+	// profileReadError, when set, makes the runtime-profile list request fail.
+	profileReadError string
 	// extraEnv, when set, overrides one more variable for the run — the way a
 	// test states a configuration the round itself does not own.
 	extraEnv map[string]string
@@ -391,15 +558,21 @@ type resetCall struct {
 type resetRun struct {
 	calls   []resetCall
 	kubectl string
+	mcli    string
 	stderr  string
+	fixture string
 	err     error
 }
 
 // requests is every recorded call with the given method and path.
 func (r resetRun) requests(method, path string) []resetCall {
+	return r.requestsMatching(method, func(callPath string) bool { return callPath == path })
+}
+
+func (r resetRun) requestsMatching(method string, match func(string) bool) []resetCall {
 	matched := []resetCall{}
 	for _, call := range r.calls {
-		if call.method == method && call.path == path {
+		if call.method == method && match(call.path) {
 			matched = append(matched, call)
 		}
 	}
@@ -433,6 +606,7 @@ func runResetAt(t *testing.T, dir string, opts resetOptions) resetRun {
 	homeDir := filepath.Join(dir, "home")
 	stateDir := filepath.Join(dir, "state")
 	profileConfig := filepath.Join(homeDir, ".multica", "profiles", "test-multica", "config.json")
+	agentConfigFixture := filepath.Join(homeDir, ".foreman-test-agent-config.json")
 	for _, d := range []string{binDir, entryDir, stateDir, filepath.Dir(profileConfig)} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			t.Fatalf("create %s: %v", d, err)
@@ -472,6 +646,14 @@ func runResetAt(t *testing.T, dir string, opts resetOptions) resetRun {
 	if err := os.WriteFile(agentsPath, []byte(agents), 0o644); err != nil {
 		t.Fatalf("seed the agent list: %v", err)
 	}
+	profiles := opts.existingProfiles
+	if profiles == "" {
+		profiles = `{"runtime_profiles":[]}`
+	}
+	profilesPath := filepath.Join(dir, "profiles.json")
+	if err := os.WriteFile(profilesPath, []byte(profiles), 0o644); err != nil {
+		t.Fatalf("seed the runtime profile list: %v", err)
+	}
 	callsPath := filepath.Join(dir, "curl.calls")
 	cmd := exec.Command("sh", filepath.Join(entryDir, "reset.sh"))
 	cmd.Dir = dir
@@ -495,19 +677,26 @@ func runResetAt(t *testing.T, dir string, opts resetOptions) resetRun {
 			"STUB_WORKSPACE_ID":        resetWorkspaceID,
 			"STUB_REPO_URL":            resetRepoURL,
 			"STUB_CHAT_TITLE":          resetChatTitle,
+			"STUB_PROFILES":            profilesPath,
+			"STUB_PROFILES_READ_ERROR": opts.profileReadError,
+			"STUB_PROFILE_ID":          resetProfileID,
 			// The scripts' own defaults are restated so an exported
 			// TEST_MULTICA_* on the host cannot decide what this test reads.
-			"TEST_MULTICA_PROFILE":         "test-multica",
-			"TEST_MULTICA_SERVER_URL":      resetServerURL,
-			"TEST_MULTICA_NS":              resetNamespace,
-			"TEST_MULTICA_MODEL_DEPLOY":    resetModelDeploy,
-			"TEST_MULTICA_INSTANCE_NS":     resetInstanceNS,
-			"TEST_MULTICA_INSTANCE":        "foreman",
-			"TEST_MULTICA_AGENT":           resetAgentName,
-			"TEST_MULTICA_CHAT":            resetChatTitle,
-			"TEST_MULTICA_REPO":            resetRepoURL,
-			"TEST_MULTICA_ENTRY_URL":       "http://entry.test.local:30300",
-			"TEST_MULTICA_SCRIPTED_DEPLOY": "test-multica-scripted",
+			"TEST_MULTICA_PROFILE":                      "test-multica",
+			"TEST_MULTICA_SERVER_URL":                   resetServerURL,
+			"TEST_MULTICA_NS":                           resetNamespace,
+			"TEST_MULTICA_MODEL_DEPLOY":                 resetModelDeploy,
+			"TEST_MULTICA_INSTANCE_NS":                  resetInstanceNS,
+			"TEST_MULTICA_INSTANCE":                     "foreman",
+			"TEST_MULTICA_INSTANCE_SECRET":              "foreman-secret",
+			"TEST_MULTICA_AGENT":                        resetAgentName,
+			"TEST_MULTICA_CHAT":                         resetChatTitle,
+			"TEST_MULTICA_REPO":                         resetRepoURL,
+			"TEST_MULTICA_ENTRY_URL":                    "http://entry.test.local:30300",
+			"TEST_MULTICA_AGENT_CONFIG_FIXTURE":         agentConfigFixture,
+			"TEST_MULTICA_FOREMAN_DAEMON_ID":            "foreman-test-multica",
+			"TEST_MULTICA_RUNTIME_PROFILE_DISPLAY_NAME": "Foreman test omp",
+			"TEST_MULTICA_SCRIPTED_DEPLOY":              "test-multica-scripted",
 			// The local source is a setting too; empty means the default. An
 			// exported override on the host must not decide which source the
 			// test judges.
@@ -535,11 +724,14 @@ func runResetAt(t *testing.T, dir string, opts resetOptions) resetRun {
 	)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
-	run := resetRun{err: cmd.Run()}
+	run := resetRun{err: cmd.Run(), fixture: agentConfigFixture}
 	run.stderr = stderr.String()
 	run.calls = parseResetCalls(t, callsPath)
 	if body, err := os.ReadFile(filepath.Join(dir, "kubectl.calls")); err == nil {
 		run.kubectl = string(body)
+	}
+	if body, err := os.ReadFile(filepath.Join(stateDir, "mcli.calls")); err == nil {
+		run.mcli = string(body)
 	}
 	return run
 }
@@ -580,6 +772,28 @@ func writeResetWitness(t *testing.T) string {
 		t.Fatalf("write the pending witness: %v", err)
 	}
 	return witness
+}
+
+// TestResetReclaimsALockLeftByADeadRun: a reset that was killed leaves its
+// lock directory behind. The next round must recognise the recorded pid is
+// gone and take the lock instead of waiting out the timeout forever.
+func TestResetReclaimsALockLeftByADeadRun(t *testing.T) {
+	dir := t.TempDir()
+	lock := filepath.Join(dir, "foreman-test-reset-"+resetWorkspaceID+".lock")
+	if err := os.MkdirAll(lock, 0o700); err != nil {
+		t.Fatalf("plant the stale lock: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(lock, "pid"), []byte("4194304\n"), 0o600); err != nil {
+		t.Fatalf("write the stale holder pid: %v", err)
+	}
+
+	run := runResetAt(t, dir, resetOptions{})
+	if run.err != nil {
+		t.Fatalf("reset.sh did not finish past a stale lock: %v\n--- stderr ---\n%s", run.err, run.stderr)
+	}
+	if _, err := os.Stat(lock); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("reset.sh left the stale lock behind (stat err = %v)", err)
+	}
 }
 
 // TestResetDropsAStalePinWitness: a witness left by an earlier round makes the

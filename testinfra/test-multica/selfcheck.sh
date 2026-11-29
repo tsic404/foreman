@@ -5,9 +5,11 @@
 #
 #   ① the instance under test points at the test access point (never
 #      the production address);
-#   ② the runtime list is empty — the reset-time state, asserted *before* the
-#      instance starts (the AC-01 premise; once it runs the assertion becomes
-#      "exactly one provider=omp runtime", judged by TC-tech-protocol-01);
+#   ② the runtime list is the pre-start state, asserted *before* the instance
+#      starts (the AC-01 premise; once it runs the assertion becomes "exactly
+#      one provider=omp runtime", judged by TC-tech-protocol-01). A cold round
+#      requires an empty list; a rerun in the same environment may carry only
+#      the one row this fixture left, never another daemon's or a second one;
 #   ③ the running server is one artifact: `/api/config`'s `server_version` and
 #      the version the backend image's own binary reports agree, and the pod's
 #      digest is printed as the round's identity. There is no fixed version to
@@ -61,18 +63,27 @@ url=$(instance_env MULTICA_SERVER_URL) ||
 	blocked "① MULTICA_SERVER_URL is '$url', the access point is '$ACCESS_URL' — run ./wire.sh (the production address must never be wired into the test instance)"
 info "① ok: $INSTANCE_NS/$INSTANCE → $url"
 
-# --- ② the runtime list is empty (the reset-time, pre-start state) -----------
+# --- ② the runtime list is the pre-start state -------------------------------
 
 [ -r "$PROFILE_CONFIG" ] || blocked "② no CLI profile at $PROFILE_CONFIG — run ./reset.sh first"
 runtimes=$(mcli runtime list --output json) || blocked "② the runtime list is unreadable on $SERVER_URL"
 # Fail-closed on purpose: a malformed answer (a warning line mixed into the
-# JSON, an HTML error page, a non-array) is not an empty runtime list — and the
-# design's own form, `jq -e 'length == 0'`, is the same shape.
-printf '%s' "$runtimes" | jq -e 'type == "array" and length == 0' >/dev/null || {
+# JSON, an HTML error page, a non-array) is not a runtime list — and the
+# design's own form, `jq -e 'length == 0'`, is the same shape. A cold round
+# asserts the empty list; a rerun in the same environment may carry exactly the
+# one row this fixture left behind, never anyone else's and never two.
+if assert_runtime_gate "$runtimes"; then
+	:
+else
 	printf '%s\n' "$runtimes" >&2
-	blocked "② the runtime list is not empty, or is not a runtime array — the instance under test must be stopped and the rows wiped before it starts"
-}
-info "② ok: the runtime list is empty"
+	blocked "② the runtime list is not a runtime array, or carries a row this fixture does not own — stop the instance, wipe the rows, or reset the environment before it starts"
+fi
+rows=$(printf '%s' "$runtimes" | jq 'length')
+if [ "$rows" -eq 0 ]; then
+	info "② ok: the runtime list is empty"
+else
+	info "② ok: the runtime list carries this fixture's one prior row (rerun in the same environment)"
+fi
 
 # --- ③ the running artifact, in two stages -----------------------------------
 

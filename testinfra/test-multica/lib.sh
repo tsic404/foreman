@@ -40,6 +40,28 @@ WORKSPACE_NAME=${TEST_MULTICA_WORKSPACE_NAME:-Foreman Test}
 WORKSPACE_SLUG=${TEST_MULTICA_WORKSPACE_SLUG:-foreman-test}
 ACCOUNT_EMAIL=${TEST_MULTICA_EMAIL:-acceptance@test.local}
 AGENT_NAME=${TEST_MULTICA_AGENT:-foreman-test-agent}
+
+# The control plane's daemon identity when it registers a runtime. Upstream
+# binds a custom runtime profile to one machine; a profile owned by the harness
+# host would be invisible to this daemon and the registration would be refused.
+FOREMAN_DAEMON_ID=${TEST_MULTICA_FOREMAN_DAEMON_ID:-foreman-test-multica}
+RUNTIME_PROFILE_DISPLAY_NAME=${TEST_MULTICA_RUNTIME_PROFILE_DISPLAY_NAME:-Foreman test omp}
+
+# The admin surface is a separate, token-protected port on the instance under
+# test; it is the only place Foreman accepts an agent-config revision. The
+# harness reaches it through a short-lived port-forward, so no credential is
+# baked into the scripts.
+FOREMAN_OPS_PORT=${TEST_MULTICA_FOREMAN_OPS_PORT:-18081}
+FOREMAN_OPS_URL=http://127.0.0.1:$FOREMAN_OPS_PORT
+# reset.sh creates the runtime profile and records this fixture; wire.sh applies
+# it to the admin surface once the instance is running.
+AGENT_CONFIG_FIXTURE=${TEST_MULTICA_AGENT_CONFIG_FIXTURE:-$HOME/.foreman-test-agent-config.json}
+# Source, release and Agent-config revision facts live on the instance Pod's
+# emptyDir. Both reset.sh and wire.sh scale the Deployment to zero, so the
+# facts must be saved before that scale-down and restored before the process
+# reads them again. The file is private: the release state names artifact URLs
+# and the source registry names credential references.
+STATE_SNAPSHOT=${TEST_MULTICA_STATE_SNAPSHOT:-$HOME/.foreman-test-state.tar}
 # The failure agent: the same runtime as the test agent, carrying a model
 # selector no round can resolve, so every task dispatched to it ends in a
 # failed terminal. It is the fixture's deterministic way to build the failure
@@ -201,6 +223,649 @@ need() {
 # directly.
 mcli() {
 	"$MULTICA_TEST_CLI" "$@"
+}
+
+# canonical_url is the catalog's comparison form: one spelling per upstream.
+canonical_url() {
+	printf '%s' "$1" | sed 's:/*$::'
+}
+
+# instance_selector emits the Deployment's pod selector as a label query. Read
+# the JSON document rather than the JSONPath map: client-go renders a map as Go
+# text, while the JSON form is stable.
+instance_selector() {
+	kubectl -n "$INSTANCE_NS" get deploy "$INSTANCE" -o json |
+		jq -er '.spec.selector.matchLabels | to_entries |
+			map("\(.key)=\(.value)") | join(",")'
+}
+
+# snapshot_instance_state saves the instance's emptyDir facts before a
+# scale-down destroys them. The pod is the only carrier: /var/lib/foreman is an
+# emptyDir, not a PVC. A missing snapshot is not an error on a first round; a
+# read that fails while a pod exists is.
+#
+# Ownership is decided per file, not for the archive as a whole. Every saved
+# fact is tied to the source that created it: the catalog carries source URLs,
+# and the other files carry the registered source's id (`server_id` in the
+# release registry, `source_id` in the agent-config/discovery records). A file
+# whose registered source is absent from this target's catalog is not saved at
+# all. The manifest records the full digest list of what was published, so a
+# restore can prove the exact bytes it is about to unpack belong to this domain
+# instead of trusting a filtered catalog or a sidecar label.
+snapshot_instance_state() {
+	[ -n "${STATE_SNAPSHOT:-}" ] || return 0
+	instance_object_present deploy "$INSTANCE" || return 0
+	selector=$(instance_selector) ||
+		die "cannot read the selector of $INSTANCE_NS/$INSTANCE"
+	pods=$(kubectl -n "$INSTANCE_NS" get pod -l "$selector" -o name) ||
+		die "cannot list the pods of $INSTANCE_NS/$INSTANCE"
+	[ -n "$pods" ] || return 0
+	pod=$(printf '%s\n' "$pods" | head -n 1)
+	# A pod exists, so this attempt is the authority on what the state is now.
+	# Whatever sits at the shared snapshot path describes a previous attempt —
+	# possibly another target's facts from before a rebind — and must not
+	# survive a round that takes no new snapshot (no files, or no source for
+	# this target). Clearing it here, after discovery, keeps the stopped-instance
+	# case above (no pod, nothing to say) untouched.
+	rm -f "$STATE_SNAPSHOT" "$STATE_SNAPSHOT.meta" ||
+		die "cannot clear the previous instance state snapshot $STATE_SNAPSHOT"
+	# A missing file is a legal state; a failed exec (an unreachable pod or
+	# missing state root) is a read failure. Report what exists instead of
+	# letting the last `[ -e ]` decide the whole command's status.
+	files=$(kubectl -n "$INSTANCE_NS" exec "$pod" -- sh -c '
+		cd /var/lib/foreman || exit 1
+		for f in catalog-sources.json cli-releases.json agent-configs.json discovery.json cli-cache; do
+			if [ -e "$f" ]; then printf "%s\n" "$f"; fi
+		done
+		exit 0
+	') || die "cannot list the state files in $pod"
+	[ -n "$files" ] || return 0
+	_snap_work=$(mktemp -d) ||
+		die "cannot create a snapshot publishing directory"
+	_snap_tmp=$_snap_work/state.tar
+	_snap_root=$_snap_work/state
+	mkdir -p "$_snap_root" ||
+		die "cannot create the snapshot staging directory"
+	# shellcheck disable=SC2086
+	kubectl -n "$INSTANCE_NS" exec "$pod" -- tar -C /var/lib/foreman -cf - $files >"$_snap_tmp" ||
+		die "cannot snapshot the instance state from $pod"
+	tar -C "$_snap_root" -xf "$_snap_tmp" ||
+		die "cannot unpack the instance state snapshot from $pod"
+	# The catalog is the source-of-truth for this round's target. Keep only its
+	# own entry; a rebind from A to B must not carry A's credential or releases
+	# into B under B's label.
+	target=$(canonical_url "$ACCESS_URL")
+	if printf '%s\n' "$files" | grep -qx catalog-sources.json; then
+		registry=$_snap_root/catalog-sources.json
+		jq -c --arg url "$target" \
+			'[.[] | select(((.url // .URL // "") | rtrimstr("/")) == $url)]' \
+			"$registry" >"$_snap_work/catalog.filtered" ||
+			die "cannot parse the source registry from $pod"
+		mv "$_snap_work/catalog.filtered" "$registry" ||
+			die "cannot filter the source registry from $pod"
+	fi
+	# A retained catalog is required: without one there is no local fact by
+	# which to prove the rest of the files belong to this target.
+	if ! printf '%s\n' "$files" | grep -qx catalog-sources.json ||
+		[ "$(jq 'length' "$_snap_root/catalog-sources.json" 2>/dev/null || printf 0)" = 0 ]; then
+		rm -rf "$_snap_work"
+		info "the instance state has no source for $ACCESS_URL — nothing to snapshot"
+		return 0
+	fi
+	# Drop every other fact whose own source id is not the target's. A file
+	# that carries no source id (the CLI cache) is a directory keyed by source
+	# id; prune its foreign entries too. Files with no recognizable owner would
+	# otherwise be another domain's bytes wearing this target's catalog.
+	owner_ids=$(jq -c '[.[] | (.ID // .id // .server_id // "")]' "$_snap_root/catalog-sources.json") ||
+		die "cannot read the retained source identity"
+	if [ "$owner_ids" = '[""]' ]; then
+		rm -rf "$_snap_work"
+		die "the retained source has no id — cannot attribute the saved state"
+	fi
+	for _f in $files; do
+		case $_f in
+		catalog-sources.json) continue ;;
+		esac
+		path=$_snap_root/$_f
+		[ -e "$path" ] || continue
+		case $_f in
+		cli-cache)
+			# The cache layout is `<root>/<sha256(source id)>/<digest>`, so the
+			# domain directory is derived from the retained source's id rather
+			# than named after it. Keep only that tree.
+			_cache_work=$_snap_work/cache
+			mkdir -p "$_cache_work" || die "cannot stage the CLI cache"
+			kept=false
+			for _owner in $(printf '%s' "$owner_ids" | jq -r '.[]'); do
+				_cache_key=$(printf '%s' "$_owner" | sha256sum | cut -d' ' -f1)
+				if [ -e "$path/$_cache_key" ]; then
+					cp -R "$path/$_cache_key" "$_cache_work/" ||
+						die "cannot retain the source's CLI cache"
+					kept=true
+				fi
+			done
+			rm -rf "$path"
+			if [ "$kept" = true ]; then
+				mv "$_cache_work" "$path" || die "cannot publish the filtered CLI cache"
+			fi
+			;;
+		*)
+			# Walk every object, not just the top level: the registries nest
+			# their records (`revisions[].scope.server_id`,
+			# `definitions[].server_id`). Keep the file only if every source
+			# identifier anywhere in it names the retained source.
+			if ! jq -e --argjson owners "$owner_ids" '
+				[.. | objects |
+					(.source_id // .server_id // .sourceId // .serverId // empty)] as $ids |
+				all($ids[]; . as $sid | ($owners | index($sid)) != null)
+			' "$path" >/dev/null 2>&1; then
+				rm -f "$path" || die "cannot drop a foreign state file $_f"
+			fi
+			;;
+		esac
+	done
+	_snap_files=
+	for _f in $files; do
+		if [ -e "$_snap_root/$_f" ]; then
+			_snap_files="$_snap_files $_f"
+		fi
+	done
+	# shellcheck disable=SC2086
+	tar -C "$_snap_root" -cf "$_snap_tmp" $_snap_files ||
+		die "cannot repack the allowed instance state"
+	# The manifest is the byte-level identity of the published archive. Restore
+	# compares these digests to the archive it is about to unpack, so a swapped
+	# archive with the same source URL cannot pass the sidecar check.
+	# Digest every regular file, including a cli-cache tree: sha256sum refuses
+	# a directory, and the manifest must describe the whole published archive.
+	_digests=$(cd "$_snap_root" &&
+		find . -type f -exec sha256sum {} + | sed 's#  \./#  #' | sort -k2) ||
+		die "cannot digest the allowed instance state"
+	printf '%s\n' "$_digests" >"$_snap_work/digests" ||
+		die "cannot write the state digest list"
+	jq -nc --arg ns "$INSTANCE_NS" --arg instance "$INSTANCE" \
+		--arg url "$target" --argjson owners "$owner_ids" \
+		--rawfile digests "$_snap_work/digests" \
+		'{namespace:$ns,instance:$instance,access_url:$url,source_ids:$owners,digests:$digests}' \
+		>"$_snap_work/state.tar.meta" ||
+		die "cannot write the instance state snapshot sidecar"
+	mv "$_snap_tmp" "$STATE_SNAPSHOT" || die "cannot publish $STATE_SNAPSHOT"
+	mv "$_snap_work/state.tar.meta" "$STATE_SNAPSHOT.meta" ||
+		die "cannot publish $STATE_SNAPSHOT.meta"
+	rm -rf "$_snap_work"
+	chmod 600 "$STATE_SNAPSHOT" "$STATE_SNAPSHOT.meta" 2>/dev/null || true
+	info "saved instance state to $STATE_SNAPSHOT"
+}
+
+# restore_instance_state verifies the whole archive against the manifest before
+# a single byte is handed to the Pod. The digests bind the exact bytes that were
+# published; the catalog must name only this target, and every other JSON fact
+# must either be unowned or carry one of the retained source ids. A foreign
+# entry, a re-labelled archive from another domain, or an interrupted publish
+# whose manifest does not match the bytes is rejected before any unpack.
+restore_instance_state() {
+	[ -n "${STATE_SNAPSHOT:-}" ] && [ -s "$STATE_SNAPSHOT" ] || return 0
+	[ -r "$STATE_SNAPSHOT.meta" ] ||
+		die "snapshot $STATE_SNAPSHOT has no manifest — rerun ./reset.sh to take a fresh one for this test domain"
+	meta_ns=$(jq -r '.namespace // ""' "$STATE_SNAPSHOT.meta") ||
+		die "snapshot manifest $STATE_SNAPSHOT.meta is not JSON"
+	meta_instance=$(jq -r '.instance // ""' "$STATE_SNAPSHOT.meta") ||
+		die "snapshot manifest $STATE_SNAPSHOT.meta is not JSON"
+	[ "$meta_ns" = "$INSTANCE_NS" ] && [ "$meta_instance" = "$INSTANCE" ] ||
+		die "snapshot $STATE_SNAPSHOT belongs to $meta_ns/$meta_instance, not $INSTANCE_NS/$INSTANCE — rerun ./reset.sh"
+	target=$(canonical_url "$ACCESS_URL")
+	_snap_work=$(mktemp -d) || die "cannot inspect the snapshot $STATE_SNAPSHOT"
+	meta_url=$(jq -r '.access_url // ""' "$STATE_SNAPSHOT.meta") ||
+		die "snapshot manifest $STATE_SNAPSHOT.meta is not JSON"
+	[ "$meta_url" = "$target" ] ||
+		die "snapshot $STATE_SNAPSHOT belongs to $meta_url, not $ACCESS_URL — rerun ./reset.sh against this target"
+	meta_owners=$(jq -c '.source_ids // []' "$STATE_SNAPSHOT.meta") ||
+		die "snapshot manifest $STATE_SNAPSHOT.meta has no source ids"
+	[ "$meta_owners" != "[]" ] ||
+		die "snapshot manifest $STATE_SNAPSHOT.meta carries no source identity"
+	# Unpack into a private directory first: nothing reaches the Pod until the
+	# digests and per-entry ownership have been checked.
+	tar -C "$_snap_work" -xf "$STATE_SNAPSHOT" ||
+		die "cannot unpack the snapshot $STATE_SNAPSHOT for inspection"
+	_actual=$(cd "$_snap_work" && find . -type f ! -name 'state.tar.meta' -exec sha256sum {} + |
+		sed 's#  \./#  #' | sort -k2) ||
+		die "cannot digest the snapshot $STATE_SNAPSHOT"
+	_expected=$(jq -r '.digests // ""' "$STATE_SNAPSHOT.meta") ||
+		die "snapshot manifest $STATE_SNAPSHOT.meta has no digests"
+	[ "$_actual" = "$_expected" ] || {
+		rm -rf "$_snap_work"
+		die "snapshot $STATE_SNAPSHOT does not match its manifest digests — rerun ./reset.sh"
+	}
+	[ -s "$_snap_work/catalog-sources.json" ] || {
+		rm -rf "$_snap_work"
+		die "snapshot $STATE_SNAPSHOT carries no source catalog — rerun ./reset.sh against this target"
+	}
+	if ! jq -e --arg url "$target" --argjson owners "$meta_owners" '
+		(type == "array") and
+		((map((.url // .URL // "") | rtrimstr("/")) | sort) == [$url]) and
+		(all(.[]; (.ID // .id // .server_id // "") as $sid |
+			$sid != "" and ($owners | index($sid)) != null))
+	' "$_snap_work/catalog-sources.json" >/dev/null 2>&1; then
+		rm -rf "$_snap_work"
+		die "snapshot $STATE_SNAPSHOT carries sources outside $ACCESS_URL — rerun ./reset.sh against this target"
+	fi
+	# The cache may only contain directories named for the retained source.
+	if [ -d "$_snap_work/cli-cache" ]; then
+		_allowed_keys=$(for _owner in $(printf '%s' "$meta_owners" | jq -r '.[]'); do
+			printf '%s' "$_owner" | sha256sum | cut -d' ' -f1
+		done) || die "cannot derive the cached source keys"
+		_cache_extra=$(cd "$_snap_work/cli-cache" && find . -mindepth 1 -maxdepth 1 -type d |
+			sed 's#^./##' | while read -r _key; do
+				printf '%s\n' "$_allowed_keys" | grep -qx "$_key" || printf '%s\n' "$_key"
+			done) || die "cannot inspect the cached sources"
+		if [ -n "$_cache_extra" ]; then
+			rm -rf "$_snap_work"
+			die "snapshot $STATE_SNAPSHOT carries a CLI cache outside $ACCESS_URL — rerun ./reset.sh against this target"
+		fi
+	fi
+	# Every JSON fact other than the catalog must name only a retained source.
+	for _path in "$_snap_work"/*.json; do
+		[ "$_path" = "$_snap_work/catalog-sources.json" ] && continue
+		[ -f "$_path" ] || continue
+		if ! jq -e --argjson owners "$meta_owners" '
+			[.. | objects |
+				(.source_id // .server_id // .sourceId // .serverId // empty)] as $ids |
+			all($ids[]; . as $sid | ($owners | index($sid)) != null)
+		' "$_path" >/dev/null 2>&1; then
+			rm -rf "$_snap_work"
+			die "snapshot $STATE_SNAPSHOT carries a fact from another source ($(basename "$_path")) — rerun ./reset.sh against this target"
+		fi
+	done
+	# Build a clean archive from the verified staging tree: the Pod sees only
+	# the bytes that were inspected above, in the same paths and contents.
+	_verified_tar=$_snap_work/verified.tar
+	_verified_list=$(mktemp) ||
+		die "cannot create the verified file list"
+	(
+		cd "$_snap_work" || exit 1
+		find . -type f ! -name 'state.tar.meta' ! -name 'verified.tar' |
+			sed 's#^./##' | sort >"$_verified_list"
+	) || die "cannot enumerate the verified snapshot"
+	tar -C "$_snap_work" -cf "$_verified_tar" -T "$_verified_list" ||
+		die "cannot rebuild the verified snapshot archive"
+	rm -f "$_verified_list"
+	selector=$(instance_selector) ||
+		die "cannot read the selector of $INSTANCE_NS/$INSTANCE"
+	pods=$(kubectl -n "$INSTANCE_NS" get pod -l "$selector" -o name) ||
+		die "cannot list the pods of $INSTANCE_NS/$INSTANCE"
+	[ -n "$pods" ] || die "no pod to restore instance state into"
+	pod=$(printf '%s\n' "$pods" | head -n 1)
+	kubectl -n "$INSTANCE_NS" exec -i "$pod" -- tar -C /var/lib/foreman -xf - <"$_verified_tar" ||
+		die "cannot restore the instance state into $pod"
+	rm -rf "$_snap_work"
+	info "restored instance state from $STATE_SNAPSHOT"
+}
+
+# restart_instance_container restarts PID 1 in place so a new process re-reads
+# the Pod's emptyDir facts. A Deployment rollout would delete the Pod and the
+# facts with it, so this is the only safe form. It returns once the container
+# is Ready again.
+restart_instance_container() {
+	selector=$(instance_selector) ||
+		die "cannot read the selector of $INSTANCE_NS/$INSTANCE"
+	before=$(kubectl -n "$INSTANCE_NS" get pod -l "$selector" \
+		-o jsonpath='{.items[0].status.containerStatuses[0].restartCount}' 2>/dev/null) || before=0
+	[ -n "$before" ] || before=0
+	kubectl -n "$INSTANCE_NS" exec deploy/"$INSTANCE" -- sh -c 'kill 1' >/dev/null 2>&1 || true
+	attempt=0
+	while :; do
+		now=$(kubectl -n "$INSTANCE_NS" get pod -l "$selector" \
+			-o jsonpath='{.items[0].status.containerStatuses[0].restartCount}' 2>/dev/null) || now=0
+		[ -n "$now" ] || now=0
+		[ "$now" -gt "$before" ] && break
+		attempt=$((attempt + 1))
+		[ "$attempt" -lt 180 ] || die "container did not restart in $INSTANCE_NS/$INSTANCE"
+		sleep 1
+	done
+	kubectl -n "$INSTANCE_NS" wait --for=condition=Ready pod -l "$selector" --timeout=180s >/dev/null
+}
+
+# ops_curl runs curl against the loopback tunnel with the host's own defaults
+# switched off. An http_proxy in the operator's environment (or a .curlrc that
+# adds a proxy, a netrc or a redirect) would otherwise take a request carrying
+# the deployment-wide bearer to a host this harness never authenticated.
+# `-q` must be the first argument: it is what stops curl reading ~/.curlrc.
+ops_curl() {
+	curl -q --noproxy '*' --proxy '' --no-location \
+		--config /dev/null "$@"
+}
+
+# open_ops_tunnel starts the port-forward and returns only once it has proved
+# that this process owns the loopback port: kubectl prints the forwarding lines
+# on success, and a busy port or a refused forward exits instead of listening.
+# OPS_TUNNEL_PID carries the pid back to the caller, which owns the cleanup.
+open_ops_tunnel() {
+	_log=$1
+	OPS_TUNNEL_PID=
+	kubectl -n "$INSTANCE_NS" port-forward "pod/$(instance_pod)" \
+		"$FOREMAN_OPS_PORT:8081" >"$_log" 2>&1 &
+	_pid=$!
+	_attempt=0
+	while :; do
+		if ! kill -0 "$_pid" 2>/dev/null; then
+			kill "$_pid" 2>/dev/null || true
+			wait "$_pid" 2>/dev/null || true
+			return 1
+		fi
+		if grep -q "Forwarding from 127.0.0.1:$FOREMAN_OPS_PORT" "$_log" 2>/dev/null; then
+			OPS_TUNNEL_PID=$_pid
+			return 0
+		fi
+		_attempt=$((_attempt + 1))
+		if [ "$_attempt" -ge 60 ]; then
+			kill "$_pid" 2>/dev/null || true
+			wait "$_pid" 2>/dev/null || true
+			return 1
+		fi
+		sleep 1
+	done
+}
+
+# ops_tunnel_owns_port proves that this run's port-forward process is the one
+# listening on the loopback address curl is about to use. A live pid alone is
+# not enough: the forward can die between confirmation and connect, leaving a
+# different process (or a stale socket) on the same port. `ss` reports the
+# listening socket's owning pid; refuse the request unless it is ours.
+ops_tunnel_owns_port() {
+	_pid=$1
+	[ -n "$_pid" ] || return 1
+	need ss
+	_owner=$(ss -H -ltnp "sport = :$FOREMAN_OPS_PORT" 2>/dev/null |
+		sed -n 's/.*pid=\([0-9][0-9]*\).*/\1/p' | head -n 1)
+	if [ "$_owner" != "$_pid" ]; then
+		# The port is either unowned or held by a different process. Both mean
+		# this run's bearer would not travel through the forward it started.
+		if [ -n "$OPS_TUNNEL_LOG" ] && [ -r "$OPS_TUNNEL_LOG" ]; then
+			cat "$OPS_TUNNEL_LOG" >&2
+		fi
+		return 1
+	fi
+	# The same process could still hold the port on a different address. The
+	# forward this run started prints the exact loopback line it bound.
+	grep -q "Forwarding from 127.0.0.1:$FOREMAN_OPS_PORT" "$OPS_TUNNEL_LOG" 2>/dev/null || return 1
+	kill -0 "$_pid" 2>/dev/null
+}
+
+# instance_pod names the single Pod behind the instance Deployment, so a
+# tunnel targets the Pod this round wired rather than whichever Pod the
+# Service happens to select.
+instance_pod() {
+	_selector=$(instance_selector) ||
+		die "cannot read the selector of $INSTANCE_NS/$INSTANCE"
+	_pods=$(kubectl -n "$INSTANCE_NS" get pod -l "$_selector" -o name) ||
+		die "cannot list the pods of $INSTANCE_NS/$INSTANCE"
+	[ -n "$_pods" ] || die "no pod behind $INSTANCE_NS/$INSTANCE"
+	_pod=$(printf '%s\n' "$_pods" | head -n 1)
+	printf '%s' "${_pod#pod/}"
+}
+
+# fixture_profile is the runtime-profile id reset.sh recorded, or empty when
+# the fixture is absent (a round that has not run reset yet).
+fixture_profile() {
+	[ -r "$AGENT_CONFIG_FIXTURE" ] || return 0
+	jq -r '.profile // ""' "$AGENT_CONFIG_FIXTURE" 2>/dev/null || printf ''
+}
+
+# runtime_rows selects the runtime rows this fixture owns: this workspace, this
+# daemon, this profile and provider omp. Every judgement about the runtime list
+# goes through it, so a row from another round, daemon or workspace can neither
+# satisfy the gate nor be counted as this round's registration.
+runtime_rows() {
+	_rows=$1
+	_ws=$(workspace_id)
+	_profile=$(fixture_profile)
+	printf '%s' "$_rows" | jq -c --arg ws "$_ws" --arg daemon "$FOREMAN_DAEMON_ID" \
+		--arg profile "$_profile" \
+		'[.[] | select(.workspace_id == $ws and .provider == "omp" and .daemon_id == $daemon and .profile_id == $profile)]'
+}
+
+# runtime_baseline_seen reads the pre-registration heartbeat of this fixture's
+# row. An empty array is a cold start (empty output). A row that carries no
+# parseable heartbeat is not a cold start and fails: a missing baseline must
+# never be treated as "no prior row".
+runtime_baseline_seen() {
+	_rows=$1
+	printf '%s' "$_rows" | jq -e 'type == "array"' >/dev/null || return 1
+	_owned=$(runtime_rows "$_rows")
+	_total=$(printf '%s' "$_rows" | jq 'length')
+	if [ "$_total" -ne 0 ] &&
+		! printf '%s' "$_owned" | jq -e --arg now "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '
+			length == 1 and
+			(.[0].last_seen_at | type == "string" and
+			 test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$") and
+			 fromdateiso8601 <= ($now | fromdateiso8601))
+		' >/dev/null 2>&1; then
+		return 1
+	fi
+	printf '%s' "$_owned" | jq -r '.[0].last_seen_at // ""'
+}
+
+# runtime_is_unique_fresh_online is the final registration predicate. The
+# unfiltered list must hold exactly one row and that row must be this
+# workspace's bindable omp runtime, online, with a parseable heartbeat strictly
+# newer than the prior row and not older than the final-restart boundary.
+runtime_is_unique_fresh_online() {
+	_rows=$1
+	_prior=$2
+	_boundary=$3
+	printf '%s' "$_rows" | jq -e --arg ws "$(workspace_id)" \
+		--arg daemon "$FOREMAN_DAEMON_ID" --arg profile "$(fixture_profile)" \
+		--arg prior "$_prior" --argjson boundary_epoch "$_boundary" '
+		type == "array" and
+		(([.[] | select(.provider == "omp")]) as $omp |
+		 ($omp | length) == 1 and
+		 $omp[0].workspace_id == $ws and
+		 $omp[0].daemon_id == $daemon and
+		 $omp[0].profile_id == $profile and
+		 $omp[0].status == "online" and
+		 ($omp[0].last_seen_at | type == "string" and
+		  test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$")) and
+		 (($boundary_epoch == null) or
+		  (($omp[0].last_seen_at | fromdateiso8601) > $boundary_epoch)) and
+		 ($prior == "" or
+		  (($omp[0].last_seen_at | fromdateiso8601) >
+		   ($prior | fromdateiso8601))))
+	' >/dev/null 2>&1
+}
+
+# assert_runtime_gate is selfcheck ②. The design's premise is an empty list
+# before the instance starts (AC-01), and that still holds for a cold round.
+# A rerun in the same environment cannot satisfy it: scaling to zero does not
+# delete the upstream row, and the row it left is this fixture's own. The
+# rerun path is therefore restricted, not loosened: the list must be empty, or
+# hold exactly one row and that row must be this workspace+daemon+profile+omp
+# row. Any other row, or a second one, still blocks.
+assert_runtime_gate() {
+	_rows=$1
+	printf '%s' "$_rows" | jq -e 'type == "array"' >/dev/null || return 1
+	_total=$(printf '%s' "$_rows" | jq 'length')
+	# A reset is the cold start: its gate is the strict empty list, never the
+	# restricted rerun path. Only a wire round may reuse this fixture's own
+	# prior row.
+	if [ "${TEST_MULTICA_GATE_MODE:-}" = reset ] && [ "$_total" -ne 0 ]; then
+		return 1
+	fi
+	[ "$_total" -eq 0 ] && return 0
+	_owned=$(runtime_rows "$_rows" | jq 'length')
+	[ "$_owned" -eq 1 ] && [ "$_total" -eq 1 ]
+}
+
+# Apply the agent-config revision reset.sh recorded. Foreman reads revisions
+# only from its admin surface and only at startup, so this runs after the
+# instance is up: restore the saved facts, port-forward the ops Service, write
+# the revision, restart the container in place, and read back both the revision
+# and the upstream runtime. The port-forward is local to this function and
+# always torn down; the deployment-wide token travels in a private curl config,
+# never in argv.
+apply_agent_config() {
+	[ -r "$AGENT_CONFIG_FIXTURE" ] ||
+		die "no agent-config fixture at $AGENT_CONFIG_FIXTURE — run ./reset.sh first"
+	fixture_server=$(jq -er .server_url "$AGENT_CONFIG_FIXTURE") ||
+		die "agent-config fixture has no server_url"
+	fixture_ws=$(jq -er .workspace_id "$AGENT_CONFIG_FIXTURE") ||
+		die "agent-config fixture has no workspace_id"
+	[ "$(canonical_url "$fixture_server")" = "$(canonical_url "$ACCESS_URL")" ] ||
+		die "agent-config fixture names $fixture_server, not $ACCESS_URL — rerun ./reset.sh"
+	[ "$fixture_ws" = "$(workspace_id)" ] ||
+		die "agent-config fixture names workspace $fixture_ws, not $(workspace_id) — rerun ./reset.sh"
+	fixture_profile_id=$(jq -er '.profile // ""' "$AGENT_CONFIG_FIXTURE") ||
+		die "agent-config fixture has no profile"
+	case $fixture_profile_id in
+	'' | *[!0-9a-f-]*) die "agent-config fixture has no valid runtime profile id" ;;
+	esac
+	[ "${#fixture_profile_id}" -eq 36 ] ||
+		die "agent-config fixture has no valid runtime profile id"
+	restore_instance_state
+	# The catalog and release registries are loaded once at process start, and
+	# the restore above writes their files underneath a process that started
+	# with an empty emptyDir. Restart before asking the admin surface for the
+	# source, or it answers with the pre-restore (empty) registry.
+	restart_instance_container
+	info "restarted the $INSTANCE_NS/$INSTANCE container to load the restored facts"
+	# A rerun finds the row the previous pass registered: scaling to zero does
+	# not delete it upstream. Record what it looked like before this round
+	# registers, so the readback can require this round's own registration
+	# rather than accepting the row the previous pass left (offline, with the
+	# old last_seen_at).
+	# wire.sh captured this at entry, before the first restart moves the
+	# heartbeat. Re-reading here would let this round's own process define the
+	# baseline and disable the freshness comparison.
+	[ -n "${WIRE_BASELINE_SEEN+x}" ] ||
+		die "no wire.sh entry runtime baseline — refusing to register without a prior-row boundary"
+	prior_runtime_seen=$WIRE_BASELINE_SEEN
+	if [ -z "$prior_runtime_seen" ]; then
+		info "no prior runtime row for this fixture — a cold start is expected"
+	fi
+	ops_token=$(k -n "$INSTANCE_NS" get secret "$INSTANCE_SECRET" \
+		-o jsonpath='{.data.FOREMAN_OPS_TOKEN}' | base64 -d) ||
+		die "cannot read the instance's operations token"
+	[ -n "$ops_token" ] || die "the instance's operations token is empty"
+	(
+		set -eu
+		pf=
+		log=${TEST_MULTICA_TUNNEL_LOG:-$(mktemp)}
+		: >"$log"
+		curl_config=$(mktemp)
+		chmod 600 "$curl_config"
+		printf 'header = "Authorization: Bearer %s"\n' "$ops_token" >"$curl_config"
+		# The credential is written before the tunnel exists, but nothing sends
+		# it until open_ops_tunnel has confirmed this run's forward is listening
+		# on the loopback port. The forward targets the instance's own pod, not
+		# the Service, so a stale or foreign endpoint cannot answer for it.
+		trap 'kill "$pf" 2>/dev/null || true; wait "$pf" 2>/dev/null || true; rm -f "$log" "$curl_config"' EXIT
+		open_ops_tunnel "$log" || {
+			cat "$log" >&2
+			die "the operations tunnel to $INSTANCE_NS/$INSTANCE never confirmed — refusing to send the operations credential"
+		}
+		pf=$OPS_TUNNEL_PID
+		OPS_TUNNEL_LOG=$log
+		ops_authenticated() {
+			# The listener owner is checked immediately before the request, and
+			# the forward's own connection log must grow during it. A listener
+			# that died or handed the port over between the check and connect
+			# cannot produce a new Handling connection line for this round.
+			ops_tunnel_owns_port "$pf" ||
+				die "the operations tunnel to $INSTANCE_NS/$INSTANCE no longer owns 127.0.0.1:$FOREMAN_OPS_PORT — refusing to send authenticated requests"
+			_before=$(grep -c 'Handling connection' "$OPS_TUNNEL_LOG" 2>/dev/null | tail -n 1)
+			ops_curl "$@"
+			_curl_status=$?
+			_after=$(grep -c 'Handling connection' "$OPS_TUNNEL_LOG" 2>/dev/null | tail -n 1)
+			if [ "$_after" -le "$_before" ]; then
+				cat "$log" >&2
+				die "the operations tunnel to $INSTANCE_NS/$INSTANCE did not carry this request — refusing to accept a response from another channel"
+			fi
+			return "$_curl_status"
+		}
+		attempt=0
+		while :; do
+			# Port ownership is fatal, not retryable: a transient HTTP failure
+			# can be retried, but a foreign owner must never receive the token.
+			ops_tunnel_owns_port "$pf" ||
+				die "the operations tunnel to $INSTANCE_NS/$INSTANCE no longer owns 127.0.0.1:$FOREMAN_OPS_PORT — refusing to send authenticated requests"
+			status=$(ops_curl -sS -m 5 -o /dev/null -w '%{http_code}' \
+				--config "$curl_config" "$FOREMAN_OPS_URL/admin/servers") || status=000
+			[ "$status" = 200 ] && break
+			attempt=$((attempt + 1))
+			if [ "$attempt" -ge 60 ]; then
+				cat "$log" >&2
+				die "cannot reach $FOREMAN_OPS_URL/admin/servers"
+			fi
+			sleep 1
+		done
+		servers=$(ops_authenticated -fsS -m 30 --config "$curl_config" \
+			"$FOREMAN_OPS_URL/admin/servers") ||
+			die "cannot list sources at $FOREMAN_OPS_URL"
+		server_id=$(printf '%s' "$servers" | jq -r \
+			--arg url "$(canonical_url "$ACCESS_URL")" \
+			'[.[] | select(((.url // .URL // "") | rtrimstr("/")) == $url)][0].server_id // ""')
+		[ -n "$server_id" ] ||
+			die "no registered source for $ACCESS_URL — restore or register the source before ./wire.sh"
+		body=$(jq -nc --arg profile "$fixture_profile_id" \
+			'{profile:$profile,file_name:"config.json",secret_ref:"foreman-test-agent-config",config:{}}') ||
+			die "could not encode the agent-config body"
+		status=$(ops_authenticated -sS -m 60 -o /dev/null -w '%{http_code}' \
+			--config "$curl_config" -X PUT \
+			"$FOREMAN_OPS_URL/admin/agent-configs/$server_id/$(workspace_id)/omp" \
+			-H 'Content-Type: application/json' -d "$body") ||
+			die "cannot reach $FOREMAN_OPS_URL/admin/agent-configs"
+		[ "$status" = 200 ] || die "agent-config registration failed (HTTP $status)"
+		readback=$(ops_authenticated -fsS -m 30 --config "$curl_config" \
+			"$FOREMAN_OPS_URL/admin/agent-configs/$server_id/$(workspace_id)/omp?profile=$fixture_profile_id") ||
+			die "cannot read back the agent-config revision"
+		revision=$(printf '%s' "$readback" | jq -er .revision) ||
+			die "agent-config read-back carries no revision"
+		[ "$revision" -ge 1 ] ||
+			die "agent-config read-back revision is $revision, want at least 1"
+		info "agent-config registered: source $server_id, workspace $(workspace_id), profile $fixture_profile_id (revision $revision)"
+	)
+	# The revision lives on the Pod's emptyDir, so a Deployment rollout would
+	# delete the Pod and the revision with it. Restart the container in place
+	# instead: the emptyDir survives, and the new process reads the revision at
+	# startup.
+	restart_instance_container
+	info "restarted the $INSTANCE_NS/$INSTANCE container to load the agent-config revision"
+	# Startup discovery registers the runtime through the upstream daemon API.
+	# The final readback happens after the last restart and must find exactly
+	# one bindable omp row in the whole workspace: selfcheck and bind-agent
+	# judge the unfiltered list, so a second omp row cannot be ignored. The
+	# heartbeat must parse and be strictly newer than this round's boundary,
+	# which proves the process that loaded the revision is the one online.
+	# The test-server credential travels in a private curl config, never argv.
+	# Captured after the final restart is Ready: a heartbeat at or before this
+	# second can only come from the process that loaded the old facts.
+	runtime_boundary=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+	boundary_epoch=$(date -u +%s)
+	(
+		set -eu
+		curl_config=$(mktemp)
+		chmod 600 "$curl_config"
+		printf 'header = "Authorization: Bearer %s"\n' "$(pat)" >"$curl_config"
+		trap 'rm -f "$curl_config"' EXIT
+		attempt=0
+		while :; do
+			runtimes=$(ops_curl -fsS -m 30 --config "$curl_config" \
+				"$SERVER_URL/api/runtimes?workspace_id=$(workspace_id)") || runtimes=
+			ok=false
+			if runtime_is_unique_fresh_online "${runtimes:-[]}" "$prior_runtime_seen" "$boundary_epoch"; then
+				ok=true
+			fi
+			if [ "$ok" = true ]; then
+				break
+			fi
+			attempt=$((attempt + 1))
+			if [ "$attempt" -ge 120 ]; then
+				printf '%s\n' "${runtimes:-}" >&2
+				die "the control plane did not register a unique fresh online provider=omp runtime for $FOREMAN_DAEMON_ID/profile $fixture_profile_id (prior last_seen_at '${prior_runtime_seen:-none}', boundary $runtime_boundary)"
+			fi
+			sleep 1
+		done
+	)
+	info "runtime registered upstream: workspace $(workspace_id), daemon $FOREMAN_DAEMON_ID, profile $fixture_profile_id, provider omp, unique and online"
 }
 
 # The retry line is a diagnostic, not a record: an argument that could carry a
@@ -515,7 +1180,10 @@ schedulable_linux_nodes() {
 # model_provider_secret <document>: apply the registration as the namespace's
 # Secret — one object, updated in place. It carries the credential so the
 # carrier Pods copy it without the value ever reaching an argument list.
-model_provider_secret() {
+# The body runs in a subshell so its EXIT trap stays local: a bare `trap - 0`
+# here would clear whatever trap the caller installed (reset.sh's lock
+# cleanup), leaving the lock behind after a successful run.
+model_provider_secret() (
 	_work=$(mktemp -d)
 	trap 'rm -rf "$_work"' 0
 	printf '%s\n' "$1" >"$_work/models.yml"
@@ -526,8 +1194,7 @@ model_provider_secret() {
 	k apply -f "$_work/secret.yaml" >/dev/null ||
 		die "cannot apply the model provider Secret"
 	rm -rf "$_work"
-	trap - 0
-}
+)
 
 # model_provider_pod <name> <node> <script> <with-secret> <capabilities>: run
 # one one-shot Pod pinned to the node, with the node's Job home mounted at
@@ -535,7 +1202,7 @@ model_provider_secret() {
 # script itself never carries the credential. `capabilities` is the JSON array
 # its own script needs — one set per carrier (MODEL_WRITE_CAPS /
 # MODEL_REMOVE_CAPS) — not a shared maximum.
-model_provider_pod() {
+model_provider_pod() (
 	_name=$1
 	_node=$2
 	_script=$3
@@ -622,8 +1289,7 @@ model_provider_pod() {
 	k delete pod "$_name" -n "$NS" --ignore-not-found --wait=true >/dev/null ||
 		info "model provider Pod $_name outlived its run — delete it when convenient"
 	rm -rf "$_work"
-	trap - 0
-}
+)
 
 # The carrier scripts, each with the capability set its Pod runs with. `write`
 # hands the registration to the Job's agent uid (the reference template's

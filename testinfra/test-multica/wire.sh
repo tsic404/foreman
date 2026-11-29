@@ -8,13 +8,16 @@
 # What it does, in order:
 #
 #   1. stop — scale Deployment foreman to 0: gate ② is a pre-start assertion
-#      (the runtime list must be empty before the instance starts), and
-#      patching a running instance would roll it before that assertion could
-#      run;
+#      (an empty runtime list on a cold round; on a rerun in the same
+#      environment, only the one row this fixture left), and patching a
+#      running instance would roll it before that assertion could run;
 #   2. wire — MULTICA_SERVER_URL := the access point (never the production
 #      address), MULTICA_WORKSPACE_ID := the test workspace, and the
 #      Deployment's MULTICA_TOKEN := the credential the test server minted for
-#      that workspace (the profile's);
+#      that workspace (the profile's). The legacy FOREMAN_WORKSPACES keys are
+#      removed at the same time: they take precedence over MULTICA_* and would
+#      otherwise keep a rebuilt round pointed at the old workspace/token. The
+#      daemon identity is set to the one the runtime profile is bound to;
 #   3. self-check — ./selfcheck.sh, the environment gate ①②③④⑤, while the
 #      instance is still stopped;
 #   4. start — scale back to 1 and wait for the rollout;
@@ -35,6 +38,7 @@ set -eu
 need kubectl
 need curl
 need jq
+need base64
 
 for arg in "$@"; do
 	case $arg in
@@ -76,18 +80,39 @@ container=$(k -n "$INSTANCE_NS" get deploy "$INSTANCE" -o jsonpath='{.spec.templ
 
 # --- 1. stop -----------------------------------------------------------------
 
+# A rerun's baseline must be captured at the entry, before this round restarts
+# the instance and the upstream row's heartbeat moves. Waiting until after the
+# first restart lets the new process's heartbeat be mistaken for the prior
+# round's, which disables the freshness comparison. A row without a parseable
+# heartbeat is a failed baseline, not a cold start.
+prior_rows=$(mcli runtime list --output json) ||
+	die "cannot read the runtime list at wire.sh entry — refusing to guess whether this is a cold start"
+prior_runtime_seen=$(runtime_baseline_seen "$prior_rows") ||
+	die "the runtime list at wire.sh entry has no usable baseline — a row without a heartbeat is not a cold start"
+export WIRE_BASELINE_SEEN=$prior_runtime_seen
+
+snapshot_instance_state
 stop_instance
 
 # --- 2. wire -----------------------------------------------------------------
 
-# A strategic merge: `env` merges by name, so these two keys are replaced and
-# every other env key stays as deployed.
-patch=$(jq -n --arg name "$container" --arg url "$ACCESS_URL" --arg ws "$ws" \
+# A strategic merge: `env` merges by name, so the keys below are replaced and
+# every other env key stays as deployed. The legacy workspace keys are deleted
+# whole (`$patch: delete`), including any `valueFrom` source; nulling only the
+# entry's `value` would leave the old ConfigMap/Secret reference active. The
+# manifest forms are deleted too: either one combined with MULTICA_WORKSPACE_ID
+# makes LoadDeployment refuse the deployment.
+patch=$(jq -n --arg name "$container" --arg url "$ACCESS_URL" --arg ws "$ws" --arg daemon "$FOREMAN_DAEMON_ID" \
 	'{spec:{template:{spec:{containers:[{name:$name,env:[
 		{name:"MULTICA_SERVER_URL",value:$url},
-		{name:"MULTICA_WORKSPACE_ID",value:$ws}]}]}}}}')
+		{name:"MULTICA_WORKSPACE_ID",value:$ws},
+		{name:"FOREMAN_DAEMON_ID",value:$daemon},
+		{name:"FOREMAN_WORKSPACES","$patch":"delete"},
+		{name:"FOREMAN_WORKSPACES_FILE","$patch":"delete"},
+		{name:"FOREMAN_WORKSPACES_MANIFEST","$patch":"delete"},
+		{name:"FOREMAN_WORKSPACES_MANIFEST_FILE","$patch":"delete"}]}]}}}}')
 k -n "$INSTANCE_NS" patch deploy "$INSTANCE" --type=strategic -p "$patch" >/dev/null
-info "wired $INSTANCE_NS/$INSTANCE → $ACCESS_URL (workspace $ws)"
+info "wired $INSTANCE_NS/$INSTANCE → $ACCESS_URL (workspace $ws, daemon $FOREMAN_DAEMON_ID, legacy workspace env cleared)"
 
 # A merge patch, never `apply`: a three-way merge sends the keys the rendered
 # manifest omits (FOREMAN_JOB_TOKEN_KEY) as deletions and takes the signing key
@@ -100,13 +125,18 @@ info "credential: MULTICA_TOKEN ← profile $PROFILE (minted by the test server)
 
 # --- 3. the environment gate, while the instance is stopped ------------------
 
-"$TEST_MULTICA_DIR/selfcheck.sh"
+TEST_MULTICA_GATE_MODE=wire "$TEST_MULTICA_DIR/selfcheck.sh"
 
 # --- 4. start ----------------------------------------------------------------
 
 k -n "$INSTANCE_NS" scale deploy "$INSTANCE" --replicas=1 >/dev/null
 k -n "$INSTANCE_NS" rollout status deploy "$INSTANCE" --timeout=180s >/dev/null
 info "started $INSTANCE_NS/$INSTANCE"
+
+# The agent-config revision reset.sh recorded has to exist before startup
+# discovery runs, so apply it now and restart once. This is also the only point
+# the ops surface is reachable (the reset step runs with the instance stopped).
+apply_agent_config
 
 # A pin written while the instance was stopped could not be verified then; the
 # startup log is the evidence that the file was loaded, and this is the first
