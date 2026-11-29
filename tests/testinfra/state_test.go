@@ -1,9 +1,13 @@
 package testinfra
 
 import (
+	"archive/tar"
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -406,30 +410,81 @@ func TestRestoreAcceptsTheOwnedWholeArchive(t *testing.T) {
 	}
 }
 
-// TestRestoreAcceptsTheOwnedCacheLayout proves the backup→restore round trip
-// with the real `<sha256(source_id)>/<digest>` CLI cache layout. A restore that
-// hashes the id with an extra trailing newline rejects these legitimate bytes.
-func TestRestoreAcceptsTheOwnedCacheLayout(t *testing.T) {
-	dir := t.TempDir()
-	cacheKey := sha256.Sum256([]byte("source-b"))
-	cachePath := fmt.Sprintf("cli-cache/%s/19.2.1/omp", hex.EncodeToString(cacheKey[:]))
+// TestSnapshotRestoreRoundTripKeepsTheOwnedCacheLayout proves the backup and
+// restore sides agree on the FileArtifactCache layout: the domain directory is
+// sha256(source_id) and the artifact file is its own sha256 digest. The exact
+// tar stream sent into the Pod is parsed and compared byte for byte.
+func TestSnapshotRestoreRoundTripKeepsTheOwnedCacheLayout(t *testing.T) {
+	sourceID := "source-b"
+	cacheBytes := []byte("an-omp-binary")
+	domainSum := sha256.Sum256([]byte(sourceID))
+	digestSum := sha256.Sum256(cacheBytes)
+	cachePath := fmt.Sprintf("cli-cache/%s/%s", hex.EncodeToString(domainSum[:]), hex.EncodeToString(digestSum[:]))
 	catalog := `[{"ID":"source-b","URL":"http://source-b.test:8080/","CredentialRef":"b"}]`
-	archive := makeOwnedSnapshot(t, dir, catalog, "http://source-b.test:8080", "source-b", map[string]string{
-		cachePath: "an-omp-binary",
-	})
-	out, err := runLibFunction(t, dir, "restore_instance_state", map[string]string{
+	dir, runSnapshot := snapshotSandbox(t, catalog)
+	cacheDir := filepath.Join(dir, "pod-state", "var", "lib", "foreman", "cli-cache", hex.EncodeToString(domainSum[:]))
+	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cacheDir, hex.EncodeToString(digestSum[:])), cacheBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := runSnapshot("http://source-b.test:8080")
+	if err != nil {
+		t.Fatalf("snapshot refused the real cache layout: %v\n%s", err, out)
+	}
+	archive := filepath.Join(dir, "snapshot.tar")
+	if got := readTarEntry(t, archive, cachePath); !bytes.Equal(got, cacheBytes) {
+		t.Fatalf("published snapshot entry %q = %q, want %q", cachePath, got, cacheBytes)
+	}
+	restorePath := filepath.Join(dir, "state", "restored")
+	os.Remove(restorePath)
+	restoreOut, err := runLibFunction(t, dir, "restore_instance_state", map[string]string{
 		"TEST_MULTICA_ACCESS_URL":     "http://source-b.test:8080",
 		"TEST_MULTICA_STATE_SNAPSHOT": archive,
 	})
 	if err != nil {
-		t.Fatalf("restore refused this source's real cache layout: %v\n%s", err, out)
+		t.Fatalf("restore refused this source's real cache layout: %v\n%s", err, restoreOut)
 	}
-	body, err := os.ReadFile(filepath.Join(dir, "state", "restored"))
+	body, err := os.ReadFile(restorePath)
 	if err != nil {
 		t.Fatalf("no bytes were restored: %v", err)
 	}
-	if !strings.Contains(string(body), cachePath) || !strings.Contains(string(body), "an-omp-binary") {
+	if got := readTarEntry(t, restorePath, cachePath); !bytes.Equal(got, cacheBytes) {
+		t.Fatalf("Pod tar entry %q = %q, want %q", cachePath, got, cacheBytes)
+	}
+	catalogEntry := readTarEntry(t, restorePath, "catalog-sources.json")
+	if !json.Valid(catalogEntry) || !strings.Contains(string(catalogEntry), sourceID) {
+		t.Fatalf("Pod tar catalog = %q, want the retained source", catalogEntry)
+	}
+	if !bytes.Contains(body, cacheBytes) {
 		t.Errorf("the owned cache bytes did not reach the Pod: %q", body)
+	}
+}
+
+func readTarEntry(t *testing.T, path, name string) []byte {
+	t.Helper()
+	body, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	reader := tar.NewReader(bytes.NewReader(body))
+	for {
+		header, err := reader.Next()
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			t.Fatalf("parse %s: %v", path, err)
+		}
+		if strings.TrimSuffix(header.Name, "/") != name {
+			continue
+		}
+		entry, err := io.ReadAll(reader)
+		if err != nil {
+			t.Fatalf("read entry %s from %s: %v", name, path, err)
+		}
+		return entry
 	}
 }
 
