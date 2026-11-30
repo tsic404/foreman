@@ -566,31 +566,6 @@ open_ops_tunnel() {
 	done
 }
 
-# ops_tunnel_owns_port proves that this run's port-forward process is the one
-# listening on the loopback address curl is about to use. A live pid alone is
-# not enough: the forward can die between confirmation and connect, leaving a
-# different process (or a stale socket) on the same port. `ss` reports the
-# listening socket's owning pid; refuse the request unless it is ours.
-ops_tunnel_owns_port() {
-	_pid=$1
-	[ -n "$_pid" ] || return 1
-	need ss
-	_owner=$(ss -H -ltnp "sport = :$FOREMAN_OPS_PORT" 2>/dev/null |
-		sed -n 's/.*pid=\([0-9][0-9]*\).*/\1/p' | head -n 1)
-	if [ "$_owner" != "$_pid" ]; then
-		# The port is either unowned or held by a different process. Both mean
-		# this run's bearer would not travel through the forward it started.
-		if [ -n "$OPS_TUNNEL_LOG" ] && [ -r "$OPS_TUNNEL_LOG" ]; then
-			cat "$OPS_TUNNEL_LOG" >&2
-		fi
-		return 1
-	fi
-	# The same process could still hold the port on a different address. The
-	# forward this run started prints the exact loopback line it bound.
-	grep -q "Forwarding from 127.0.0.1:$FOREMAN_OPS_PORT" "$OPS_TUNNEL_LOG" 2>/dev/null || return 1
-	kill -0 "$_pid" 2>/dev/null
-}
-
 # instance_pod names the single Pod behind the instance Deployment, so a
 # tunnel targets the Pod this round wired rather than whichever Pod the
 # Service happens to select.
@@ -753,6 +728,154 @@ apply_agent_config() {
 		curl_config=$(mktemp)
 		chmod 600 "$curl_config"
 		printf 'header = "Authorization: Bearer %s"\n' "$ops_token" >"$curl_config"
+		auth_request=$work/ops-auth-request.py
+		cat >"$auth_request" <<'OPS_AUTH_REQUEST_EOF'
+import os
+import re
+import socket
+import subprocess
+import sys
+import time
+
+body_path, status_path, config_path, port_text, owner_text = sys.argv[1:6]
+port = int(port_text)
+owner = int(owner_text)
+target = "127.0.0.1"
+local = "127.0.0.1:%d" % port
+
+header = ""
+with open(config_path, encoding="utf-8") as handle:
+    for line in handle:
+        if line.lower().startswith("header ="):
+            header = line.split("=", 1)[1].strip().strip('"')
+
+
+def refuse(reason):
+    with open(status_path, "w", encoding="ascii") as handle:
+        handle.write("000")
+    with open(body_path, "w", encoding="utf-8") as handle:
+        handle.write(reason + "\n")
+    sys.stderr.write(reason + "\n")
+    raise SystemExit(75)
+
+
+def rows(*args):
+    try:
+        return subprocess.check_output(["ss", "-H", "-n", "-p", *args], text=True).splitlines()
+    except (OSError, subprocess.CalledProcessError):
+        return []
+
+
+def owned(row):
+    match = re.search(r"pid=(\d+)", row)
+    return bool(match) and int(match.group(1)) == owner and local in row
+
+
+def listening():
+    return any(owned(row) for row in rows("-lt", "sport = :%d" % port))
+
+
+def accepted(deadline, peer):
+    filter_text = "sport = :%d and dport = :%d" % (port, int(peer.rsplit(":", 1)[1]))
+    while time.monotonic() < deadline:
+        for row in rows("-t", filter_text):
+            fields = row.split()
+            if (
+                len(fields) >= 5
+                and fields[0] == "ESTAB"
+                and fields[3] == local
+                and fields[4] == peer
+                and owned(row)
+            ):
+                return True
+        time.sleep(0.02)
+    return False
+
+
+def dechunk(payload):
+    decoded = b""
+    while True:
+        line_end = payload.find(b"\r\n")
+        if line_end < 0:
+            refuse("the verified channel returned a malformed chunked body")
+        size_text = payload[:line_end].split(b";", 1)[0].strip()
+        payload = payload[line_end + 2 :]
+        try:
+            size = int(size_text, 16)
+        except ValueError:
+            refuse("the verified channel returned a malformed chunk size")
+        if size == 0:
+            return decoded
+        if len(payload) < size + 2:
+            refuse("the verified channel truncated a chunked body")
+        decoded += payload[:size]
+        payload = payload[size + 2 :]
+
+
+if not listening():
+    refuse("channel lost after preflight")
+
+try:
+    connection = socket.create_connection((target, port), timeout=5)
+except OSError as error:
+    refuse("channel connect failed: %s" % error)
+
+peer = "127.0.0.1:%d" % connection.getsockname()[1]
+if not accepted(time.monotonic() + 2, peer):
+    connection.close()
+    refuse("this connection was not accepted by the run's forward")
+
+method = os.environ.get("OPS_AUTH_METHOD", "GET")
+raw_url = os.environ["OPS_AUTH_URL"]
+path = "/" + raw_url.split("://", 1)[-1].split("/", 1)[1]
+request_body = os.environ.get("OPS_AUTH_BODY", "")
+content_type = os.environ.get("OPS_AUTH_CONTENT_TYPE", "")
+lines = [
+    "%s %s HTTP/1.1" % (method, path),
+    "Host: %s" % local,
+    "User-Agent: multica-test-auth/1.0",
+    "Accept: */*",
+    "Connection: close",
+]
+if content_type:
+    lines.append("Content-Type: %s" % content_type)
+if request_body:
+    lines.append("Content-Length: %d" % len(request_body.encode()))
+if header:
+    lines.append(header)
+request = ("\r\n".join(lines) + "\r\n\r\n" + request_body).encode()
+try:
+    connection.sendall(request)
+    connection.shutdown(socket.SHUT_WR)
+    response = b""
+    while True:
+        chunk = connection.recv(65536)
+        if not chunk:
+            break
+        response += chunk
+except OSError as error:
+    connection.close()
+    refuse("the verified channel failed while reading the response: %s" % error)
+finally:
+    connection.close()
+
+head, _, payload = response.partition(b"\r\n\r\n")
+match = re.match(br"HTTP/1\.[01] (\d{3})", head.strip())
+if not match:
+    refuse("the verified channel returned no HTTP status")
+status = match.group(1).decode()
+chunked = False
+for line in head.split(b"\r\n")[1:]:
+    name, _, value = line.partition(b":")
+    if name.strip().lower() == b"transfer-encoding" and b"chunked" in value.lower():
+        chunked = True
+if chunked:
+    payload = dechunk(payload)
+with open(status_path, "w", encoding="ascii") as handle:
+    handle.write(status)
+with open(body_path, "wb") as handle:
+    handle.write(payload)
+OPS_AUTH_REQUEST_EOF
 		# The credential is written before the tunnel exists, but nothing sends
 		# it until open_ops_tunnel has confirmed this run's forward is listening
 		# on the loopback port. The forward targets the instance's own pod, not
@@ -764,42 +887,76 @@ apply_agent_config() {
 		}
 		pf=$OPS_TUNNEL_PID
 		OPS_TUNNEL_LOG=$log
+		need python3
 		ops_authenticated() {
-			# The listener owner is checked immediately before the request, and
-			# the forward's own connection log must grow during it. A listener
-			# that died or handed the port over between the check and connect
-			# cannot produce a new Handling connection line for this round.
-			ops_tunnel_owns_port "$pf" ||
-				die "the operations tunnel to $INSTANCE_NS/$INSTANCE no longer owns 127.0.0.1:$FOREMAN_OPS_PORT — refusing to send authenticated requests"
-			_before=$(grep -c 'Handling connection' "$OPS_TUNNEL_LOG" 2>/dev/null | tail -n 1)
-			ops_curl "$@"
-			_curl_status=$?
-			_after=$(grep -c 'Handling connection' "$OPS_TUNNEL_LOG" 2>/dev/null | tail -n 1)
-			if [ "$_after" -le "$_before" ]; then
-				cat "$log" >&2
-				die "the operations tunnel to $INSTANCE_NS/$INSTANCE did not carry this request — refusing to accept a response from another channel"
+			# Send the bearer through the socket this run already owns. The helper
+			# rechecks the listening socket after connect but before sending any
+			# header, and takes the response from that same connection. Exit 75
+			# is a channel loss: fatal. HTTP statuses are returned for retry logic.
+			_body_file=$1
+			_status_file=$2
+			shift 2
+			_method=GET
+			_url=
+			_request_body=
+			_content_type=
+			while [ $# -gt 0 ]; do
+				case $1 in
+				-X) _method=$2; shift 2 ;;
+				-o) _body_file=$2; shift 2 ;;
+				-w) _status_file=$2; shift 2 ;;
+				--config) shift 2 ;;
+				-sS|-fsS|-m|--noproxy|--proxy|--no-location|-q) shift ;;
+				-H) _content_type=$2; shift 2 ;;
+				-d) _request_body=$2; shift 2 ;;
+				*://*) _url=$1; shift ;;
+				*) shift ;;
+				esac
+			done
+			case $_url in
+			"$FOREMAN_OPS_URL"/*) ;;
+			*) die "refusing authenticated request to $_url — only $FOREMAN_OPS_URL is permitted" ;;
+			esac
+			if OPS_AUTH_METHOD=$_method OPS_AUTH_URL=$_url \
+				OPS_AUTH_BODY=$_request_body OPS_AUTH_CONTENT_TYPE=$_content_type \
+				python3 "$auth_request" \
+				"$_body_file" "$_status_file" "$curl_config" \
+				"$FOREMAN_OPS_PORT" "$pf"; then
+				_channel_status=0
+			else
+				_channel_status=$?
 			fi
-			return "$_curl_status"
+			if [ "$_channel_status" -ne 0 ]; then
+				cat "$log" >&2
+				cat "$_body_file" >&2
+				die "the operations channel was lost or failed before a verified response — refusing to retry"
+			fi
 		}
+		probe_body=$work/probe.body
+		probe_status=$work/probe.status
 		attempt=0
 		while :; do
-			# Port ownership is fatal, not retryable: a transient HTTP failure
-			# can be retried, but a foreign owner must never receive the token.
-			ops_tunnel_owns_port "$pf" ||
-				die "the operations tunnel to $INSTANCE_NS/$INSTANCE no longer owns 127.0.0.1:$FOREMAN_OPS_PORT — refusing to send authenticated requests"
-			status=$(ops_curl -sS -m 5 -o /dev/null -w '%{http_code}' \
-				--config "$curl_config" "$FOREMAN_OPS_URL/admin/servers") || status=000
+			# The first source probe carries the deployment-wide bearer too. It
+			# must pass the same per-request proof as every later call: a live
+			# listener alone cannot show this request went through the tunnel.
+			ops_authenticated "$probe_body" "$probe_status" -sS -m 5 \
+				--config "$curl_config" "$FOREMAN_OPS_URL/admin/servers"
+			status=$(cat "$probe_status")
 			[ "$status" = 200 ] && break
 			attempt=$((attempt + 1))
-			if [ "$attempt" -ge 60 ]; then
+			retries=${TEST_MULTICA_OPS_PROBE_RETRIES:-60}
+			if [ "$attempt" -ge "$retries" ]; then
 				cat "$log" >&2
 				die "cannot reach $FOREMAN_OPS_URL/admin/servers"
 			fi
 			sleep 1
 		done
-		servers=$(ops_authenticated -fsS -m 30 --config "$curl_config" \
-			"$FOREMAN_OPS_URL/admin/servers") ||
+		servers_body=$work/servers.body
+		servers_status=$work/servers.status
+		ops_authenticated "$servers_body" "$servers_status" -fsS -m 30 \
+			--config "$curl_config" "$FOREMAN_OPS_URL/admin/servers" ||
 			die "cannot list sources at $FOREMAN_OPS_URL"
+		servers=$(cat "$servers_body")
 		server_id=$(printf '%s' "$servers" | jq -r \
 			--arg url "$(canonical_url "$ACCESS_URL")" \
 			'[.[] | select(((.url // .URL // "") | rtrimstr("/")) == $url)][0].server_id // ""')
@@ -808,15 +965,22 @@ apply_agent_config() {
 		body=$(jq -nc --arg profile "$fixture_profile_id" \
 			'{profile:$profile,file_name:"config.json",secret_ref:"foreman-test-agent-config",config:{}}') ||
 			die "could not encode the agent-config body"
-		status=$(ops_authenticated -sS -m 60 -o /dev/null -w '%{http_code}' \
+		put_body=$work/put.body
+		put_status=$work/put.status
+		ops_authenticated "$put_body" "$put_status" -sS -m 60 \
 			--config "$curl_config" -X PUT \
 			"$FOREMAN_OPS_URL/admin/agent-configs/$server_id/$(workspace_id)/omp" \
-			-H 'Content-Type: application/json' -d "$body") ||
+			-H 'Content-Type: application/json' -d "$body" ||
 			die "cannot reach $FOREMAN_OPS_URL/admin/agent-configs"
+		status=$(cat "$put_status")
 		[ "$status" = 200 ] || die "agent-config registration failed (HTTP $status)"
-		readback=$(ops_authenticated -fsS -m 30 --config "$curl_config" \
-			"$FOREMAN_OPS_URL/admin/agent-configs/$server_id/$(workspace_id)/omp?profile=$fixture_profile_id") ||
+		readback_body=$work/readback.body
+		readback_status=$work/readback.status
+		ops_authenticated "$readback_body" "$readback_status" -fsS -m 30 \
+			--config "$curl_config" \
+			"$FOREMAN_OPS_URL/admin/agent-configs/$server_id/$(workspace_id)/omp?profile=$fixture_profile_id" ||
 			die "cannot read back the agent-config revision"
+		readback=$(cat "$readback_body")
 		revision=$(printf '%s' "$readback" | jq -er .revision) ||
 			die "agent-config read-back carries no revision"
 		[ "$revision" -ge 1 ] ||
@@ -838,8 +1002,8 @@ apply_agent_config() {
 	# The test-server credential travels in a private curl config, never argv.
 	# Captured after the final restart is Ready: a heartbeat at or before this
 	# second can only come from the process that loaded the old facts.
-	runtime_boundary=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-	boundary_epoch=$(date -u +%s)
+	boundary_epoch=${TEST_MULTICA_BOUNDARY_EPOCH:-$(date -u +%s)}
+	runtime_boundary=$(date -u -d "@$boundary_epoch" +%Y-%m-%dT%H:%M:%SZ)
 	(
 		set -eu
 		curl_config=$(mktemp)
@@ -858,7 +1022,7 @@ apply_agent_config() {
 				break
 			fi
 			attempt=$((attempt + 1))
-			if [ "$attempt" -ge 120 ]; then
+			if [ "$attempt" -ge "${TEST_MULTICA_RUNTIME_RETRIES:-120}" ]; then
 				printf '%s\n' "${runtimes:-}" >&2
 				die "the control plane did not register a unique fresh online provider=omp runtime for $FOREMAN_DAEMON_ID/profile $fixture_profile_id (prior last_seen_at '${prior_runtime_seen:-none}', boundary $runtime_boundary)"
 			fi
