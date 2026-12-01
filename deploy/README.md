@@ -14,6 +14,12 @@ v2 creates no Kubernetes objects of its own: there is no per-task Job, no
 per-task Secret, no node-local cache DaemonSet, and no agent namespace. The
 `foreman` namespace and Foreman's own Deployment are the whole installation.
 
+Foreman is a transparent reverse proxy in front of the multica server. Point
+the resident daemons' `server_url` at the daemon face: everything they ask is
+forwarded verbatim under Foreman's upstream credential and daemon identity,
+except the claim (answered locally by the dispatcher) and the workspace list
+(answered with the credential's one workspace).
+
 ```bash
 kubectl apply -f deploy/
 kubectl -n foreman rollout status deploy/foreman
@@ -24,7 +30,7 @@ kubectl -n foreman rollout status deploy/foreman
 | Listener | Address | Content |
 |---|---|---|
 | daemon face | `:8080` (Service `foreman`) | `/api/*` for the resident daemons, plus `/foreman/healthz` |
-| ops surface | `:8081` (Service `foreman-ops`) | `/metrics`, `/foreman/tasks*`, `/foreman/version` |
+| ops surface | `:8081` (Service `foreman-ops`) | `/metrics`, `/foreman/tasks*`, `/foreman/register-source`, `/foreman/version` |
 
 The daemon face publishes only `:8080`. Every ops request must present a bearer
 credential:
@@ -73,11 +79,9 @@ Tokens are compared by SHA-256 digest in constant time and are never logged.
 | `FOREMAN_DAEMON_ID` | `foreman` | the daemon identity Foreman registers under |
 | `FOREMAN_CLAIM_INTERVAL` | `5s` | claim cadence |
 | `FOREMAN_CLAIM_INTERVAL_IDLE` | `30s` | claim cadence when no daemon is idle |
-| `FOREMAN_LEASE_REFRESH_INTERVAL` | `15s` | daemon-identity heartbeat cadence (C-2); refused above `20s`. The name is historical — task leases are renewed by C-4 from the convergence round below, not by this value |
-| `FOREMAN_RECONCILE_INTERVAL` | `30s` | convergence round cadence. `0` is refused: it would disable both the boot bound and the offline sweep |
-| `FOREMAN_HEARTBEAT_TIMEOUT` | `60s` | how long a runtime may stay silent before the sweep marks it offline. `0` disables the sweep |
-| `FOREMAN_JOB_BOOT_TIMEOUT` | `60s` | claim → daemon start bound |
-| `FOREMAN_TASK_MAX_DURATION` | — (unbounded) | how long one started task may run before each reconcile round reads the server's own status (C-13) and aligns to it. The server keeps the verdict — Foreman does not fail the task itself. Round cadence is `FOREMAN_RECONCILE_INTERVAL`, so set this comfortably above it |
+| `FOREMAN_RECONCILE_INTERVAL` | `30s` | convergence round cadence. `0` is refused: it would disable both the assign bound and the offline sweep |
+| `FOREMAN_HEARTBEAT_TIMEOUT` | `60s` | how long a daemon may stay silent before the sweep marks it offline. `0` disables the sweep |
+| `FOREMAN_ASSIGN_TIMEOUT` | `60s` | assigned → start bound: a task handed to a daemon that never starts returns to the queue. `0` disables the bound |
 | `FOREMAN_LOG_LEVEL` | `info` | `debug`/`info`/`warn`/`error` |
 | `FOREMAN_OPS_TOKEN` | — | the ops-surface credential |
 | `FOREMAN_OPS_WORKSPACE_TOKENS` | — | per-workspace ops credentials, `"<workspace-id>=<token>[, …]"`. The order matters and the failure mode is misleading: a reversed pair loads fine (the workspace id becomes a token nobody presents), so every request with the intended token answers 401 rather than a configuration error. If a bound credential unexpectedly 401s, check the pair order first |
@@ -92,7 +96,7 @@ Tokens are compared by SHA-256 digest in constant time and are never logged.
 `kubectl apply` merges into the live object; it does not replace the container's
 env list. A Deployment upgraded in place therefore **keeps every v1 variable**
 it does not explicitly remove, and v2 rejects some of them — a v1
-`FOREMAN_TASK_MAX_DURATION=86400` (bare seconds) crashes v2 at startup with
+`FOREMAN_ASSIGN_TIMEOUT=86400` (bare seconds) crashes v2 at startup with
 `time: missing unit in duration "86400"`, because v2 parses a Go duration.
 
 Replace rather than apply when cutting over, so the env list is exactly what
@@ -110,7 +114,8 @@ The v1 keys v2 no longer understands, which must not survive the cutover:
 `FOREMAN_REPO_CACHE_MODE`, `FOREMAN_PREFER_NODE_REUSE`,
 `FOREMAN_MAX_JOBS_PER_NODE`, `FOREMAN_CACHE_MAX_BYTES`, `FOREMAN_CACHE_TTL`,
 `FOREMAN_TASK_DIR_TTL`, `FOREMAN_GC_INTERVAL`, `FOREMAN_GC_QUIESCE`,
-`FOREMAN_METRICS_ENABLED`, `FOREMAN_WS_ENABLED`.
+`FOREMAN_METRICS_ENABLED`, `FOREMAN_WS_ENABLED`, `FOREMAN_JOB_BOOT_TIMEOUT`,
+`FOREMAN_TASK_MAX_DURATION`, `FOREMAN_LEASE_REFRESH_INTERVAL`.
 
 Two further cutover traps:
 
@@ -136,5 +141,8 @@ kubectl -n foreman logs deploy/foreman | grep -E 'foreman.started|daemon.registe
 curl -s localhost:8080/foreman/healthz   # via port-forward: status ok
 ```
 
-A daemon's first registration logs `daemon.registered` with its `daemon_id`,
-`runtime_id` and `workspace_id`.
+A daemon's first registration logs `daemon.registered` with its credential
+identity (`daemon_id`), the name it calls itself (`declared_id`), its
+`workspace_id` and the runtime ids the server assigned. Those runtime ids are
+what the claim loop names upstream; a daemon that has not registered yet is not
+counted as capacity.

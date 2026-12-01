@@ -1,10 +1,10 @@
 # Foreman v2 Deployment + Services.
 #
-# v2 has no per-task Kubernetes objects: Foreman registers to the multica
-# server as one daemon per workspace, claims tasks, and hands each to a
-# long-lived registered multica daemon. The long-lived daemons dial this
-# Deployment's daemon face (:8080) with their operator-issued credential; the
-# ops surface (:8081) is credential-gated.
+# v2 has no per-task Kubernetes objects: Foreman proxies the resident daemons
+# to the multica server, answers their claim locally from the tasks it claimed
+# upstream, and hands each to a long-lived daemon by (issue, agent) affinity.
+# The daemons dial this Deployment's daemon face (:8080) with their
+# operator-issued credential; the ops surface (:8081) is credential-gated.
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -88,18 +88,12 @@ spec:
               value: "5s"
             - name: FOREMAN_CLAIM_INTERVAL_IDLE
               value: "30s"
-            # Daemon-identity heartbeat cadence (C-2); values above 20s are
-            # refused at startup. The name is historical: task leases are
-            # renewed by C-4 from the convergence round below, and by the
-            # daemon itself via S-7.
-            - name: FOREMAN_LEASE_REFRESH_INTERVAL
-              value: "15s"
             - name: FOREMAN_RECONCILE_INTERVAL
               value: "30s"
-            # Boot window: claim → daemon start. A long-lived daemon starts
+            # Assign window: hand-over → start. A resident daemon starts
             # immediately (no image pull, no agent download), so the default is
             # far below v1's 300s pod window.
-            - name: FOREMAN_JOB_BOOT_TIMEOUT
+            - name: FOREMAN_ASSIGN_TIMEOUT
               value: "60s"
             # --- observability ---
             - name: FOREMAN_LOG_LEVEL

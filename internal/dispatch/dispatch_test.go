@@ -1,0 +1,423 @@
+package dispatch
+
+import (
+	"context"
+	"encoding/json"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/tsic404/foreman/internal/registry"
+)
+
+type leaseStub struct {
+	ready bool
+	err   error
+	calls int
+}
+
+func (l *leaseStub) PrepareLease(context.Context, string, string, string) (bool, error) {
+	l.calls++
+	return l.ready, l.err
+}
+
+type rig struct {
+	disp  *Dispatcher
+	reg   *registry.Registry
+	lease *leaseStub
+	now   *time.Time
+}
+
+func newRig(t *testing.T, cfg Config) *rig {
+	t.Helper()
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	reg := registry.New(registry.WithClock(func() time.Time { return now }))
+	lease := &leaseStub{ready: true}
+	disp := New(cfg, reg, lease, nil, WithClock(func() time.Time { return now }))
+	return &rig{disp: disp, reg: reg, lease: lease, now: &now}
+}
+
+func (r *rig) daemon(id string, runtimes ...string) {
+	r.reg.PutDaemon(registry.Daemon{ID: id, WorkspaceID: "ws", Runtimes: runtimes})
+}
+
+func task(id, issue, agent, runtimeID string) json.RawMessage {
+	raw, _ := json.Marshal(map[string]any{
+		"id": id, "workspace_id": "ws", "issue_id": issue,
+		"agent_id": agent, "runtime_id": runtimeID,
+	})
+	return raw
+}
+
+func TestClaimPlanCountsIdleDaemonsAndTheirRuntimes(t *testing.T) {
+	r := newRig(t, Config{})
+	r.daemon("a", "rt-1", "rt-2")
+	r.daemon("b", "rt-2")
+	r.reg.SetDaemonOffline("b")
+
+	maxTasks, runtimes := r.disp.ClaimPlan("ws")
+	if maxTasks != 1 {
+		t.Fatalf("ClaimPlan maxTasks = %d, want 1", maxTasks)
+	}
+	if len(runtimes) != 2 || runtimes[0] != "rt-1" || runtimes[1] != "rt-2" {
+		t.Fatalf("ClaimPlan runtimes = %v, want [rt-1 rt-2]", runtimes)
+	}
+}
+
+func TestAffinityPinsIssueAgentToDaemon(t *testing.T) {
+	r := newRig(t, Config{})
+	r.daemon("a", "rt-1")
+	r.daemon("b", "rt-1")
+	ctx := context.Background()
+
+	if err := r.disp.OnClaim(ctx, "ws", task("t1", "issue-1", "agent-1", "rt-1")); err != nil {
+		t.Fatalf("OnClaim t1: %v", err)
+	}
+	// b polls first: the unpinned pair is bound to it.
+	delivery, err := r.disp.Deliver(ctx, "ws", "b", []string{"rt-1"}, 1)
+	if err != nil || !delivery.Delivered || len(delivery.Tasks) != 1 {
+		t.Fatalf("Deliver b = %+v, %v", delivery, err)
+	}
+	key := registry.AffinityKey("ws", "issue-1", "agent-1")
+	if got := r.reg.Affinity(key); got != "b" {
+		t.Fatalf("affinity = %q, want b", got)
+	}
+
+	// The same pair now belongs to b: a must not steal it, even while b is
+	// busy, because that is exactly the state b's disk holds.
+	if err := r.disp.OnClaim(ctx, "ws", task("t2", "issue-1", "agent-1", "rt-1")); err != nil {
+		t.Fatalf("OnClaim t2: %v", err)
+	}
+	if d, _ := r.disp.Deliver(ctx, "ws", "a", []string{"rt-1"}, 1); d.Delivered {
+		t.Fatal("a must not receive a task pinned to b")
+	}
+	if d, _ := r.disp.Deliver(ctx, "ws", "b", []string{"rt-1"}, 1); d.Delivered {
+		t.Fatal("b is busy and must claim nothing")
+	}
+
+	// Settle t1: b frees up and gets t2.
+	r.disp.OnTerminal("t1", "complete")
+	if d, _ := r.disp.Deliver(ctx, "ws", "a", []string{"rt-1"}, 1); d.Delivered {
+		t.Fatal("a must still not receive t2")
+	}
+	if d, err := r.disp.Deliver(ctx, "ws", "b", []string{"rt-1"}, 1); err != nil || !d.Delivered {
+		t.Fatalf("Deliver b after settle = %+v, %v", d, err)
+	}
+}
+
+func TestAffinityFallsBackWhenHolderIsOffline(t *testing.T) {
+	r := newRig(t, Config{})
+	r.daemon("a", "rt-1")
+	r.daemon("b", "rt-1")
+	ctx := context.Background()
+
+	if err := r.disp.OnClaim(ctx, "ws", task("t1", "issue-1", "agent-1", "rt-1")); err != nil {
+		t.Fatalf("OnClaim t1: %v", err)
+	}
+	if d, _ := r.disp.Deliver(ctx, "ws", "b", []string{"rt-1"}, 1); !d.Delivered {
+		t.Fatal("b must receive the unpinned task")
+	}
+	r.disp.OnTerminal("t1", "complete")
+
+	r.reg.SetDaemonOffline("b")
+	r.disp.DaemonOffline("b")
+
+	if err := r.disp.OnClaim(ctx, "ws", task("t2", "issue-1", "agent-1", "rt-1")); err != nil {
+		t.Fatalf("OnClaim t2: %v", err)
+	}
+	if d, _ := r.disp.Deliver(ctx, "ws", "a", []string{"rt-1"}, 1); !d.Delivered {
+		t.Fatal("a must take over the pair once b is offline")
+	}
+	if got := r.reg.Affinity(registry.AffinityKey("ws", "issue-1", "agent-1")); got != "a" {
+		t.Fatalf("affinity = %q, want a", got)
+	}
+}
+
+func TestRuntimeMismatchSkipsTask(t *testing.T) {
+	r := newRig(t, Config{})
+	r.daemon("a", "rt-1")
+	r.daemon("c", "rt-2")
+	ctx := context.Background()
+
+	if err := r.disp.OnClaim(ctx, "ws", task("t1", "issue-1", "agent-1", "rt-2")); err != nil {
+		t.Fatalf("OnClaim t1: %v", err)
+	}
+	if d, _ := r.disp.Deliver(ctx, "ws", "a", []string{"rt-1"}, 1); d.Delivered {
+		t.Fatal("a does not serve rt-2")
+	}
+	if d, _ := r.disp.Deliver(ctx, "ws", "c", []string{"rt-2"}, 1); !d.Delivered {
+		t.Fatal("c serves rt-2 and must receive it")
+	}
+}
+
+func TestAssignTimeoutReleasesTaskToQueue(t *testing.T) {
+	r := newRig(t, Config{AssignTimeout: time.Minute, ReconcileInterval: time.Second})
+	r.daemon("a", "rt-1")
+	ctx := context.Background()
+	if err := r.disp.OnClaim(ctx, "ws", task("t1", "issue-1", "agent-1", "rt-1")); err != nil {
+		t.Fatalf("OnClaim: %v", err)
+	}
+	if d, _ := r.disp.Deliver(ctx, "ws", "a", []string{"rt-1"}, 1); !d.Delivered {
+		t.Fatal("delivery failed")
+	}
+	*r.now = r.now.Add(2 * time.Minute)
+	if err := r.disp.Reconcile(ctx); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	e, ok := r.reg.Get("t1")
+	if !ok || e.State != registry.StatePending || e.DaemonID != "" {
+		t.Fatalf("task = %+v, want pending after the assign timeout", e)
+	}
+}
+
+func TestLeaseRenewalAndVanishedTask(t *testing.T) {
+	r := newRig(t, Config{ReconcileInterval: time.Second})
+	ctx := context.Background()
+	if err := r.disp.OnClaim(ctx, "ws", task("t1", "issue-1", "agent-1", "rt-1")); err != nil {
+		t.Fatalf("OnClaim: %v", err)
+	}
+	if err := r.disp.Reconcile(ctx); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	if r.lease.calls != 1 {
+		t.Fatalf("PrepareLease calls = %d, want 1", r.lease.calls)
+	}
+	if e, _ := r.reg.Get("t1"); e.LeaseKeepUntil.IsZero() {
+		t.Fatal("ready lease must be recorded")
+	}
+
+	r.lease.err = ErrTaskNotFound
+	if err := r.disp.Reconcile(ctx); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	if _, ok := r.reg.Get("t1"); ok {
+		t.Fatal("vanished task must leave the queue")
+	}
+	if !r.reg.IsDone("ws", "t1") {
+		t.Fatal("vanished task must be remembered as settled")
+	}
+}
+
+func TestSilentDaemonIsExpiredAndItsWorkRequeued(t *testing.T) {
+	r := newRig(t, Config{HeartbeatTimeout: time.Minute, ReconcileInterval: time.Second})
+	r.daemon("a", "rt-1")
+	ctx := context.Background()
+	if err := r.disp.OnClaim(ctx, "ws", task("t1", "issue-1", "agent-1", "rt-1")); err != nil {
+		t.Fatalf("OnClaim: %v", err)
+	}
+	if d, _ := r.disp.Deliver(ctx, "ws", "a", []string{"rt-1"}, 1); !d.Delivered {
+		t.Fatal("delivery failed")
+	}
+	*r.now = r.now.Add(2 * time.Minute)
+	if err := r.disp.Reconcile(ctx); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	if d, ok := r.reg.Daemon("a"); !ok || d.Online {
+		t.Fatalf("daemon = %+v, want offline", d)
+	}
+	e, ok := r.reg.Get("t1")
+	if !ok || e.State != registry.StatePending {
+		t.Fatalf("task = %+v, want requeued after the daemon went silent", e)
+	}
+}
+
+func TestDeliveryReturnsOneTaskAtATime(t *testing.T) {
+	r := newRig(t, Config{})
+	r.daemon("a", "rt-1")
+	ctx := context.Background()
+	for _, id := range []string{"t1", "t2"} {
+		if err := r.disp.OnClaim(ctx, "ws", task(id, "issue-"+id, "agent", "rt-1")); err != nil {
+			t.Fatalf("OnClaim %s: %v", id, err)
+		}
+	}
+	d, err := r.disp.Deliver(ctx, "ws", "a", []string{"rt-1"}, 10)
+	if err != nil || len(d.Tasks) != 1 {
+		t.Fatalf("Deliver = %+v, %v; want exactly one task", d, err)
+	}
+	if d, _ := r.disp.Deliver(ctx, "ws", "a", []string{"rt-1"}, 10); d.Delivered {
+		t.Fatal("a busy daemon must receive nothing")
+	}
+}
+
+func TestClaimPlanDoesNotLetABusyPinBlockUnrelatedRuntimes(t *testing.T) {
+	r := newRig(t, Config{})
+	r.daemon("a", "rt-1")
+	r.daemon("b", "rt-1")
+	r.daemon("c", "rt-2")
+	ctx := context.Background()
+
+	if err := r.disp.OnClaim(ctx, "ws", task("t1", "issue-1", "agent-1", "rt-1")); err != nil {
+		t.Fatalf("OnClaim t1: %v", err)
+	}
+	if d, _ := r.disp.Deliver(ctx, "ws", "b", []string{"rt-1"}, 1); !d.Delivered {
+		t.Fatal("b must take the unpinned task")
+	}
+	if err := r.disp.OnClaim(ctx, "ws", task("t2", "issue-1", "agent-1", "rt-1")); err != nil {
+		t.Fatalf("OnClaim t2: %v", err)
+	}
+
+	maxTasks, runtimes := r.disp.ClaimPlan("ws")
+	if maxTasks != 2 {
+		t.Fatalf("ClaimPlan maxTasks = %d, want 2: a and c are free, t2 waits on busy b", maxTasks)
+	}
+	if len(runtimes) != 2 || runtimes[0] != "rt-1" || runtimes[1] != "rt-2" {
+		t.Fatalf("ClaimPlan runtimes = %v, want [rt-1 rt-2]", runtimes)
+	}
+}
+
+func TestConcurrentPollsDoNotSplitOnePairAcrossDaemons(t *testing.T) {
+	r := newRig(t, Config{})
+	r.daemon("a", "rt-1")
+	r.daemon("b", "rt-1")
+	ctx := context.Background()
+	for _, id := range []string{"t1", "t2"} {
+		if err := r.disp.OnClaim(ctx, "ws", task(id, "issue-1", "agent-1", "rt-1")); err != nil {
+			t.Fatalf("OnClaim %s: %v", id, err)
+		}
+	}
+
+	type answer struct {
+		daemon    string
+		delivered bool
+		taskID    string
+	}
+	results := make(chan answer, 2)
+	var wg sync.WaitGroup
+	for _, daemonID := range []string{"a", "b"} {
+		wg.Add(1)
+		go func(daemonID string) {
+			defer wg.Done()
+			d, _ := r.disp.Deliver(ctx, "ws", daemonID, []string{"rt-1"}, 1)
+			out := answer{daemon: daemonID, delivered: d.Delivered}
+			if d.Delivered {
+				var payload struct {
+					ID string `json:"id"`
+				}
+				_ = json.Unmarshal(d.Tasks[0], &payload)
+				out.taskID = payload.ID
+			}
+			results <- out
+		}(daemonID)
+	}
+	wg.Wait()
+	close(results)
+
+	var winner answer
+	for got := range results {
+		if got.delivered {
+			if winner.daemon != "" {
+				t.Fatalf("both daemons received a task of one pair: %+v and %+v", winner, got)
+			}
+			winner = got
+		}
+	}
+	if winner.daemon == "" {
+		t.Fatal("no daemon received a task")
+	}
+	key := registry.AffinityKey("ws", "issue-1", "agent-1")
+	if got := r.reg.Affinity(key); got != winner.daemon {
+		t.Fatalf("affinity = %q, want the winner %q", got, winner.daemon)
+	}
+	r.disp.OnTerminal(winner.taskID, "complete")
+	loser := "a"
+	if winner.daemon == "a" {
+		loser = "b"
+	}
+	if d, _ := r.disp.Deliver(ctx, "ws", loser, []string{"rt-1"}, 1); d.Delivered {
+		t.Fatalf("loser %s took the pair's second task", loser)
+	}
+	if d, _ := r.disp.Deliver(ctx, "ws", winner.daemon, []string{"rt-1"}, 1); !d.Delivered {
+		t.Fatalf("winner %s did not receive the pair's second task", winner.daemon)
+	}
+}
+
+func taskModel(id, issue, agent, runtimeID, model string) json.RawMessage {
+	raw, _ := json.Marshal(map[string]any{
+		"id": id, "workspace_id": "ws", "issue_id": issue,
+		"agent_id": agent, "runtime_id": runtimeID,
+		"agent": map[string]any{"model": model},
+	})
+	return raw
+}
+
+func TestModelDiscoveryConstrainsPlacement(t *testing.T) {
+	r := newRig(t, Config{})
+	r.daemon("a", "rt-1")
+	r.daemon("b", "rt-1")
+	r.reg.SetDaemonModels("a", "rt-1", []registry.Model{
+		{ID: "kimi", Provider: "omp", Authoritative: true},
+	}, *r.now)
+	r.reg.SetDaemonModels("b", "rt-1", []registry.Model{
+		{ID: "other", Provider: "omp", Authoritative: true},
+	}, *r.now)
+	ctx := context.Background()
+
+	if err := r.disp.OnClaim(ctx, "ws", taskModel("t1", "issue-1", "agent-1", "rt-1", "kimi")); err != nil {
+		t.Fatalf("OnClaim: %v", err)
+	}
+	if d, _ := r.disp.Deliver(ctx, "ws", "b", []string{"rt-1"}, 1); d.Delivered {
+		t.Fatal("b does not advertise kimi; a does, so b must skip")
+	}
+	if d, _ := r.disp.Deliver(ctx, "ws", "a", []string{"rt-1"}, 1); !d.Delivered {
+		t.Fatal("a advertises kimi and must receive the task")
+	}
+
+	r.daemon("c", "rt-1")
+	if err := r.disp.OnClaim(ctx, "ws", taskModel("t2", "issue-2", "agent-2", "rt-1", "missing")); err != nil {
+		t.Fatalf("OnClaim t2: %v", err)
+	}
+	if d, _ := r.disp.Deliver(ctx, "ws", "c", []string{"rt-1"}, 1); !d.Delivered {
+		t.Fatal("no daemon advertises the model; the task must still be delivered")
+	}
+}
+
+func TestModelMismatchBreaksABusyPin(t *testing.T) {
+	r := newRig(t, Config{})
+	r.daemon("a", "rt-1")
+	r.daemon("b", "rt-1")
+	r.reg.SetDaemonModels("a", "rt-1", []registry.Model{
+		{ID: "kimi", Provider: "omp", Authoritative: true},
+	}, *r.now)
+	r.reg.SetDaemonModels("b", "rt-1", []registry.Model{
+		{ID: "other", Provider: "omp", Authoritative: true},
+	}, *r.now)
+	ctx := context.Background()
+
+	if err := r.disp.OnClaim(ctx, "ws", taskModel("t1", "issue-1", "agent-1", "rt-1", "kimi")); err != nil {
+		t.Fatalf("OnClaim t1: %v", err)
+	}
+	if d, _ := r.disp.Deliver(ctx, "ws", "a", []string{"rt-1"}, 1); !d.Delivered {
+		t.Fatal("a must take the kimi task")
+	}
+	// The pair is pinned to busy a, but a cannot run the other model and b can.
+	if err := r.disp.OnClaim(ctx, "ws", taskModel("t2", "issue-1", "agent-1", "rt-1", "other")); err != nil {
+		t.Fatalf("OnClaim t2: %v", err)
+	}
+	if d, _ := r.disp.Deliver(ctx, "ws", "b", []string{"rt-1"}, 1); !d.Delivered {
+		t.Fatal("b advertises the model; the pin to a must not block it")
+	}
+	if got := r.reg.Affinity(registry.AffinityKey("ws", "issue-1", "agent-1")); got != "b" {
+		t.Fatalf("affinity = %q, want b", got)
+	}
+}
+
+func TestWaitLocalDirectoryIsExemptFromAssignTimeout(t *testing.T) {
+	r := newRig(t, Config{AssignTimeout: time.Minute, ReconcileInterval: time.Second})
+	r.daemon("a", "rt-1")
+	ctx := context.Background()
+	if err := r.disp.OnClaim(ctx, "ws", task("t1", "issue-1", "agent-1", "rt-1")); err != nil {
+		t.Fatalf("OnClaim: %v", err)
+	}
+	if d, _ := r.disp.Deliver(ctx, "ws", "a", []string{"rt-1"}, 1); !d.Delivered {
+		t.Fatal("delivery failed")
+	}
+	r.disp.OnWaitLocalDir("t1")
+	*r.now = r.now.Add(2 * time.Minute)
+	if err := r.disp.Reconcile(ctx); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	e, ok := r.reg.Get("t1")
+	if !ok || e.State != registry.StateAssigned || e.DaemonID != "a" {
+		t.Fatalf("task = %+v, want still assigned while parked on the local-directory lock", e)
+	}
+}

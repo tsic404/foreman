@@ -2,44 +2,48 @@ package registry
 
 import (
 	"errors"
-	"fmt"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 )
 
-// Errors the state machine returns.
+// Errors returned by the registry.
 var (
-	// ErrTerminalImmutable rejects any write that would move a terminal entry
-	// back to a live state (§4.2: a verdict is final).
-	ErrTerminalImmutable = errors.New("terminal entry is immutable")
-	// ErrDuplicateTask rejects a Put of a task id already present.
+	// ErrDuplicateTask rejects a claim of a task already held live.
 	ErrDuplicateTask = errors.New("task already registered")
-	// ErrUnknownTask reports a lookup or transition on a task Foreman does not
-	// hold.
+	// ErrUnknownTask reports a lookup or transition on a task the registry
+	// does not hold.
 	ErrUnknownTask = errors.New("unknown task")
 )
 
-// doneRetention bounds the settled-task index: a task that reached terminal
-// state is remembered this long so a server re-dispatch is recognised as a
-// duplicate instead of running twice (§4.1, invariant 4).
-const doneRetention = 24 * time.Hour
+// Retention windows of the settled index and the affinity table.
+const (
+	doneRetention     = 24 * time.Hour
+	affinityRetention = 7 * 24 * time.Hour
+)
 
-// Registry is the process-local task index plus the daemon table.
+// settled is the retained record of a task that left the live table.
+type settled struct {
+	at        time.Time
+	owner     string
+	workspace string
+	result    Result
+}
+
+// affinityEntry pins one (workspace, issue, agent) triple to a daemon.
+type affinityEntry struct {
+	daemonID string
+	at       time.Time
+}
+
+// Registry is the process-local daemon table, task queue and affinity table.
 type Registry struct {
 	mu       sync.RWMutex
+	daemons  map[string]Daemon
 	tasks    map[string]TaskEntry
-	byDaemon map[string][]string  // daemonID → taskIDs, oldest first (a daemon may hold several)
-	done     map[string]time.Time // taskID → verdict instant
-	// doneOwner remembers which daemon settled each retained task id, so a
-	// report arriving after the live row is gone can still be checked against
-	// the daemon that owned it. Pruned on the same clock as done.
-	doneOwner map[string]string
-	// doneWorkspace records which workspace settled each retained task id, so
-	// IsDone can answer for the workspace it was asked about.
-	doneWorkspace   map[string]string
-	runtimes        map[string]Runtime
-	byRuntimeDaemon map[string]string // runtimeID → daemonID
+	done     map[string]settled
+	affinity map[string]affinityEntry
 
 	now func() time.Time
 }
@@ -55,14 +59,11 @@ func WithClock(now func() time.Time) Option {
 // New returns an empty registry.
 func New(opts ...Option) *Registry {
 	r := &Registry{
-		tasks:           map[string]TaskEntry{},
-		byDaemon:        map[string][]string{},
-		done:            map[string]time.Time{},
-		doneOwner:       map[string]string{},
-		doneWorkspace:   map[string]string{},
-		runtimes:        map[string]Runtime{},
-		byRuntimeDaemon: map[string]string{},
-		now:             time.Now,
+		daemons:  map[string]Daemon{},
+		tasks:    map[string]TaskEntry{},
+		done:     map[string]settled{},
+		affinity: map[string]affinityEntry{},
+		now:      time.Now,
 	}
 	for _, opt := range opts {
 		opt(r)
@@ -70,100 +71,506 @@ func New(opts ...Option) *Registry {
 	return r
 }
 
-// Now returns the registry's clock. Every lifecycle stamp reads it, so the
-// proxy, the dispatcher and the ops projection share one timeline.
+// Now returns the registry's clock.
 func (r *Registry) Now() time.Time { return r.now() }
+
+// ---- daemons ----
+
+// PutDaemon inserts or replaces a daemon row and marks it online.
+func (r *Registry) PutDaemon(d Daemon) {
+	if d.ID == "" {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	prev, hasPrev := r.daemons[d.ID]
+	if hasPrev && d.RegisteredAt.IsZero() {
+		d.RegisteredAt = prev.RegisteredAt
+	}
+	if d.RegisteredAt.IsZero() {
+		d.RegisteredAt = r.now()
+	}
+	d.LastSeen = r.now()
+	d.Online = true
+	d.Runtimes = normalizeRuntimes(d.Runtimes)
+	if hasPrev && d.Models == nil && prev.Models != nil {
+		// A re-registration without a model list keeps what discovery already
+		// learned for the runtimes that survived.
+		d.Models = copyModels(prev.Models)
+	}
+	if d.Models != nil {
+		for runtimeID := range d.Models {
+			if !containsString(d.Runtimes, runtimeID) {
+				delete(d.Models, runtimeID)
+			}
+		}
+	}
+	if hasPrev && d.Capabilities == nil && prev.Capabilities != nil {
+		d.Capabilities = append([]string(nil), prev.Capabilities...)
+	}
+	d.Capabilities = normalizeRuntimes(d.Capabilities)
+	r.daemons[d.ID] = d
+}
+
+// TouchDaemon marks a daemon online and records the instant, creating the row
+// when the request is the first thing Foreman sees after a restart.
+func (r *Registry) TouchDaemon(id, workspaceID string, at time.Time) (Daemon, bool) {
+	if id == "" {
+		return Daemon{}, false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	d, ok := r.daemons[id]
+	if !ok {
+		d = Daemon{ID: id, WorkspaceID: workspaceID, RegisteredAt: at}
+	}
+	if d.WorkspaceID == "" {
+		d.WorkspaceID = workspaceID
+	}
+	d.Online = true
+	d.LastSeen = at
+	r.daemons[id] = d
+	return copyDaemon(d), true
+}
+
+// SetDeclaredID records the daemon_id the daemon itself uses. It is the value
+// rewritten to Foreman's identity on every forwarded request.
+func (r *Registry) SetDeclaredID(id, declaredID string) {
+	if id == "" || declaredID == "" {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	d, ok := r.daemons[id]
+	if !ok {
+		return
+	}
+	d.DeclaredID = declaredID
+	r.daemons[id] = d
+}
+
+// SetDaemonCapabilities records the daemon's HTTP capability set.
+func (r *Registry) SetDaemonCapabilities(id string, capabilities []string) {
+	if id == "" || len(capabilities) == 0 {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	d, ok := r.daemons[id]
+	if !ok {
+		return
+	}
+	d.Capabilities = normalizeRuntimes(capabilities)
+	r.daemons[id] = d
+}
+
+// CapabilitiesInWorkspace is the union of the online daemons' HTTP
+// capabilities, sorted. It is what the claim advertises upstream.
+func (r *Registry) CapabilitiesInWorkspace(workspaceID string) []string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	seen := map[string]struct{}{}
+	for _, d := range r.daemons {
+		if !d.Online || (workspaceID != "" && d.WorkspaceID != workspaceID) {
+			continue
+		}
+		for _, capability := range d.Capabilities {
+			seen[capability] = struct{}{}
+		}
+	}
+	out := make([]string, 0, len(seen))
+	for capability := range seen {
+		out = append(out, capability)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// SetDaemonModels records the model list a daemon reported for one runtime.
+// A model result is also proof the daemon serves that runtime, so a result
+// that arrives before the next registration still rebuilds the row.
+func (r *Registry) SetDaemonModels(daemonID, runtimeID string, models []Model, at time.Time) {
+	if daemonID == "" || runtimeID == "" {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	d, ok := r.daemons[daemonID]
+	if !ok {
+		d = Daemon{ID: daemonID, RegisteredAt: at}
+	}
+	if d.Models == nil {
+		d.Models = map[string][]Model{}
+	}
+	d.Models[runtimeID] = append([]Model(nil), models...)
+	if !containsString(d.Runtimes, runtimeID) {
+		d.Runtimes = append(d.Runtimes, runtimeID)
+		sort.Strings(d.Runtimes)
+	}
+	d.Online = true
+	d.LastSeen = at
+	r.daemons[daemonID] = d
+}
+
+// DaemonHoldsRuntime reports whether the daemon currently carries runtimeID.
+// A model report is not evidence that a runtime a daemon explicitly
+// deregistered came back; only a register/heartbeat is.
+func (r *Registry) DaemonHoldsRuntime(daemonID, runtimeID string) bool {
+	if daemonID == "" || runtimeID == "" {
+		return false
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	d, ok := r.daemons[daemonID]
+	return ok && containsString(d.Runtimes, runtimeID)
+}
+
+// SetDaemonModelsIfHeld updates a daemon's model list only when the daemon
+// still carries the runtime. Unlike SetDaemonModels it never creates the row
+// or adds the runtime, so a model report that crosses a deregister cannot
+// resurrect the departed aggregate record.
+func (r *Registry) SetDaemonModelsIfHeld(daemonID, runtimeID string, models []Model, at time.Time) bool {
+	if daemonID == "" || runtimeID == "" {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	d, ok := r.daemons[daemonID]
+	if !ok || !containsString(d.Runtimes, runtimeID) {
+		return false
+	}
+	if d.Models == nil {
+		d.Models = map[string][]Model{}
+	}
+	d.Models[runtimeID] = append([]Model(nil), models...)
+	d.Online = true
+	d.LastSeen = at
+	r.daemons[daemonID] = d
+	return true
+}
+
+// DaemonSupportsModel answers whether a daemon's authoritative model list for
+// runtimeID contains model. known is false when no authoritative list has been
+// observed, in which case the caller must not constrain dispatch.
+func (r *Registry) DaemonSupportsModel(daemonID, runtimeID, model string) (supported, known bool) {
+	if model == "" || runtimeID == "" {
+		return true, false
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	d, ok := r.daemons[daemonID]
+	if !ok {
+		return false, false
+	}
+	models := d.Models[runtimeID]
+	authoritative := false
+	for _, m := range models {
+		if !m.Authoritative {
+			continue
+		}
+		authoritative = true
+		if modelMatches(m, model) {
+			return true, true
+		}
+	}
+	return false, authoritative
+}
+
+// RuntimeGroups aggregates the workspace's runtime rows: each upstream runtime
+// id with its backing daemons and the union of the model lists they reported.
+func (r *Registry) RuntimeGroups(workspaceID string) []RuntimeGroup {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	groups := map[string]*RuntimeGroup{}
+	models := map[string]map[string]*ModelAvailability{}
+	for _, d := range r.daemons {
+		if workspaceID != "" && d.WorkspaceID != workspaceID {
+			continue
+		}
+		for _, runtimeID := range d.Runtimes {
+			g, ok := groups[runtimeID]
+			if !ok {
+				g = &RuntimeGroup{RuntimeID: runtimeID}
+				groups[runtimeID] = g
+				models[runtimeID] = map[string]*ModelAvailability{}
+			}
+			g.Daemons = append(g.Daemons, d.ID)
+			if d.Online {
+				g.Online = true
+			}
+			for _, m := range d.Models[runtimeID] {
+				key := m.Provider + "\x00" + m.ID
+				av, ok := models[runtimeID][key]
+				if !ok {
+					av = &ModelAvailability{ID: m.ID, Label: m.Label, Provider: m.Provider}
+					models[runtimeID][key] = av
+				}
+				if av.Label == "" {
+					av.Label = m.Label
+				}
+				if m.Authoritative {
+					av.Authoritative = true
+				}
+				av.Daemons = append(av.Daemons, d.ID)
+			}
+		}
+	}
+	out := make([]RuntimeGroup, 0, len(groups))
+	for runtimeID, g := range groups {
+		sort.Strings(g.Daemons)
+		g.Daemons = dedupeSorted(g.Daemons)
+		for _, av := range models[runtimeID] {
+			sort.Strings(av.Daemons)
+			av.Daemons = dedupeSorted(av.Daemons)
+			g.Models = append(g.Models, *av)
+		}
+		sort.Slice(g.Models, func(i, j int) bool {
+			if g.Models[i].Provider != g.Models[j].Provider {
+				return g.Models[i].Provider < g.Models[j].Provider
+			}
+			return g.Models[i].ID < g.Models[j].ID
+		})
+		out = append(out, *g)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].RuntimeID < out[j].RuntimeID })
+	return out
+}
+
+// modelMatches compares an agent's model selector with one discovered model.
+// Catalogs usually report the bare id while the agent may carry a
+// provider-prefixed selector; both forms match.
+func modelMatches(m Model, requested string) bool {
+	if m.ID == requested {
+		return true
+	}
+	if m.Provider != "" && strings.HasPrefix(requested, m.Provider+"/") {
+		return m.ID == strings.TrimPrefix(requested, m.Provider+"/")
+	}
+	return false
+}
+
+// AddDaemonRuntime records one runtime the daemon demonstrated it serves
+// (heartbeat or claim). It is how the registry rebuilds itself after a
+// restart without waiting for a fresh registration.
+func (r *Registry) AddDaemonRuntime(id, runtimeID string, at time.Time) {
+	if id == "" || runtimeID == "" {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	d, ok := r.daemons[id]
+	if !ok {
+		d = Daemon{ID: id, RegisteredAt: at}
+	}
+	for _, have := range d.Runtimes {
+		if have == runtimeID {
+			d.Online = true
+			d.LastSeen = at
+			r.daemons[id] = d
+			return
+		}
+	}
+	d.Runtimes = append(d.Runtimes, runtimeID)
+	sort.Strings(d.Runtimes)
+	d.Online = true
+	d.LastSeen = at
+	r.daemons[id] = d
+}
+
+// RemoveDaemonRuntimes drops the named runtimes from a daemon and marks it
+// offline when none remain. A daemon may deregister one runtime (a broken CLI
+// or a disabled profile) while the rest of it keeps serving.
+func (r *Registry) RemoveDaemonRuntimes(id string, runtimeIDs []string) (Daemon, bool) {
+	if id == "" || len(runtimeIDs) == 0 {
+		return Daemon{}, false
+	}
+	drop := make(map[string]struct{}, len(runtimeIDs))
+	for _, rid := range runtimeIDs {
+		drop[rid] = struct{}{}
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	d, ok := r.daemons[id]
+	if !ok {
+		return Daemon{}, false
+	}
+	kept := make([]string, 0, len(d.Runtimes))
+	for _, rid := range d.Runtimes {
+		if _, gone := drop[rid]; !gone {
+			kept = append(kept, rid)
+		}
+	}
+	for _, rid := range runtimeIDs {
+		delete(d.Models, rid)
+	}
+	d.Runtimes = kept
+	if len(kept) == 0 {
+		d.Online = false
+	}
+	r.daemons[id] = d
+	return copyDaemon(d), true
+}
+
+// SetDaemonOffline marks one daemon offline.
+func (r *Registry) SetDaemonOffline(id string) (Daemon, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	d, ok := r.daemons[id]
+	if !ok {
+		return Daemon{}, false
+	}
+	d.Online = false
+	r.daemons[id] = d
+	return copyDaemon(d), true
+}
+
+// ExpireStale marks offline every daemon whose last contact is older than
+// after, returning the rows it flipped.
+func (r *Registry) ExpireStale(now time.Time, after time.Duration) []Daemon {
+	if after <= 0 {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out []Daemon
+	for id, d := range r.daemons {
+		if !d.Online || d.LastSeen.IsZero() || now.Sub(d.LastSeen) <= after {
+			continue
+		}
+		d.Online = false
+		r.daemons[id] = d
+		out = append(out, copyDaemon(d))
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out
+}
+
+// Daemon returns one daemon row.
+func (r *Registry) Daemon(id string) (Daemon, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	d, ok := r.daemons[id]
+	return copyDaemon(d), ok
+}
+
+// Daemons returns every known daemon in registration order.
+func (r *Registry) Daemons() []Daemon {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make([]Daemon, 0, len(r.daemons))
+	for _, d := range r.daemons {
+		out = append(out, copyDaemon(d))
+	}
+	sortDaemons(out)
+	return out
+}
+
+// DaemonsInWorkspace returns a workspace's daemons in registration order.
+func (r *Registry) DaemonsInWorkspace(workspaceID string) []Daemon {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make([]Daemon, 0, len(r.daemons))
+	for _, d := range r.daemons {
+		if workspaceID != "" && d.WorkspaceID != workspaceID {
+			continue
+		}
+		out = append(out, copyDaemon(d))
+	}
+	sortDaemons(out)
+	return out
+}
+
+// IdleDaemonsInWorkspace returns the online daemons of a workspace that hold
+// no assigned or running task, in registration order.
+func (r *Registry) IdleDaemonsInWorkspace(workspaceID string) []Daemon {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	busy := make(map[string]bool, len(r.daemons))
+	for _, e := range r.tasks {
+		if e.Assigned() && e.DaemonID != "" {
+			busy[e.DaemonID] = true
+		}
+	}
+	out := make([]Daemon, 0, len(r.daemons))
+	for _, d := range r.daemons {
+		if !d.Online || busy[d.ID] || len(d.Runtimes) == 0 {
+			continue
+		}
+		if workspaceID != "" && d.WorkspaceID != workspaceID {
+			continue
+		}
+		out = append(out, copyDaemon(d))
+	}
+	sortDaemons(out)
+	return out
+}
+
+// OnlineBackersOfRuntime returns the online daemons that still hold runtimeID.
+// It is the aggregate's liveness answer: the upstream runtime row may go
+// offline only when this set is empty.
+func (r *Registry) OnlineBackersOfRuntime(runtimeID string) []string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make([]string, 0, len(r.daemons))
+	for _, d := range r.daemons {
+		if d.Online && d.HoldsRuntime(runtimeID) {
+			out = append(out, d.ID)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// RuntimeIDsInWorkspace is the union of the workspace's daemons' runtimes,
+// restricted to online daemons when onlineOnly is set.
+func (r *Registry) RuntimeIDsInWorkspace(workspaceID string, onlineOnly bool) []string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	seen := map[string]struct{}{}
+	for _, d := range r.daemons {
+		if workspaceID != "" && d.WorkspaceID != workspaceID {
+			continue
+		}
+		if onlineOnly && !d.Online {
+			continue
+		}
+		for _, id := range d.Runtimes {
+			seen[id] = struct{}{}
+		}
+	}
+	out := make([]string, 0, len(seen))
+	for id := range seen {
+		out = append(out, id)
+	}
+	sort.Strings(out)
+	return out
+}
 
 // ---- tasks ----
 
-// Put inserts a new entry. A task id already present is ErrDuplicateTask; a
-// terminal entry may never be re-inserted as live (ErrTerminalImmutable).
-func (r *Registry) Put(e TaskEntry) error {
+// PutClaim inserts a claimed task in the pending queue. A live duplicate is
+// ErrDuplicateTask; the dispatcher checks the settled index before calling.
+func (r *Registry) PutClaim(e TaskEntry) error {
 	if e.TaskID == "" {
 		return errors.New("task id is required")
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if old, ok := r.tasks[e.TaskID]; ok {
-		if old.IsTerminal() && !e.IsTerminal() {
-			return ErrTerminalImmutable
-		}
+	if _, ok := r.tasks[e.TaskID]; ok {
 		return ErrDuplicateTask
 	}
-	if e.State == StateTerminal {
-		return fmt.Errorf("%w: cannot insert a terminal entry", ErrTerminalImmutable)
+	e.DaemonID = ""
+	e.State = StatePending
+	if e.ClaimedAt.IsZero() {
+		e.ClaimedAt = r.now()
 	}
-	// A fresh live generation must not inherit the previous one's verdict: the
-	// retained index answers OwnerOf/DoneAt for re-dispatched ids otherwise.
-	r.forgetVerdictLocked(e.TaskID)
+	e.Payload = append([]byte(nil), e.Payload...)
+	delete(r.done, e.TaskID)
 	r.tasks[e.TaskID] = e
-	r.indexLocked(e)
 	return nil
 }
 
-// forgetVerdictLocked drops any retained verdict for a task id that is being
-// admitted as a new live generation.
-func (r *Registry) forgetVerdictLocked(taskID string) {
-	delete(r.done, taskID)
-	delete(r.doneOwner, taskID)
-	delete(r.doneWorkspace, taskID)
-}
-
-// BindOrInsert stores e, inserting it when absent and applying the daemon
-// binding when a live entry already exists from an earlier round that found no
-// idle daemon. It reports whether the entry was inserted.
-func (r *Registry) BindOrInsert(e TaskEntry) (TaskEntry, bool, error) {
-	if e.TaskID == "" {
-		return TaskEntry{}, false, errors.New("task id is required")
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	old, ok := r.tasks[e.TaskID]
-	if !ok {
-		if e.State == StateTerminal {
-			return TaskEntry{}, false, fmt.Errorf("%w: cannot insert a terminal entry", ErrTerminalImmutable)
-		}
-		r.forgetVerdictLocked(e.TaskID)
-		r.tasks[e.TaskID] = e
-		r.indexLocked(e)
-		return e, true, nil
-	}
-	if old.IsTerminal() {
-		return old, false, ErrTerminalImmutable
-	}
-	// Re-bind: the daemon choice and its runtime id are what the S-6 claim
-	// addresses; every other field stays as the entry already had it.
-	r.dropIndexLocked(old)
-	old.DaemonID = e.DaemonID
-	old.DaemonRuntimeID = e.DaemonRuntimeID
-	old.RuntimeID = e.RuntimeID
-	old.State = e.State
-	r.tasks[e.TaskID] = old
-	r.indexLocked(old)
-	return old, false, nil
-}
-
-// Update applies fn to the entry and stores the result. A terminal entry is
-// never rewritten into a live state.
-func (r *Registry) Update(taskID string, fn func(*TaskEntry)) (TaskEntry, bool) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	e, ok := r.tasks[taskID]
-	if !ok {
-		return TaskEntry{}, false
-	}
-	prevState := e.State
-	r.dropIndexLocked(e)
-	fn(&e)
-	if prevState == StateTerminal && e.State != StateTerminal {
-		e.State = prevState
-	}
-	r.tasks[taskID] = e
-	r.indexLocked(e)
-	return e, true
-}
-
-// Get returns one entry.
+// Get returns one live task.
 func (r *Registry) Get(taskID string) (TaskEntry, bool) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -176,47 +583,25 @@ func (r *Registry) GetInWorkspace(workspaceID, taskID string) (TaskEntry, bool) 
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	e, ok := r.tasks[taskID]
-	if !ok {
-		return TaskEntry{}, false
-	}
-	if workspaceID != "" && e.WorkspaceID != workspaceID {
+	if !ok || (workspaceID != "" && e.WorkspaceID != workspaceID) {
 		return TaskEntry{}, false
 	}
 	return e, true
 }
 
-// OwnerOf reports which daemon held a task, live or settled. It answers "" for
-// a task Foreman has never seen, or one already pruned from the settled index.
-// Row expiry is the prune's job: it drops the owner and workspace rows together
-// with the timestamp, so this lookup cannot disagree with IsDone.
-func (r *Registry) OwnerOf(taskID string) string {
+// List returns every live task ordered by claim instant.
+func (r *Registry) List() []TaskEntry {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	if e, ok := r.tasks[taskID]; ok {
-		return e.DaemonID
+	out := make([]TaskEntry, 0, len(r.tasks))
+	for _, e := range r.tasks {
+		out = append(out, e)
 	}
-	return r.doneOwner[taskID]
+	sortTasks(out)
+	return out
 }
 
-// SettledInWorkspace returns the retained terminal record of an
-// already-reclaimed task. v2 keeps the verdict instant in the settled index;
-// the full record is gone with the live row.
-func (r *Registry) SettledInWorkspace(workspaceID, taskID string) (TaskEntry, bool) {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	if e, ok := r.tasks[taskID]; ok {
-		if workspaceID != "" && e.WorkspaceID != workspaceID {
-			return TaskEntry{}, false
-		}
-		return e, true
-	}
-	if at, done := r.done[taskID]; done {
-		return TaskEntry{TaskID: taskID, WorkspaceID: workspaceID, State: StateTerminal, CompletedAt: at}, true
-	}
-	return TaskEntry{}, false
-}
-
-// ListInWorkspace lists a workspace's live rows ("" = every row).
+// ListInWorkspace lists a workspace's live tasks ("" = every task).
 func (r *Registry) ListInWorkspace(workspaceID string) []TaskEntry {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -227,131 +612,103 @@ func (r *Registry) ListInWorkspace(workspaceID string) []TaskEntry {
 		}
 		out = append(out, e)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].TaskID < out[j].TaskID })
+	sortTasks(out)
 	return out
 }
 
-// ByDaemonInWorkspace returns the entry handed to daemonID in workspaceID.
-func (r *Registry) ByDaemonInWorkspace(workspaceID, daemonID string) (TaskEntry, bool) {
+// PendingInWorkspace returns the unassigned queue in claim order.
+func (r *Registry) PendingInWorkspace(workspaceID string) []TaskEntry {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	e, ok := r.daemonTaskLocked(daemonID)
-	if !ok || e.WorkspaceID != workspaceID {
-		return TaskEntry{}, false
-	}
-	return e, true
-}
-
-// Delete drops a live entry (the terminal cleanup path); a terminal entry's
-// id stays in the settled index so a re-dispatch is still caught.
-func (r *Registry) Delete(taskID string) error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	e, ok := r.tasks[taskID]
-	if !ok {
-		return ErrUnknownTask
-	}
-	r.dropIndexLocked(e)
-	delete(r.tasks, taskID)
-	if e.IsTerminal() {
-		r.noteDoneLocked(e)
-	}
-	return nil
-}
-
-// ForgetVanished drops an entry whose task the server deleted (§4.6). The id
-// still lands in the settled index, without a verdict: the deletion is
-// remembered (a redelivery must not re-run the task), but no result is
-// invented for a run nobody observed. Without the index entry, a server
-// re-dispatch of the deleted id would pass IsDone and execute again.
-func (r *Registry) ForgetVanished(taskID string) error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	e, ok := r.tasks[taskID]
-	if !ok {
-		return ErrUnknownTask
-	}
-	r.dropIndexLocked(e)
-	delete(r.tasks, taskID)
-	r.noteDoneLocked(e)
-	return nil
-}
-
-// List returns every live entry, ordered by claim instant.
-func (r *Registry) List() []TaskEntry {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	out := make([]TaskEntry, 0, len(r.tasks))
+	var out []TaskEntry
 	for _, e := range r.tasks {
+		if e.State != StatePending || e.DaemonID != "" {
+			continue
+		}
+		if workspaceID != "" && e.WorkspaceID != workspaceID {
+			continue
+		}
 		out = append(out, e)
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].ClaimedAt.Equal(out[j].ClaimedAt) {
-			return out[i].TaskID < out[j].TaskID
-		}
-		return out[i].ClaimedAt.Before(out[j].ClaimedAt)
-	})
+	sortTasks(out)
 	return out
 }
 
-// Inflight counts live (non-terminal) entries.
-func (r *Registry) Inflight() int {
+// PendingCount counts the unassigned queue of a workspace.
+func (r *Registry) PendingCount(workspaceID string) int {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	n := 0
 	for _, e := range r.tasks {
-		if !e.IsTerminal() {
+		if e.State == StatePending && e.DaemonID == "" &&
+			(workspaceID == "" || e.WorkspaceID == workspaceID) {
 			n++
 		}
 	}
 	return n
 }
 
-// IsDone reports whether workspaceID's task reached terminal state inside the
-// retention window.
-func (r *Registry) IsDone(workspaceID, taskID string) bool {
+// ActiveTask returns the task currently assigned to daemonID, if any.
+func (r *Registry) ActiveTask(daemonID string) (TaskEntry, bool) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	at, ok := r.done[taskID]
-	if !ok {
-		return false
+	for _, e := range r.tasks {
+		if e.DaemonID == daemonID && e.Assigned() {
+			return e, true
+		}
 	}
-	// The index is keyed by task id alone, so the workspace the caller asks
-	// about has to be checked here: task ids are server-assigned UUIDs and
-	// collision is not a real risk, but a caller passing a workspace must not
-	// be told "done" for another workspace's settle.
-	if ws, ok := r.doneWorkspace[taskID]; ok && workspaceID != "" && ws != "" && ws != workspaceID {
-		return false
-	}
-	return r.now().Sub(at) < doneRetention
+	return TaskEntry{}, false
 }
 
-// DoneAt returns the verdict instant of a settled task.
-func (r *Registry) DoneAt(taskID string) (time.Time, bool) {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	at, ok := r.done[taskID]
-	return at, ok
-}
-
-// MarkDelivering commits the delivery: the payload is handed to the daemon.
-func (r *Registry) MarkDelivering(daemonID string, at time.Time, payload []byte) (TaskEntry, bool) {
+// Assign hands a pending task to a daemon.
+func (r *Registry) Assign(taskID, daemonID string, at time.Time) (TaskEntry, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	e, ok := r.daemonTaskLocked(daemonID)
-	if !ok {
+	e, ok := r.tasks[taskID]
+	if !ok || e.State != StatePending || e.DaemonID != "" {
 		return TaskEntry{}, false
 	}
-	if e.State == StatePending || e.State == StateDaemonRegistered {
-		e.State = StateDelivering
-	}
+	e.DaemonID = daemonID
+	e.State = StateAssigned
 	e.AssignedAt = at
-	e.Payload = append([]byte(nil), payload...)
-	r.tasks[e.TaskID] = e
+	e.WaitingLocalDir = false
+	r.tasks[taskID] = e
 	return e, true
 }
 
-// MarkStarted records the S8 start fact: the daemon accepted the task.
+// ReleaseUnstarted returns an assigned-but-unstarted task to the queue. It
+// only acts on the assignment the caller observed (expectedAssigned): a task
+// that was released and handed to another daemon in the meantime keeps its new
+// binding.
+func (r *Registry) ReleaseUnstarted(taskID string, expectedAssigned time.Time) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	e, ok := r.tasks[taskID]
+	if !ok || e.State != StateAssigned || !e.StartedAt.IsZero() || !e.AssignedAt.Equal(expectedAssigned) {
+		return false
+	}
+	e.DaemonID = ""
+	e.State = StatePending
+	e.AssignedAt = time.Time{}
+	e.WaitingLocalDir = false
+	r.tasks[taskID] = e
+	return true
+}
+
+// MarkWaitingLocalDir records a forwarded wait-local-directory report.
+func (r *Registry) MarkWaitingLocalDir(taskID string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	e, ok := r.tasks[taskID]
+	if !ok || e.IsTerminal() {
+		return false
+	}
+	e.WaitingLocalDir = true
+	r.tasks[taskID] = e
+	return true
+}
+
+// MarkStarted records an observed start report.
 func (r *Registry) MarkStarted(taskID string, at time.Time) (TaskEntry, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -367,10 +724,9 @@ func (r *Registry) MarkStarted(taskID string, at time.Time) (TaskEntry, bool) {
 	return e, true
 }
 
-// MarkTerminal writes the verdict. It is the single terminal write path: the
-// entry becomes terminal, the settled index learns the instant, and the daemon
-// slot is released. first reports whether this call settled it.
-func (r *Registry) MarkTerminal(taskID string, result Result, reason string, at time.Time) (TaskEntry, bool, error) {
+// MarkTerminal records an observed terminal report. The live row leaves the
+// table; the settled index keeps it for duplicate suppression and ops reads.
+func (r *Registry) MarkTerminal(taskID string, result Result, at time.Time) (TaskEntry, bool, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	e, ok := r.tasks[taskID]
@@ -382,288 +738,283 @@ func (r *Registry) MarkTerminal(taskID string, result Result, reason string, at 
 	}
 	e.State = StateTerminal
 	e.Result = result
-	e.FailureReason = reason
 	e.CompletedAt = at
-	r.dropIndexLocked(e)
-	r.tasks[taskID] = e
-	r.noteDoneLocked(e)
+	r.noteSettledLocked(e)
+	delete(r.tasks, taskID)
 	return e, true, nil
 }
 
-// SetLeaseKeepUntil records the server's prepare-lease deadline (§10) as a
-// projection for the ops view. Nothing in the scheduling path reads it, so a
-// convergence round restamping it cannot change a decision.
+// OfflineTasks releases a daemon's work when it goes away. An unstarted task
+// returns to the pending queue; a running task is dropped locally (the work
+// died with the daemon) and remembered as settled so a re-claim of the same id
+// cannot run it twice.
+func (r *Registry) OfflineTasks(daemonID string) (requeued, dropped []string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.releaseTasksLocked(func(e TaskEntry) bool { return e.DaemonID == daemonID })
+}
+
+// OfflineTasksForRuntime releases only the daemon's work bound to one runtime,
+// used when a daemon deregisters a single runtime and keeps the others.
+func (r *Registry) OfflineTasksForRuntime(daemonID, runtimeID string) (requeued, dropped []string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.releaseTasksLocked(func(e TaskEntry) bool {
+		return e.DaemonID == daemonID && e.RuntimeID == runtimeID
+	})
+}
+
+// releaseTasksLocked applies the requeue-or-drop rule to the tasks matched by
+// match. Unstarted work returns to the queue; started work died with the
+// runtime and is remembered as settled without a verdict.
+func (r *Registry) releaseTasksLocked(match func(TaskEntry) bool) (requeued, dropped []string) {
+	for id, e := range r.tasks {
+		if e.IsTerminal() || !match(e) {
+			continue
+		}
+		if e.StartedAt.IsZero() {
+			e.DaemonID = ""
+			e.State = StatePending
+			e.AssignedAt = time.Time{}
+			e.WaitingLocalDir = false
+			r.tasks[id] = e
+			requeued = append(requeued, id)
+			continue
+		}
+		e.State = StateTerminal
+		e.CompletedAt = r.now()
+		r.noteSettledLocked(e)
+		delete(r.tasks, id)
+		dropped = append(dropped, id)
+	}
+	sort.Strings(requeued)
+	sort.Strings(dropped)
+	return requeued, dropped
+}
+
+// SetLeaseKeepUntil records the prepare-lease window projected for ops.
 func (r *Registry) SetLeaseKeepUntil(taskID string, until time.Time) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	e, ok := r.tasks[taskID]
-	if !ok || e.IsTerminal() {
+	if !ok {
 		return
 	}
 	e.LeaseKeepUntil = until
 	r.tasks[taskID] = e
 }
 
-// SetTokenHash records the delivered credential's digest (ADR-017).
-func (r *Registry) SetTokenHash(taskID, hash string) error {
+// Release drops a live row without a verdict. It is the rejected-terminal-report
+// path: the daemon is done with the task, but the upstream did not settle it,
+// so a later re-claim of the same id must be allowed to run it again.
+func (r *Registry) Release(taskID string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if _, ok := r.tasks[taskID]; !ok {
+		return false
+	}
+	delete(r.tasks, taskID)
+	return true
+}
+
+// Forget drops a task whose server record vanished.
+func (r *Registry) Forget(taskID string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	e, ok := r.tasks[taskID]
 	if !ok {
 		return ErrUnknownTask
 	}
-	e.TokenHash = hash
-	r.tasks[taskID] = e
+	e.State = StateTerminal
+	e.CompletedAt = r.now()
+	r.noteSettledLocked(e)
+	delete(r.tasks, taskID)
 	return nil
 }
 
-// ---- daemons ----
-
-// PutRuntime inserts or replaces one daemon's row, preserving the learned
-// session set across re-registrations (a daemon that reconnects still holds
-// the session files it holds on disk).
-func (r *Registry) PutRuntime(rt Runtime) {
-	if rt.RuntimeID == "" || rt.DaemonID == "" {
-		return
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if prev, ok := r.runtimes[rt.RuntimeID]; ok && rt.Sessions == nil {
-		rt.Sessions = prev.Sessions
-	}
-	if rt.Sessions == nil {
-		rt.Sessions = map[string]bool{}
-	}
-	if rt.RegisteredAt.IsZero() {
-		rt.RegisteredAt = r.now()
-	}
-	r.runtimes[rt.RuntimeID] = rt
-	r.byRuntimeDaemon[rt.RuntimeID] = rt.DaemonID
-}
-
-// RuntimeByID returns a daemon row.
-func (r *Registry) RuntimeByID(runtimeID string) (Runtime, bool) {
+// Inflight counts live tasks.
+func (r *Registry) Inflight() int {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	rt, ok := r.runtimes[runtimeID]
-	return rt, ok
+	return len(r.tasks)
 }
 
-// Runtimes returns every daemon row in registration order.
-func (r *Registry) Runtimes() []Runtime {
+// IsDone reports whether a task id settled inside the retention window.
+func (r *Registry) IsDone(workspaceID, taskID string) bool {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	out := make([]Runtime, 0, len(r.runtimes))
-	for _, rt := range r.runtimes {
-		out = append(out, rt)
-	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].RegisteredAt.Equal(out[j].RegisteredAt) {
-			return out[i].RuntimeID < out[j].RuntimeID
-		}
-		return out[i].RegisteredAt.Before(out[j].RegisteredAt)
-	})
-	return out
-}
-
-// RuntimesForWorkspace returns the daemon rows of one workspace, online first,
-// in registration order. The C1 declaration is derived from this set.
-func (r *Registry) RuntimesForWorkspace(workspaceID string) []Runtime {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	out := make([]Runtime, 0, len(r.runtimes))
-	for _, rt := range r.runtimes {
-		if rt.WorkspaceID != workspaceID {
-			continue
-		}
-		out = append(out, rt)
-	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Online != out[j].Online {
-			return out[i].Online
-		}
-		if out[i].RegisteredAt.Equal(out[j].RegisteredAt) {
-			return out[i].RuntimeID < out[j].RuntimeID
-		}
-		return out[i].RegisteredAt.Before(out[j].RegisteredAt)
-	})
-	return out
-}
-
-// BusyFor counts the non-terminal tasks currently bound to the daemon with
-// the given runtime id. The count is derived from the task rows on every
-// call — never accumulated — so a daemon that reconnects mid-task, a lost
-// release, or a restart cannot leak a stale count (the counter has no
-// state to leak).
-func (r *Registry) BusyFor(runtimeID string) int {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	n := 0
-	for _, e := range r.tasks {
-		if e.IsTerminal() || e.DaemonRuntimeID != runtimeID {
-			continue
-		}
-		n++
-	}
-	return n
-}
-
-// TouchHeartbeat refreshes one daemon's liveness clock and marks it online.
-func (r *Registry) TouchHeartbeat(runtimeID string, at time.Time) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	rt, ok := r.runtimes[runtimeID]
+	rec, ok := r.done[taskID]
 	if !ok {
-		return
+		return false
 	}
-	rt.LastHeartbeatAt = at
-	rt.Online = true
-	r.runtimes[runtimeID] = rt
+	if workspaceID != "" && rec.workspace != "" && rec.workspace != workspaceID {
+		return false
+	}
+	return r.now().Sub(rec.at) < doneRetention
 }
 
-// SetRuntimeOffline marks a daemon offline (S19 or a lapsed heartbeat).
-func (r *Registry) SetRuntimeOffline(runtimeID string) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	rt, ok := r.runtimes[runtimeID]
+// SettledInWorkspace returns the retained record of a settled task.
+func (r *Registry) SettledInWorkspace(workspaceID, taskID string) (TaskEntry, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	rec, ok := r.done[taskID]
 	if !ok {
-		return
+		return TaskEntry{}, false
 	}
-	rt.Online = false
-	r.runtimes[runtimeID] = rt
+	if workspaceID != "" && rec.workspace != "" && rec.workspace != workspaceID {
+		return TaskEntry{}, false
+	}
+	return TaskEntry{
+		TaskID:      taskID,
+		WorkspaceID: rec.workspace,
+		DaemonID:    rec.owner,
+		State:       StateTerminal,
+		Result:      rec.result,
+		CompletedAt: rec.at,
+	}, true
 }
 
-// SetDaemonOffline marks every runtime one daemon registered offline, returning
-// the ids it flipped. Deregistration (C-14) carries a daemon identity, not a
-// runtime id: a daemon that declared several runtimes is gone as a whole, so
-// taking only one offline would leave the others dispatchable until the
-// heartbeat sweep caught up.
-func (r *Registry) SetDaemonOffline(daemonID string) []string {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	var flipped []string
-	for id, rt := range r.runtimes {
-		if rt.DaemonID != daemonID || !rt.Online {
-			continue
-		}
-		rt.Online = false
-		r.runtimes[id] = rt
-		flipped = append(flipped, id)
+// OwnerOf reports which daemon held a task, live or settled.
+func (r *Registry) OwnerOf(taskID string) string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if e, ok := r.tasks[taskID]; ok {
+		return e.DaemonID
 	}
-	sort.Strings(flipped)
-	return flipped
+	return r.done[taskID].owner
 }
 
-// ExpireStale marks offline every daemon whose last heartbeat is older than
-// staleAfter, returning the ids it flipped. A resident daemon that stops
-// heartbeating (crashed, partitioned, killed) never deregisters, so without
-// this sweep its row stays "online" forever and the dispatcher keeps handing
-// it tasks it can never claim. The heartbeat interval is 15s upstream, so a
-// sweep window of a few intervals tells a slow tick from a dead process.
-func (r *Registry) ExpireStale(now time.Time, staleAfter time.Duration) []string {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	var expired []string
-	for id, rt := range r.runtimes {
-		if !rt.Online || rt.LastHeartbeatAt.IsZero() {
-			continue
-		}
-		if now.Sub(rt.LastHeartbeatAt) <= staleAfter {
-			continue
-		}
-		rt.Online = false
-		r.runtimes[id] = rt
-		expired = append(expired, id)
+// ---- affinity ----
+
+// AffinityKey is the (workspace, issue, agent) triple. An incomplete triple
+// has no key: affinity only makes sense when both identities are known.
+func AffinityKey(workspaceID, issueID, agentID string) string {
+	if issueID == "" || agentID == "" {
+		return ""
 	}
-	return expired
+	return workspaceID + "\x00" + issueID + "\x00" + agentID
 }
 
-// LearnSession records that runtimeID now holds sessionID's files.
-func (r *Registry) LearnSession(workspaceID, sessionID, runtimeID string) {
-	if sessionID == "" || runtimeID == "" {
+// Affinity returns the daemon pinned to key, or "".
+func (r *Registry) Affinity(key string) string {
+	if key == "" {
+		return ""
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.affinity[key].daemonID
+}
+
+// SetAffinity pins key to daemonID.
+func (r *Registry) SetAffinity(key, daemonID string, at time.Time) {
+	if key == "" || daemonID == "" {
 		return
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	rt, ok := r.runtimes[runtimeID]
-	if !ok || rt.WorkspaceID != workspaceID {
-		return
+	r.affinity[key] = affinityEntry{daemonID: daemonID, at: at}
+}
+
+// PruneAffinity drops entries older than the affinity retention window.
+func (r *Registry) PruneAffinity(now time.Time) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for key, a := range r.affinity {
+		if now.Sub(a.at) >= affinityRetention {
+			delete(r.affinity, key)
+		}
 	}
-	if rt.Sessions == nil {
-		rt.Sessions = map[string]bool{}
-	}
-	rt.Sessions[sessionID] = true
-	r.runtimes[runtimeID] = rt
 }
 
 // ---- internal ----
 
-// daemonTaskLocked picks the task a daemon should be handed next: the oldest
-// non-terminal one bound to it. A daemon runs several tasks concurrently
-// (--max-concurrent-tasks), so the binding is a queue, not a single slot.
-func (r *Registry) daemonTaskLocked(daemonID string) (TaskEntry, bool) {
-	for _, id := range r.byDaemon[daemonID] {
-		e, ok := r.tasks[id]
-		if !ok || e.IsTerminal() || e.State == StateDelivering || e.State == StateRunning {
-			continue
-		}
-		return e, true
-	}
-	return TaskEntry{}, false
-}
-
-func (r *Registry) indexLocked(e TaskEntry) {
-	if e.DaemonID == "" || e.IsTerminal() {
-		return
-	}
-	for _, id := range r.byDaemon[e.DaemonID] {
-		if id == e.TaskID {
-			return
-		}
-	}
-	r.byDaemon[e.DaemonID] = append(r.byDaemon[e.DaemonID], e.TaskID)
-}
-
-func (r *Registry) dropIndexLocked(e TaskEntry) {
-	if e.DaemonID != "" {
-		if cur, ok := r.byDaemon[e.DaemonID]; ok {
-			out := cur[:0]
-			for _, id := range cur {
-				if id != e.TaskID {
-					out = append(out, id)
-				}
-			}
-			if len(out) == 0 {
-				delete(r.byDaemon, e.DaemonID)
-			} else {
-				r.byDaemon[e.DaemonID] = out
-			}
-		}
-	}
-}
-
-func (r *Registry) noteDoneLocked(e TaskEntry) {
+func (r *Registry) noteSettledLocked(e TaskEntry) {
 	at := e.CompletedAt
 	if at.IsZero() {
 		at = r.now()
 	}
-	r.done[e.TaskID] = at
-	// Note the owner unconditionally: a "" owner means "settled with no daemon
-	// binding", which is still an answer OwnerOf must not invent around.
-	r.doneOwner[e.TaskID] = e.DaemonID
-	if e.WorkspaceID != "" {
-		r.doneWorkspace[e.TaskID] = e.WorkspaceID
+	r.done[e.TaskID] = settled{
+		at: at, owner: e.DaemonID, workspace: e.WorkspaceID, result: e.Result,
 	}
-	r.pruneDoneLocked()
-}
-
-func (r *Registry) pruneDoneLocked() {
 	now := r.now()
-	for id, at := range r.done {
-		if now.Sub(at) >= doneRetention {
+	for id, rec := range r.done {
+		if now.Sub(rec.at) >= doneRetention {
 			delete(r.done, id)
-			delete(r.doneOwner, id)
-			delete(r.doneWorkspace, id)
 		}
 	}
+}
+
+func normalizeRuntimes(in []string) []string {
+	seen := make(map[string]struct{}, len(in))
+	out := make([]string, 0, len(in))
+	for _, id := range in {
+		if id == "" {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func copyDaemon(d Daemon) Daemon {
+	d.Runtimes = append([]string(nil), d.Runtimes...)
+	d.Models = copyModels(d.Models)
+	d.Capabilities = append([]string(nil), d.Capabilities...)
+	return d
+}
+
+func copyModels(in map[string][]Model) map[string][]Model {
+	if in == nil {
+		return nil
+	}
+	out := make(map[string][]Model, len(in))
+	for runtimeID, models := range in {
+		out[runtimeID] = append([]Model(nil), models...)
+	}
+	return out
+}
+
+func containsString(list []string, want string) bool {
+	for _, v := range list {
+		if v == want {
+			return true
+		}
+	}
+	return false
+}
+
+func dedupeSorted(list []string) []string {
+	if len(list) < 2 {
+		return list
+	}
+	out := list[:1]
+	for _, v := range list[1:] {
+		if v != out[len(out)-1] {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+func sortDaemons(out []Daemon) {
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].RegisteredAt.Equal(out[j].RegisteredAt) {
+			return out[i].ID < out[j].ID
+		}
+		return out[i].RegisteredAt.Before(out[j].RegisteredAt)
+	})
+}
+
+func sortTasks(out []TaskEntry) {
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].ClaimedAt.Equal(out[j].ClaimedAt) {
+			return out[i].TaskID < out[j].TaskID
+		}
+		return out[i].ClaimedAt.Before(out[j].ClaimedAt)
+	})
 }

@@ -5,8 +5,10 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/tsic404/foreman/internal/observability"
+	"github.com/tsic404/foreman/internal/registry"
 )
 
 func opsServer(t *testing.T, cfg observability.OpsConfig) *httptest.Server {
@@ -92,5 +94,37 @@ func TestOpsHealthzReflectsStoppedComponent(t *testing.T) {
 	}
 	if !strings.Contains(body, "claim-loop") {
 		t.Fatalf("body = %s, want the stopped component named", body)
+	}
+}
+
+func TestPayloadPreviewRedactsCredentials(t *testing.T) {
+	reg := registry.New()
+	payload := []byte(`{"id":"t1","auth_token":"mat_secret123456","remote_mcp_daemon_token":"mdt_secret123456","agent":{"instructions":"hello","custom_env":{"OPENAI_API_KEY":"sk-secret","OLLAMA_BASE_URL":"http://model"}},"workspace_context":"normal"}`)
+	if err := reg.PutClaim(registry.TaskEntry{TaskID: "t1", WorkspaceID: "ws-1", Payload: payload}); err != nil {
+		t.Fatalf("PutClaim: %v", err)
+	}
+	if _, ok := reg.Assign("t1", "worker", time.Now()); !ok {
+		t.Fatal("Assign failed")
+	}
+	h := observability.NewOpsHandler(nil, reg, observability.OpsConfig{
+		Credentials:  []observability.OpsCredential{{Token: "ops-tok"}},
+		WorkspaceIDs: []string{"ws-1"},
+	})
+	srv := httptest.NewServer(h)
+	t.Cleanup(srv.Close)
+
+	code, body := get(t, srv.URL+"/foreman/tasks/t1/payload-preview", "ops-tok")
+	if code != http.StatusOK {
+		t.Fatalf("preview = %d (%s)", code, body)
+	}
+	for _, secret := range []string{"mat_secret123456", "mdt_secret123456", "sk-secret"} {
+		if strings.Contains(body, secret) {
+			t.Fatalf("payload preview leaked %q: %s", secret, body)
+		}
+	}
+	for _, keep := range []string{"hello", "http://model", "normal"} {
+		if !strings.Contains(body, keep) {
+			t.Fatalf("payload preview lost %q: %s", keep, body)
+		}
 	}
 }

@@ -34,7 +34,6 @@ type TaskIndex interface {
 // to slog.Default.
 type OpsConfig struct {
 	Version        string
-	JobImage       string
 	RegisterSource func() map[string]any
 	// Credentials are the bearer credentials every ops request must present
 	// (§2.2 S-25). Empty refuses every request: the surface never answers
@@ -81,9 +80,9 @@ func (h *OpsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 // NewOpsHandler mounts the ops surface (§2.2 S-25): /metrics plus /foreman/*,
-// served on its own listener (the Job face mounts only /api). Every request
+// served on its own listener (the daemon face mounts only /api). Every request
 // must present one of cfg.Credentials as a bearer token; without one the
-// answer is 401 and no route is reached, so a Job Token — a credential of the
+// answer is 401 and no route is reached, so a daemon credential — a credential of the
 func NewOpsHandler(metrics *Metrics, index TaskIndex, cfg OpsConfig) *OpsHandler {
 	if cfg.StartedAt.IsZero() {
 		cfg.StartedAt = time.Now()
@@ -207,8 +206,8 @@ func NewOpsHandler(metrics *Metrics, index TaskIndex, cfg OpsConfig) *OpsHandler
 			writeError(w, http.StatusNotFound, "task not found")
 			return
 		}
-		// The served body is the entry's delivered payload — written by the S6
-		// delivery — and the window is the assignment until reclaim. A task not
+		// The served body is the entry's delivered payload — written when the
+		// daemon claimed it — and the window is the assignment until reclaim. A task not
 		// yet handed to a daemon holds only the claim-time payload (§9.3).
 		if !e.Assigned() || len(e.Payload) == 0 {
 			writeError(w, http.StatusNotFound, "payload unavailable")
@@ -216,10 +215,10 @@ func NewOpsHandler(metrics *Metrics, index TaskIndex, cfg OpsConfig) *OpsHandler
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(e.Payload)
+		_, _ = w.Write(redactPayload(e.Payload))
 	})
-	// S31 is read-only by design: it reports the startup discovery, the C1
-	// declaration and the catalog slots, and can never trigger a discovery or
+	// The register-source view is read-only by design: it reports the daemons
+	// Foreman knows and the runtimes they registered, and can never trigger a discovery or
 	// a refresh (ADR-025). The answer is cropped to the caller's grant: a
 	// workspace the credential cannot read is absent, not rendered empty.
 	registerFn("GET /foreman/register-source", func(w http.ResponseWriter, r *http.Request) {
@@ -230,10 +229,7 @@ func NewOpsHandler(metrics *Metrics, index TaskIndex, cfg OpsConfig) *OpsHandler
 		writeJSON(w, http.StatusOK, handler.cropToGrant(r, cfg.RegisterSource()))
 	})
 	registerFn("GET /foreman/version", func(w http.ResponseWriter, _ *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]string{
-			"version":   cfg.Version,
-			"job_image": cfg.JobImage,
-		})
+		writeJSON(w, http.StatusOK, map[string]string{"version": cfg.Version})
 	})
 	handler.dispatch = mux.ServeHTTP
 	return handler
@@ -310,7 +306,7 @@ func (h *OpsHandler) cropToGrant(r *http.Request, view map[string]any) map[strin
 	return cropped
 }
 
-// NewHealthHandler serves the Job face's liveness probe input: the liveness
+// NewHealthHandler serves the daemon face's liveness probe input: the liveness
 // verdict alone, with no task, workspace or runtime identity field, so a Job
 // pod reading it learns nothing about another workspace (§2.2 S-25). The ops
 // surface answers the same shape behind its credential.

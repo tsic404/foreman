@@ -10,7 +10,7 @@ import (
 )
 
 // tokenPattern matches the wire form of every credential Foreman handles
-// (Job Token fmj_, server mdt_/mul_, task mat_). Log lines must never carry
+// (daemon credential, server mdt_/mul_). Log lines must never carry
 // a token in clear (§9.1); the redacting handler below makes that
 // structural instead of relying on call-site discipline.
 var tokenPattern = regexp.MustCompile(`(fmj|mdt|mul|mat)_[A-Za-z0-9_-]{8,}`)

@@ -33,9 +33,8 @@ func TestMetricsExposeAllDesignedNames(t *testing.T) {
 		metricTasksTotal, metricTaskClaimsTotal, metricClaimErrorsTotal,
 		metricInflightJobs,
 		metricForwardTotal, metricForwardLatency, metricAuthFailuresTotal,
-		metricTokenUsageTotal, metricDuplicateDispatch,
-		metricDeliveryClaimsTotal, metricDeliveryLatency,
-		metricCredReclaimTotal, metricJobDrainSeconds,
+		metricDuplicateDispatch, metricDeliveryClaimsTotal,
+		metricDeliveryLatency,
 	} {
 		if !strings.Contains(out, name) {
 			t.Fatalf("metric %s missing from exposition:\n%s", name, out)
@@ -49,14 +48,12 @@ func TestMetricsCardinalityDiscipline(t *testing.T) {
 	m.TaskClaimed()
 	m.TaskTerminal(ResultCompleted)
 	m.InflightJobs(3)
-	m.TokenUsage("omp", "kimi", 100, 50, 30, 20)
 	m.Forward("complete", 200, 250*time.Millisecond)
-	m.Forward(ForwardAgentAPI, 502, time.Second)
+	m.Forward("api", 502, time.Second)
 	m.ClaimError("503")
 	m.AuthFailure("missing")
 	m.DuplicateDispatch()
 	m.AuthFailure("invalid")
-	m.CredReclaimed("task_terminated", 12.5)
 
 	out := scrape(t, m)
 	for _, bad := range []string{"task_id=", "issue_id=", "job_name=", "node_name="} {
@@ -66,17 +63,11 @@ func TestMetricsCardinalityDiscipline(t *testing.T) {
 	}
 	for _, want := range []string{
 		`foreman_tasks_total{result="completed"} 1`,
-		`foreman_token_usage_total{direction="input",model="kimi",provider="omp"} 100`,
-		`foreman_token_usage_total{direction="output",model="kimi",provider="omp"} 50`,
-		`foreman_token_usage_total{direction="cache_read",model="kimi",provider="omp"} 30`,
-		`foreman_token_usage_total{direction="cache_write",model="kimi",provider="omp"} 20`,
 		`foreman_forward_total{code="200",endpoint="complete"} 1`,
 		`foreman_claim_errors_total{code="503"} 1`,
 		`foreman_auth_failures_total{reason="missing"} 1`,
 		`foreman_duplicate_dispatch_total 1`,
 		`foreman_auth_failures_total{reason="invalid"} 1`,
-		`foreman_cred_reclaim_total{reason="task_terminated"} 1`,
-		`foreman_job_drain_seconds_count 1`,
 		`foreman_inflight_jobs 3`,
 		`foreman_task_claims_total 1`,
 	} {

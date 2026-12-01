@@ -119,7 +119,7 @@ func isPlaceholderCredential(token string) bool {
 }
 
 // opsAuth is the ops surface's authentication face: every request presents a
-// bearer credential, and nothing else — a Job Token is a credential of the
+// bearer credential, and nothing else — a daemon credential is a credential of the
 // other face and never authenticates here (§2.2 S-25).
 type opsAuth struct {
 	credentials []OpsCredential

@@ -14,8 +14,8 @@ const (
 	metricTasksTotal       = "foreman_tasks_total"
 	metricTaskClaimsTotal  = "foreman_task_claims_total"
 	metricClaimErrorsTotal = "foreman_claim_errors_total"
-	// S6 delivery face (ADR-032): the claim requests by result and the
-	// claim->commit latency.
+	// Local claim face: the claim answers by result and the claim → delivery
+	// latency.
 	metricDeliveryClaimsTotal = "foreman_delivery_claims_total"
 	metricDeliveryLatency     = "foreman_delivery_latency_seconds"
 
@@ -24,11 +24,7 @@ const (
 	metricForwardTotal      = "foreman_forward_total"
 	metricForwardLatency    = "foreman_forward_latency_seconds"
 	metricAuthFailuresTotal = "foreman_auth_failures_total"
-	metricTokenUsageTotal   = "foreman_token_usage_total"
 	metricDuplicateDispatch = "foreman_duplicate_dispatch_total"
-
-	metricCredReclaimTotal = "foreman_cred_reclaim_total"
-	metricJobDrainSeconds  = "foreman_job_drain_seconds"
 )
 
 const (
@@ -37,36 +33,23 @@ const (
 	ResultCancelled = "cancelled"
 )
 
-const (
-	ForwardAgentAPI = "agent-api"
-)
-
 var forwardEndpoints = []string{
-	"start", "progress", "messages", "usage", "complete", "fail",
-	"cancel-ack", "session", "wait-local-directory", ForwardAgentAPI,
+	"api", "start", "progress", "messages", "usage", "complete", "fail",
+	"cancel-ack", "session", "wait-local-directory", "context-receipt", "status",
 }
 
 const (
-	DeliveryClaimDelivered        = "delivered"
-	DeliveryClaimRedelivered      = "redelivered"
-	DeliveryClaimEmpty            = "empty"
-	DeliveryClaimEmptyUnconfirmed = "empty_unconfirmed"
+	DeliveryClaimDelivered = "delivered"
+	DeliveryClaimEmpty     = "empty"
 )
 
-var deliveryClaimResults = []string{
-	DeliveryClaimDelivered, DeliveryClaimRedelivered,
-	DeliveryClaimEmpty, DeliveryClaimEmptyUnconfirmed,
-}
+var deliveryClaimResults = []string{DeliveryClaimDelivered, DeliveryClaimEmpty}
 
 // authFailureReasons are the values the daemon credential check actually
 // reports: a missing header, an unknown token, and a token that does not
 // verify. Declaring any other value here would pre-initialize series that can
 // never move.
 var authFailureReasons = []string{"missing", "unknown", "invalid"}
-
-// credReclaimReasons is what reclaim actually sends. Only a terminal task is
-// reclaimed in v2, so that is the only reason.
-var credReclaimReasons = []string{"task_terminated"}
 
 type Metrics struct {
 	reg *prometheus.Registry
@@ -83,11 +66,7 @@ type Metrics struct {
 	forwardLatency *prometheus.HistogramVec
 	authFailures   *prometheus.CounterVec
 
-	tokenUsage        *prometheus.CounterVec
 	duplicateDispatch prometheus.Counter
-
-	credReclaims    *prometheus.CounterVec
-	jobDrainSeconds prometheus.Histogram
 }
 
 // NewMetrics builds the metric set on a fresh private registry. All series
@@ -110,11 +89,11 @@ func NewMetrics() *Metrics {
 	}, []string{"code"})
 	m.deliveryClaims = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: metricDeliveryClaimsTotal,
-		Help: "S6 task claims by result (delivered|redelivered|empty|empty_unconfirmed).",
+		Help: "Local task claims by result (delivered|empty).",
 	}, []string{"result"})
 	m.deliveryLatency = prometheus.NewHistogram(prometheus.HistogramOpts{
 		Name:    metricDeliveryLatency,
-		Help:    "claim -> committed S6 delivery latency.",
+		Help:    "claim -> local delivery latency.",
 		Buckets: []float64{0.05, 0.25, 1, 2.5, 5, 10, 30, 60, 120},
 	})
 
@@ -133,35 +112,19 @@ func NewMetrics() *Metrics {
 	}, []string{"endpoint"})
 	m.authFailures = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: metricAuthFailuresTotal,
-		Help: "Job Token verification failures by reason.",
+		Help: "Daemon credential verification failures by reason.",
 	}, []string{"reason"})
 
-	m.tokenUsage = prometheus.NewCounterVec(prometheus.CounterOpts{
-		Name: metricTokenUsageTotal,
-		Help: "Token usage from forwarded usage reports.",
-	}, []string{"provider", "model", "direction"})
 	m.duplicateDispatch = prometheus.NewCounter(prometheus.CounterOpts{
 		Name: metricDuplicateDispatch,
 		Help: "Server re-dispatches of an already-known task (must stay 0).",
-	})
-
-	m.credReclaims = prometheus.NewCounterVec(prometheus.CounterOpts{
-		Name: metricCredReclaimTotal,
-		Help: "Job Token credential reclaims by reason.",
-	}, []string{"reason"})
-	m.jobDrainSeconds = prometheus.NewHistogram(prometheus.HistogramOpts{
-		Name:    metricJobDrainSeconds,
-		Help:    "Task verdict -> credential reclaim duration.",
-		Buckets: []float64{1, 5, 15, 30, 60, 120, 300, 600},
 	})
 
 	collectors := []prometheus.Collector{
 		m.tasksTotal, m.taskClaims, m.claimErrors,
 		m.deliveryClaims, m.deliveryLatency,
 		m.inflightJobs, m.forwardTotal, m.forwardLatency,
-		m.authFailures, m.tokenUsage, m.duplicateDispatch,
-
-		m.credReclaims, m.jobDrainSeconds,
+		m.authFailures, m.duplicateDispatch,
 	}
 	for _, c := range collectors {
 		m.reg.MustRegister(c)
@@ -182,13 +145,6 @@ func NewMetrics() *Metrics {
 		m.authFailures.WithLabelValues(reason)
 	}
 
-	for _, direction := range []string{"input", "output", "cache_read", "cache_write"} {
-		m.tokenUsage.WithLabelValues("", "", direction)
-	}
-
-	for _, reason := range credReclaimReasons {
-		m.credReclaims.WithLabelValues(reason)
-	}
 	for _, result := range deliveryClaimResults {
 		m.deliveryClaims.WithLabelValues(result)
 	}
@@ -211,16 +167,6 @@ func (m *Metrics) TaskTerminal(result string) { m.tasksTotal.WithLabelValues(res
 // InflightJobs sets the current non-terminal entry count (§9.2).
 func (m *Metrics) InflightJobs(n int) { m.inflightJobs.Set(float64(n)) }
 
-// TokenUsage accumulates a forwarded usage report (§9.2). The upstream S-12
-// entry carries input/output and the two prompt-cache directions; the
-// optional cost figure stays with the upstream (ADR-009 decision 4).
-func (m *Metrics) TokenUsage(provider, model string, input, output, cacheRead, cacheWrite int64) {
-	m.tokenUsage.WithLabelValues(provider, model, "input").Add(float64(input))
-	m.tokenUsage.WithLabelValues(provider, model, "output").Add(float64(output))
-	m.tokenUsage.WithLabelValues(provider, model, "cache_read").Add(float64(cacheRead))
-	m.tokenUsage.WithLabelValues(provider, model, "cache_write").Add(float64(cacheWrite))
-}
-
 // Forward records one forwarded call's outcome and latency (§9.2).
 // endpoint takes the proxy's Endpoint string; "agent-api" for S29.
 func (m *Metrics) Forward(endpoint string, code int, d time.Duration) {
@@ -232,26 +178,17 @@ func (m *Metrics) Forward(endpoint string, code int, d time.Duration) {
 // "transport".
 func (m *Metrics) ClaimError(code string) { m.claimErrors.WithLabelValues(code).Inc() }
 
-// DeliveryClaim counts one task Job's S6 claim by result (ADR-032). result is
+// DeliveryClaim counts one local claim answer. result is
 // one of the deliveryClaimResults values, passed through the proxy's seam.
 func (m *Metrics) DeliveryClaim(result string) {
 	m.deliveryClaims.WithLabelValues(result).Inc()
 }
 
-// DeliveryLatency observes one committed S6 delivery's claim -> commit span
-// (ADR-032).
+// DeliveryLatency observes one local delivery's claim -> hand-over span.
 func (m *Metrics) DeliveryLatency(seconds float64) { m.deliveryLatency.Observe(seconds) }
 
 // DuplicateDispatch counts a server re-dispatch of a known task.
 func (m *Metrics) DuplicateDispatch() { m.duplicateDispatch.Inc() }
 
-// AuthFailure counts a Job Token verification failure by reason.
+// AuthFailure counts a daemon credential verification failure by reason.
 func (m *Metrics) AuthFailure(reason string) { m.authFailures.WithLabelValues(reason).Inc() }
-
-// CredReclaimed counts one credential reclaim by reason and observes how long
-// the task sat terminal before the slot was released (ADR-017).
-
-func (m *Metrics) CredReclaimed(reason string, drainSeconds float64) {
-	m.credReclaims.WithLabelValues(reason).Inc()
-	m.jobDrainSeconds.Observe(drainSeconds)
-}

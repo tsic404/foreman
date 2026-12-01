@@ -11,23 +11,111 @@ defensive form instead of being relied on.
 `github.com/multica-ai/multica@2ea01ae4` — the `v0.6.1` release commit, the same
 artifact the test cluster pins and the Job image carries.
 
-## S-12 token usage (contracts §9.2 / ADR-009 decision 4)
+## Transparent daemon forwarding (v2 gateway)
 
-Premise: the daemon's S-12 usage report is the wire source of the token
-metric. Each entry carries the provider, model and the four token counters;
-the optional cost figure is not consumed by Foreman.
+Premise: the daemon HTTP protocol carries the daemon identity in the register
+body and the claim body, not in a required header, and the daemon never adopts
+a rotated token. That is what lets Foreman forward everything verbatim under
+its own upstream identity.
 
 | Fact | Anchor |
 |---|---|
-| The daemon posts `{"usage":[{provider, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd_ticks?}]}` to `POST /api/daemon/tasks/{taskId}/usage` | `server/internal/daemon/client.go` → `(*Client).ReportTaskUsage` |
-| The usage entry carries the four token counters; `cost_usd_ticks` is optional | `server/internal/daemon/types.go` → `TaskUsageEntry` |
+| The daemon's HTTP client sets `X-Client-Platform`, `X-Client-Version`, `X-Client-OS` and `X-Client-Capabilities`; it does **not** set an `X-Daemon-Id` header. The bearer token is the request identity. | `server/internal/daemon/client.go` → `(*Client).setIdentityHeaders`, `(*Client).postJSONVia` |
+| The register body names `workspace_id`, `daemon_id`, `legacy_daemon_ids`, `device_name`, `cli_version`, `launched_by`, `runtimes` and `failed_profiles`, and the answer carries `runtimes`, `repos`, `repos_version` and `settings`. | `server/internal/daemon/daemon.go` → `(*Daemon).registerRuntimesForWorkspaceBatchLocked`, `(*Daemon).registerBuiltinRuntimesForWorkspaceLocked`; `server/internal/daemon/client.go` → `(*Client).Register`, `RegisterResponse` |
+| The batch claim is `POST /api/daemon/tasks/claim` with `{daemon_id, runtime_ids, max_tasks}`; the server rejects a `runtime_id` whose runtime row belongs to another daemon_id, so the claim must name Foreman's identity. Each returned task carries its own `runtime_id`. | `server/internal/daemon/client.go` → `(*Client).ClaimTasks`, `(*Client).claimTasksWithHints`; `server/cmd/server/router.go` → the daemon route group's `/tasks/claim`; `server/internal/handler/daemon.go` → `(*Handler).ClaimTasksByRuntime` |
+| The claim answer shape is built from the caller's `X-Client-Capabilities`; the pinned daemon's HTTP set is the `DaemonCapability*` constants minus `claim-poll-hints-v1` (that value is only advertised on the WS handshake). Foreman observes the HTTP set on each daemon's requests and advertises the workspace's online union on its claim, falling back to the pinned set before any daemon has spoken. | `server/internal/daemon/client.go` → `daemonHTTPClientCapabilities`, `daemonCommonCapabilities`; `server/pkg/protocol/messages.go` → the `DaemonCapability*` constants; `server/internal/handler/daemon.go` → `requestHasClientCapability` |
+| Token renewal is `POST /api/tokens/current/renew` and the daemon only logs `{expires_at, renewed}`; it never calls `SetToken` with the answer. Forwarding it under Foreman's credential is safe: the daemon keeps presenting its static Foreman credential. | `server/internal/daemon/client.go` → `(*Client).RenewToken`, `RenewTokenResponse`; `server/internal/daemon/daemon.go` → `(*Daemon).tryRenewToken`, `(*Daemon).SetToken` usage |
+| The daemon WebSocket is a separate `GET /api/daemon/ws` route; HTTP claim and heartbeat remain the fallback, and the HTTP capability set deliberately omits `claim-poll-hints-v1` because HTTP answers cannot drive the WS scheduler. | `server/cmd/server/router.go` → the daemon route group's `/ws`; `server/internal/daemon/client.go` → `daemonHTTPClientCapabilities` comment |
+
+**Scope of the premise.** Foreman forwards the daemon's own `X-Client-*`
+headers on passthrough calls but answers the workspace list locally, so a
+user-scoped upstream credential cannot make a daemon register outside its
+bound workspace. Request bodies are rewritten only in `daemon_id`,
+`legacy_daemon_ids`, `device_name` and the runtime display-name suffix; a
+deregister is narrowed to the runtimes whose last online backer is leaving;
+heartbeat answers gain a `pending_model_list` for the model fan-out, and the
+model-list reports are the one response-shaped body Foreman synthesizes (see
+the fan-out section). Everything else passes verbatim. Re-verify when the upstream daemon starts
+sending an identity header, changes the claim payload's identity field, or
+gates the claim answer on a capability Foreman does not advertise.
+
+## Opaque credentials: agent task token and remote-MCP token
+
+Premise: the daemon points the agent and its local MCP broker at the same base
+URL it uses for control-plane calls (`ServerBaseURL`, i.e. Foreman), so their
+requests traverse the gateway with credentials Foreman does not own. The
+gateway forwards those verbatim.
+
+| Fact | Anchor |
+|---|---|
+| The daemon injects `MULTICA_SERVER_URL=<ServerBaseURL>` and `MULTICA_TOKEN=<task.AuthToken>` into the agent; `AuthToken` is the task-scoped `mat_` credential minted by the server at claim time, and the daemon refuses to start the agent without it. | `server/internal/daemon/daemon.go` → `taskMulticaEnvironment`, `taskScopedAuthToken`, the `MULTICA_TOKEN` comment in the task launch path; `server/internal/daemon/types.go` → `Task.AuthToken`; `server/internal/handler/daemon.go` → `GenerateAgentTaskToken` in the claim path |
+| `ServerBaseURL` is `MULTICA_SERVER_URL` normalized to an HTTP base; the daemon's client and the agent env share it. | `server/internal/daemon/config.go` → `ServerBaseURL`, `NormalizeServerBaseURL`; `server/internal/daemon/daemon.go` → `NewClient(cfg.ServerBaseURL)` |
+| The local MCP broker calls the server with `task.RemoteMCPDaemonToken`, a short-lived daemon credential minted for the claim, on the same base URL: `getJSONWithToken`/`postJSONWithToken` set that value as the bearer instead of the client's long-lived token. | `server/internal/daemon/daemon.go` → `ResolveRemoteMCPCredential`, `InvokeAgentPluginHook` call sites; `server/internal/daemon/client.go` → `(*Client).ResolveRemoteMCPCredential`, `(*Client).InvokeAgentPluginHook`, `getJSONWithToken`, `postJSONWithToken`; `server/internal/handler/daemon.go` → `remoteMCPDaemonTokenForClaim` |
+| Plugin-hook invocation and plugin-MCP credential resolution are daemon routes but authenticate with that remote token, not the daemon's long-lived token. | `server/cmd/server/router.go` → `/api/daemon/tasks/{id}/plugin-hooks`, `/api/daemon/tasks/{id}/plugin-mcp/{contributionId}/credential`; `server/internal/daemon/client.go` → the two methods above |
+
+**Scope of the premise.** Foreman only rewrites requests whose bearer is one of
+its configured daemon tokens. Everything else — `mat_`, the remote-MCP token, a
+user PAT — is opaque: no body inspection, no id rewrite, no workspace
+substitution. A local answer on such a path would break the agent or its MCP
+broker.
+
+## Registration merge and task-lifecycle calls with shared runtime rows
+
+Premise: rewriting a daemon's registration identity to Foreman's collapses
+several upstream assumptions that hold for one daemon per runtime row. Two of
+them need local answers or a non-rewrite rule.
+
+| Fact | Anchor |
+|---|---|
+| `legacy_daemon_ids` is a migration list: the server looks up runtime rows by `(workspace, provider, daemon_id = legacy id)`, reassigns their agents and tasks onto the newly registered row, and deletes the old rows. Rewriting those ids to Foreman's id would match Foreman's other runtime rows and merge them into the registering daemon's row. | `server/internal/handler/daemon.go` → `(*Handler).DaemonRegister`, `mergeLegacyRuntimes`, `mergeLegacyRuntime`, `FindLegacyRuntimesByDaemonID` |
+| `recover-orphans` atomically fails every dispatched/running task the server believes belongs to the runtime row, then feeds them through the failure/retry pipeline. With several daemons sharing one row, one daemon's startup recovery would kill another daemon's in-flight runs. | `server/internal/handler/task_lifecycle.go` → `(*Handler).RecoverOrphanedTasks`, `TaskService.RecoverOrphanedTasksForRuntime`; `server/cmd/server/router.go` → `/runtimes/{runtimeId}/recover-orphans` |
+| `start` carries the task's `runtime_id` (and `dispatched_at`); it is the upstream runtime id the claim payload already names, so the proxy forwards it unchanged. | `server/internal/daemon/client.go` → `(*Client).StartTask` |
+| Deregistration takes named runtimes offline; it does not fail their tasks. A surviving daemon's heartbeat restores a shared row. `runtime_ids` is required (an empty list is a 400). | `server/internal/handler/daemon.go` → `(*Handler).DaemonDeregister`, `setRuntimeOffline` |
+| The next registration upserts the runtime row by `(workspace, daemon_id, provider, profile_id)` and stamps `device_info` from the request's trimmed `device_name`; a blank request value is stored blank. | `server/internal/handler/daemon.go` → `(*Handler).DaemonRegister`; `server/pkg/db/generated/*` → the agent-runtime upsert queries |
+| The HTTP heartbeat handler pops the model-list queue as well as the WS heartbeat ack, so model discovery still works when the WebSocket is unavailable. The HTTP answer is `{"status": ...}` plus optional `pending_update`, `pending_model_list: {id}`, `pending_local_skills`, `pending_local_skill_import(s)`; it does not echo `runtime_id`. | `server/internal/handler/daemon.go` → `(*Handler).DaemonHeartbeat`, `processHeartbeat`; `server/pkg/protocol/messages.go` → `DaemonHeartbeatPendingModelList` |
+| The model-list queue allows several pending requests per runtime; the heartbeat pops the **oldest** pending one and marks it running. A pending request times out after 30s; a running one after 60s. | `server/internal/handler/runtime_models.go` → `(*InMemoryModelListStore).Create/PopPending`, `modelListPendingTimeout`, `modelListRunningTimeout` |
+| A model-list report posts to `POST /api/daemon/runtimes/{runtimeId}/models/{requestId}/result` with `{status: "completed"|"failed", models, unavailable_models, supported?, error?, fallback?}`. The store completes the request by id; a terminal request ignores later reports with 200; the report's authorization is only the workspace-scoped daemon check, not a check that this daemon consumed the request. | `server/internal/handler/runtime_models.go` → `(*Handler).ReportModelListResult`, `ModelListStore.Complete/Fail`; `server/internal/handler/daemon.go` → `requireDaemonRuntimeAccess` |
+| `models` and `unavailable_models` are contractually disjoint: an unavailable entry must never appear in `models`, because clients render `models` as selectable. | `server/internal/handler/runtime_models.go` → `ModelEntry`, `UnavailableModelEntry` (the INVARIANT comment) |
+
+**Scope of the premise.** The local `recover-orphans` zero answer leaves a
+genuinely orphaned run to the server's runtime heartbeat sweeper (which has its
+own timeout). It does not suppress a real failure; it prevents one daemon from
+failing another's work. Re-verify if upstream starts scoping orphan recovery by
+something narrower than the runtime row.
+
+## Model-list fan-out with a shared runtime row
+
+Premise: the server asks one runtime row for its model list through the
+heartbeat ack, and the same row is backed by several daemons. Foreman answers
+that one question with the union of the backing daemons' reports.
+
+| Fact | Anchor |
+|---|---|
+| The server creates one request per UI ask (several may be pending for a runtime); the HTTP heartbeat pops the oldest pending request and returns its id in `pending_model_list.id`. The request is then `running` for 60s. | `server/internal/handler/runtime_models.go` → `(*Handler).InitiateListModels`, `(*InMemoryModelListStore).Create/PopPending`, `modelListPendingTimeout`, `modelListRunningTimeout`; `server/internal/handler/daemon.go` → `processHeartbeat` |
+| The daemon runs model discovery for the id it received and posts the result to the runtime's `/models/{requestId}/result`; it does not need the id to be minted by the server, so Foreman can hand the same id to the other backing daemons. | `server/internal/daemon/client.go` → `(*Client).ReportModelListResult`; the daemon's model-list handler (the id is only echoed into the path) |
+| The result handler accepts a report for the runtime's request from any workspace-scoped daemon identity; it completes the request by id and ignores terminal requests. One merged report is therefore enough. | `server/internal/handler/runtime_models.go` → `(*Handler).ReportModelListResult`; `server/internal/handler/daemon.go` → `requireDaemonRuntimeAccess` |
+| A report's `models` entries carry `id`, `label`, `provider`, `default`, `thinking`, `service_tiers`; `unavailable_models` entries carry `id`, `label`, `reason` and are advisory. The server caches a completed catalog unless it is a fallback or unsupported; a fallback report leaves the previous cache untouched. | `server/internal/handler/runtime_models.go` → `ModelEntry`, `UnavailableModelEntry`, `modelCatalogCacheDecision`, `cacheableModelCatalog`; `(*Handler).ReportModelListResult` |
+| The runtime row's model list is the aggregate's single catalog; the daemon-side per-runtime catalogs are not an upstream input to it. | `server/internal/handler/runtime_models.go` → `ModelListStore`; `(*Handler).ReportModelListResult` |
+
+**Scope of the premise.** The fan-out starts when the first daemon's heartbeat
+pops the server's pending request. Foreman keeps that request id for the
+triggering daemon, injects it into the other online backers' next HTTP
+heartbeat answer, records each report locally, and posts one merged result
+with the original id. A report that arrives without an active round is
+forwarded verbatim (the restart degradation). A newer pending request for the
+same runtime supersedes the round; the old round is still merged and sent with
+what it has before the new one starts. Foreman's per-daemon model matrix (the
+dispatch placement constraint) is updated independently from the same reports
+and is never the upstream catalog. Re-verify if upstream stops accepting a
+report from a daemon that did not pop the request, or changes the result body's
+disjointness/capability semantics.
 
 ## Skill-bundle resolve (contracts §1.8 / §7, ADR-045)
 
-Premise: the resolve response is content-addressed — the same reference set
-yields the same response body — and the request payload bytes carry no task or
-runtime identity, so a cache keyed on those bytes is sound across tasks and
-runtimes.
+Premise: the resident daemon resolves skill bundles itself, and Foreman
+forwards that request verbatim. The facts below are what make the passthrough
+safe: the response is a function of the request, and the daemon owns its own
+on-disk cache.
 
 | Fact | Anchor |
 |---|---|
@@ -46,35 +134,12 @@ and its resolve makes the upstream serve the *current* bundle for the same
 payload, so a cache hit replays the bundle that landed before the edit. That is
 the version-lag class the upstream daemon already has (it reuses its on-disk
 bundle for an unchanged ref across dispatches). Foreman v2 does not cache
-bundles itself — S-26 is forwarded to C-19 verbatim — so the window is the
-daemon's, not ours; a claim taken after the edit carries the new hash — a
-different payload, hence a different key. Re-verify this anchor when the
-upstream changes the resolve semantics (ADR-045 复审触发).
+bundles itself — the daemon's S-26 request is forwarded verbatim — so the
+window is the daemon's, not ours; a claim taken after the edit carries the new
+hash — a different payload, hence a different key. Re-verify this anchor when
+the upstream changes the resolve semantics (ADR-045 复审触发).
 
-## Project identity queries (contracts §4.1 / §8.5, ADR-048)
-
-Premise: the platform exposes the two read-only project-identity lookups
-ADR-048 relies on — a workspace project name resolved to its opaque project
-identifier at startup, and an issue's project identifier read once per claim —
-and Foreman can call them with its existing server credential.
-
-| Fact | Anchor |
-|---|---|
-| The claim payload carries the project identifier at its **top-level** `project_id` (omitted when the task has no project); `project_title` / `project_description` are prompt context and are not the identity | `server/internal/handler/agent.go` → `AgentTaskResponse.ProjectID`, `AgentTaskResponse.ProjectTitle` |
-| Listing a workspace's projects is `GET /api/projects?workspace_id=<uuid>`, answering `{"projects":[{id,title,…}],"total":N}`; the human-readable project name is `title` and the opaque identifier is `id` | `server/cmd/server/router.go` → the workspace-scoped `/api/projects` route group; `server/internal/handler/project.go` → `(*Handler).ListProjects`, `ProjectResponse` |
-| No server-side project-name filter exists (the list accepts only `status` / `priority`), so a policy key is resolved by exact equality over the returned list: zero matches = absent, more than one = ambiguous | `server/internal/handler/project.go` → `(*Handler).ListProjects` |
-| Reading one issue is `GET /api/issues/{id}?workspace_id=<uuid>`; the answer carries `project_id` (nullable — a task without a project), which is the claim-time answer | `server/cmd/server/router.go` → the `GET /api/issues/{id}` registration; `server/internal/handler/issue.go` → `(*Handler).GetIssue`, `IssueResponse.ProjectID` |
-| Both routes are user-API routes: they authenticate the bearer token through `middleware.Auth` (PAT / JWT / task token) inside the workspace-membership group. A daemon-only `mdt_` token is not accepted there, so these two queries need the `mul_` PAT form (`MULTICA_TOKEN` accepts both); a rejected call converges on the documented unavailable/failure class, never on a silent empty answer | `server/cmd/server/router.go` → the `middleware.RequireWorkspaceMember` group and its `middleware.Auth`; `server/internal/middleware/auth.go` → `Auth` |
-| There is **no** workspace-wide, visibility-independent agent-name lookup: `GET /api/agents` filters private agents by the caller's membership/ownership, so an absent answer is not the platform's authority. Foreman therefore concludes `unavailable` for agent policy keys (the documented degradation: warn, boot continues, agent section still matches by exact name). | `server/internal/handler/agent.go` → `(*Handler).ListAgents`; `server/internal/handler/agent_access.go` → `memberAllowedToViewAgent` |
-
-**Scope of the premise.** The project name resolution above reads the project's
-`title`; the design's excluded option was promoting the claim payload's
-`project_title` to an identity name, not failing to resolve a configured name
-through the platform's project list. Title uniqueness is not promised, which is
-why more than one exact match refuses startup as ambiguous (ADR-048 decision 2)
-rather than picking one.
-
-## Multi-workspace credential scope and probe registration (contracts §0 / §1.1 / §1.2 / §7, ADR-049)
+## Multi-workspace credential scope (contracts §0 / §1.1 / §1.2 / §7, ADR-049)
 
 Premise: the workspace set a credential can act for is answered by C-17, the
 daemon has no configuration that narrows its registration scope, and the
@@ -94,9 +159,8 @@ against the pinned artifact (`multica-ai/multica@2ea01ae4`).
 
 **Scope of the premise.** These anchors settle the *client* side: which
 workspace set a credential may act for, and what a cross-workspace request
-answers. The probe-side registration remains Foreman-local by contract (S-4
-captures it into the probe session; it is never forwarded upstream), so the
-probe's own daemon identity never reaches the server — the server-side runtime
-rows come only from Foreman's per-workspace C-1 with the deployment identity.
-Re-verify when upstream changes the daemon route group or the C-17 answer shape
-(protocol change ⇒ 提案, per 01-scope 变更触发条件).
+answers. In the v2 gateway the daemons' own register requests are forwarded
+under the deployment identity, so the server-side runtime rows come from that
+passthrough — there is no Foreman-side probe or synthetic registration
+behind them. Re-verify when upstream changes the daemon route group or the
+C-17 answer shape (protocol change ⇒ 提案, per 01-scope 变更触发条件).

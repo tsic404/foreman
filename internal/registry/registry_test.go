@@ -1,226 +1,210 @@
 package registry
 
 import (
-	"encoding/json"
 	"testing"
 	"time"
 )
 
-func testEntry(taskID, ws string) TaskEntry {
-	return TaskEntry{
-		TaskID: taskID, WorkspaceID: ws, DaemonID: "worker-" + taskID,
-		RuntimeID: "runtime-" + taskID, State: StatePending,
+func fixedClock(t *testing.T) (*Registry, *time.Time) {
+	t.Helper()
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	reg := New(WithClock(func() time.Time { return now }))
+	return reg, &now
+}
+
+func TestClaimAssignTerminalReleasesDaemon(t *testing.T) {
+	reg, now := fixedClock(t)
+	reg.PutDaemon(Daemon{ID: "a", WorkspaceID: "ws", Runtimes: []string{"rt-1"}})
+
+	if err := reg.PutClaim(TaskEntry{
+		TaskID: "t1", WorkspaceID: "ws", RuntimeID: "rt-1", Payload: []byte(`{"id":"t1"}`),
+	}); err != nil {
+		t.Fatalf("PutClaim: %v", err)
+	}
+	if _, ok := reg.ActiveTask("a"); ok {
+		t.Fatal("pending task must not hold a daemon slot")
+	}
+	if got := reg.PendingCount("ws"); got != 1 {
+		t.Fatalf("PendingCount = %d, want 1", got)
+	}
+	if _, ok := reg.Assign("t1", "a", *now); !ok {
+		t.Fatal("Assign failed")
+	}
+	if _, ok := reg.ActiveTask("a"); !ok {
+		t.Fatal("assigned task must hold the daemon slot")
+	}
+	if idle := reg.IdleDaemonsInWorkspace("ws"); len(idle) != 0 {
+		t.Fatalf("idle daemons = %v, want none", idle)
+	}
+	reg.MarkStarted("t1", *now)
+	if e, _ := reg.Get("t1"); e.State != StateRunning {
+		t.Fatalf("state = %s, want running", e.State)
+	}
+	if _, first, err := reg.MarkTerminal("t1", ResultCompleted, *now); err != nil || !first {
+		t.Fatalf("MarkTerminal = first %v err %v", first, err)
+	}
+	if _, ok := reg.Get("t1"); ok {
+		t.Fatal("terminal task must leave the live table")
+	}
+	if !reg.IsDone("ws", "t1") {
+		t.Fatal("terminal task must enter the settled index")
+	}
+	if idle := reg.IdleDaemonsInWorkspace("ws"); len(idle) != 1 {
+		t.Fatalf("idle daemons = %v, want the daemon back", idle)
+	}
+	if _, ok := reg.SettledInWorkspace("ws", "t1"); !ok {
+		t.Fatal("SettledInWorkspace must answer inside retention")
 	}
 }
 
-func TestLifecycleAndReclaim(t *testing.T) {
-	r := New(WithClock(func() time.Time { return time.Unix(100, 0) }))
-	if err := r.Put(testEntry("t1", "ws-1")); err != nil {
-		t.Fatalf("put: %v", err)
-	}
-	// Duplicate put refused.
-	if err := r.Put(testEntry("t1", "ws-1")); err == nil {
-		t.Fatal("duplicate put should fail")
-	}
-	// Deliver moves pending → delivering and sets the payload.
-	payload, _ := json.Marshal(map[string]string{"id": "t1"})
-	e, ok := r.MarkDelivering("worker-t1", r.Now(), payload)
-	if !ok || e.State != StateDelivering {
-		t.Fatalf("mark delivering: %+v ok=%v", e, ok)
-	}
-	// Start → running.
-	e, ok = r.MarkStarted("t1", r.Now())
-	if !ok || e.State != StateRunning {
-		t.Fatalf("mark started: %+v ok=%v", e, ok)
-	}
-	// Terminal is immutable: a second terminal write reports first=false.
-	e, first, err := r.MarkTerminal("t1", ResultCompleted, "", r.Now())
-	if err != nil || !first || e.State != StateTerminal {
-		t.Fatalf("mark terminal: %+v first=%v err=%v", e, first, err)
-	}
-	_, first, err = r.MarkTerminal("t1", ResultFailed, "", r.Now())
-	if err != nil || first {
-		t.Fatalf("second terminal write should report first=false, got first=%v err=%v", first, err)
-	}
-	if e.Result != ResultCompleted {
-		t.Fatalf("terminal result should stay completed, got %s", e.Result)
-	}
-	// The daemon index dropped, so a cross-check finds no live entry.
-	if _, ok := r.ByDaemonInWorkspace("ws-1", "worker-t1"); ok {
-		t.Fatal("terminal entry should drop the daemon index")
-	}
-	// Reclaim keeps the done marker.
-	if err := r.Delete("t1"); err != nil {
-		t.Fatalf("delete: %v", err)
-	}
-	if !r.IsDone("ws-1", "t1") {
-		t.Fatal("done marker should persist after reclaim")
-	}
-}
-
-func TestDaemonAffinityAndBusy(t *testing.T) {
-	r := New()
-	r.PutRuntime(Runtime{
-		RuntimeID: "d1", DaemonID: "d1", WorkspaceID: "ws-1",
-		Online: true, RegisteredAt: r.Now(),
-	})
-	r.LearnSession("ws-1", "sess-x", "d1")
-	rt, _ := r.RuntimeByID("d1")
-	if !rt.HoldsSession("sess-x") {
-		t.Fatal("daemon should hold learned session")
-	}
-	if r.BusyFor("d1") != 0 {
-		t.Fatal("new daemon starts idle")
-	}
-}
-
-func TestTerminalImmutableOnPut(t *testing.T) {
-	r := New()
-	if err := r.Put(testEntry("t1", "ws-1")); err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := r.MarkTerminal("t1", ResultFailed, "", r.Now()); err != nil {
-		t.Fatal(err)
-	}
-	live := testEntry("t1", "ws-1")
-	live.State = StatePending
-	if err := r.Put(live); err == nil {
-		t.Fatal("re-inserting a terminal task as live must be refused")
-	}
-}
-
-func TestExpireStaleMarksSilentDaemonsOffline(t *testing.T) {
-	r := New()
-	now := time.Now()
-	r.PutRuntime(Runtime{RuntimeID: "live", DaemonID: "d1", WorkspaceID: "ws", Online: true})
-	r.PutRuntime(Runtime{RuntimeID: "dead", DaemonID: "d2", WorkspaceID: "ws", Online: true})
-	r.TouchHeartbeat("live", now)
-	r.TouchHeartbeat("dead", now.Add(-2*time.Minute))
-
-	expired := r.ExpireStale(now, time.Minute)
-	if len(expired) != 1 || expired[0] != "dead" {
-		t.Fatalf("expired = %v, want [dead]", expired)
-	}
-	if rt, _ := r.RuntimeByID("live"); !rt.Online {
-		t.Fatal("a daemon that just heartbeat must stay online")
-	}
-	if rt, _ := r.RuntimeByID("dead"); rt.Online {
-		t.Fatal("a silent daemon must be marked offline")
-	}
-	// Second sweep is a no-op: the flag was already flipped.
-	if again := r.ExpireStale(now, time.Minute); len(again) != 0 {
-		t.Fatalf("second sweep expired %v, want none", again)
-	}
-}
-
-func TestDaemonHoldsSeveralTasks(t *testing.T) {
-	r := New()
-	now := time.Now()
-	r.PutRuntime(Runtime{RuntimeID: "d1", DaemonID: "d1", WorkspaceID: "ws", Online: true, RegisteredAt: now})
-	for _, id := range []string{"t1", "t2", "t3"} {
-		if err := r.Put(TaskEntry{
-			TaskID: id, WorkspaceID: "ws", DaemonID: "d1", DaemonRuntimeID: "d1",
-			State: StateDaemonRegistered, ClaimedAt: now, Payload: []byte(`{"id":"` + id + `"}`),
-		}); err != nil {
-			t.Fatalf("put %s: %v", id, err)
+func TestOfflineTasksReququesUnstartedDropsRunning(t *testing.T) {
+	reg, now := fixedClock(t)
+	reg.PutDaemon(Daemon{ID: "a", WorkspaceID: "ws", Runtimes: []string{"rt-1"}})
+	for _, id := range []string{"t-assigned", "t-running"} {
+		if err := reg.PutClaim(TaskEntry{TaskID: id, WorkspaceID: "ws", RuntimeID: "rt-1"}); err != nil {
+			t.Fatalf("PutClaim %s: %v", id, err)
+		}
+		if _, ok := reg.Assign(id, "a", *now); !ok {
+			t.Fatalf("Assign %s failed", id)
 		}
 	}
-	// Binding a second task must not hide the first: the old single-slot index
-	// overwrote it, so a daemon with two tasks could only ever be handed one
-	// and the other stranded until its lease lapsed.
-	seen := map[string]bool{}
-	for i := 0; i < 3; i++ {
-		e, ok := r.ByDaemonInWorkspace("ws", "d1")
-		if !ok {
-			t.Fatalf("iteration %d: daemon has no task", i)
-		}
-		if seen[e.TaskID] {
-			t.Fatalf("iteration %d: %s handed twice", i, e.TaskID)
-		}
-		seen[e.TaskID] = true
-		if _, ok := r.MarkDelivering("d1", now, e.Payload); !ok {
-			t.Fatalf("iteration %d: mark delivering %s failed", i, e.TaskID)
-		}
-		if i == 0 && r.BusyFor("d1") != 3 {
-			t.Fatalf("busy = %d, want 3", r.BusyFor("d1"))
-		}
+	reg.MarkStarted("t-running", *now)
+
+	requeued, dropped := reg.OfflineTasks("a")
+	if len(requeued) != 1 || requeued[0] != "t-assigned" {
+		t.Fatalf("requeued = %v, want [t-assigned]", requeued)
 	}
-	if len(seen) != 3 {
-		t.Fatalf("saw %d tasks, want 3", len(seen))
+	if len(dropped) != 1 || dropped[0] != "t-running" {
+		t.Fatalf("dropped = %v, want [t-running]", dropped)
+	}
+	if e, ok := reg.Get("t-assigned"); !ok || e.State != StatePending || e.DaemonID != "" {
+		t.Fatalf("assigned-unstarted task = %+v, want pending and unbound", e)
+	}
+	if _, ok := reg.Get("t-running"); ok {
+		t.Fatal("running task must be dropped locally")
+	}
+	if !reg.IsDone("ws", "t-running") {
+		t.Fatal("dropped running task must stay settled")
 	}
 }
 
-func TestOwnerOfSurvivesSettlement(t *testing.T) {
-	r := New()
-	now := time.Now()
-	if err := r.Put(TaskEntry{TaskID: "t1", WorkspaceID: "ws", DaemonID: "d1", State: StateRunning, ClaimedAt: now}); err != nil {
-		t.Fatal(err)
+func TestAffinityKeyRequiresBothIdentities(t *testing.T) {
+	if AffinityKey("ws", "", "agent") != "" {
+		t.Fatal("key without issue must be empty")
 	}
-	if got := r.OwnerOf("t1"); got != "d1" {
-		t.Fatalf("live owner = %q, want d1", got)
+	if AffinityKey("ws", "issue", "") != "" {
+		t.Fatal("key without agent must be empty")
 	}
-	if _, _, err := r.MarkTerminal("t1", ResultCompleted, "", now); err != nil {
-		t.Fatal(err)
+	key := AffinityKey("ws", "issue", "agent")
+	if key == "" {
+		t.Fatal("complete triple must have a key")
 	}
-	if err := r.Delete("t1"); err != nil {
-		t.Fatal(err)
+	reg, now := fixedClock(t)
+	reg.SetAffinity(key, "a", *now)
+	if got := reg.Affinity(key); got != "a" {
+		t.Fatalf("Affinity = %q, want a", got)
 	}
-	// The live row is gone; the owner must still be known so a report from a
-	// different daemon can be refused.
-	if got := r.OwnerOf("t1"); got != "d1" {
-		t.Fatalf("settled owner = %q, want d1", got)
-	}
-	if got := r.OwnerOf("never-seen"); got != "" {
-		t.Fatalf("unknown task owner = %q, want empty", got)
+	reg.PruneAffinity(now.Add(affinityRetention + time.Hour))
+	if got := reg.Affinity(key); got != "" {
+		t.Fatalf("expired affinity = %q, want empty", got)
 	}
 }
 
-// IsDone must answer for the workspace it was asked about. The index is keyed by
-// task id alone; before this guard one workspace's settle suppressed the same id
-// in another.
-func TestIsDoneIsWorkspaceScoped(t *testing.T) {
-	r := New()
-	now := r.now()
-	if err := r.Put(TaskEntry{TaskID: "t1", WorkspaceID: "ws-a", DaemonID: "d1", State: StateRunning, ClaimedAt: now}); err != nil {
-		t.Fatal(err)
+func TestExpireStaleAndRuntimeUnion(t *testing.T) {
+	reg, now := fixedClock(t)
+	reg.PutDaemon(Daemon{ID: "a", WorkspaceID: "ws", Runtimes: []string{"rt-1", "rt-2"}})
+	reg.PutDaemon(Daemon{ID: "b", WorkspaceID: "ws", Runtimes: []string{"rt-2", "rt-3"}})
+
+	got := reg.RuntimeIDsInWorkspace("ws", true)
+	want := []string{"rt-1", "rt-2", "rt-3"}
+	if len(got) != len(want) {
+		t.Fatalf("runtime union = %v, want %v", got, want)
 	}
-	if _, _, err := r.MarkTerminal("t1", ResultCompleted, "", now); err != nil {
-		t.Fatal(err)
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("runtime union = %v, want %v", got, want)
+		}
 	}
-	if !r.IsDone("ws-a", "t1") {
-		t.Fatal("the settling workspace must see its own verdict")
+
+	*now = now.Add(2 * time.Minute)
+	expired := reg.ExpireStale(*now, time.Minute)
+	if len(expired) != 2 {
+		t.Fatalf("expired = %v, want both daemons", expired)
 	}
-	if r.IsDone("ws-b", "t1") {
-		t.Fatal("another workspace must not inherit this verdict")
+	if got := reg.RuntimeIDsInWorkspace("ws", true); len(got) != 0 {
+		t.Fatalf("online runtime union = %v, want empty", got)
 	}
 }
 
-// A re-dispatched id must not inherit the previous generation's verdict or
-// owner: the retained index would otherwise answer for the wrong run.
-func TestReDispatchedIDForgetsPreviousVerdict(t *testing.T) {
-	r := New()
-	now := r.now()
-	if err := r.Put(TaskEntry{TaskID: "t1", WorkspaceID: "ws", DaemonID: "d1", State: StateRunning, ClaimedAt: now}); err != nil {
-		t.Fatal(err)
+func TestRemoveDaemonRuntimesKeepsRemainingOnes(t *testing.T) {
+	reg, now := fixedClock(t)
+	reg.PutDaemon(Daemon{ID: "a", WorkspaceID: "ws", Runtimes: []string{"rt-1", "rt-2"}})
+	if err := reg.PutClaim(TaskEntry{TaskID: "t1", WorkspaceID: "ws", RuntimeID: "rt-1"}); err != nil {
+		t.Fatalf("PutClaim: %v", err)
 	}
-	if _, _, err := r.MarkTerminal("t1", ResultCompleted, "", now); err != nil {
-		t.Fatal(err)
-	}
-	if err := r.Delete("t1"); err != nil {
-		t.Fatal(err)
-	}
-	if got := r.OwnerOf("t1"); got != "d1" {
-		t.Fatalf("settled owner = %q, want d1", got)
+	if _, ok := reg.Assign("t1", "a", *now); !ok {
+		t.Fatal("Assign failed")
 	}
 
-	// A new generation of the same id arrives.
-	if err := r.Put(TaskEntry{TaskID: "t1", WorkspaceID: "ws", DaemonID: "d2", State: StatePending, ClaimedAt: now}); err != nil {
-		t.Fatal(err)
+	d, ok := reg.RemoveDaemonRuntimes("a", []string{"rt-1"})
+	if !ok || !d.Online {
+		t.Fatalf("daemon = %+v, want online", d)
 	}
-	if got := r.OwnerOf("t1"); got != "d2" {
-		t.Fatalf("owner after re-dispatch = %q, want d2 (live row wins, stale verdict cleared)", got)
+	if len(d.Runtimes) != 1 || d.Runtimes[0] != "rt-2" {
+		t.Fatalf("runtimes = %v, want [rt-2]", d.Runtimes)
 	}
-	if _, done := r.DoneAt("t1"); done {
-		t.Fatal("the previous generation's verdict must not survive the new insert")
+	requeued, dropped := reg.OfflineTasksForRuntime("a", "rt-1")
+	if len(requeued) != 1 || requeued[0] != "t1" || len(dropped) != 0 {
+		t.Fatalf("release = %v/%v, want t1 requeued", requeued, dropped)
+	}
+	if e, _ := reg.Get("t1"); e.State != StatePending || e.DaemonID != "" {
+		t.Fatalf("task = %+v, want pending", e)
+	}
+}
+
+func TestModelDiscoveryAggregatesPerRuntime(t *testing.T) {
+	reg, now := fixedClock(t)
+	reg.PutDaemon(Daemon{ID: "a", WorkspaceID: "ws", Runtimes: []string{"rt-1"}})
+	reg.PutDaemon(Daemon{ID: "b", WorkspaceID: "ws", Runtimes: []string{"rt-1"}})
+	reg.SetDaemonModels("a", "rt-1", []Model{
+		{ID: "kimi", Label: "Kimi", Provider: "omp", Authoritative: true},
+	}, *now)
+	reg.SetDaemonModels("b", "rt-1", []Model{
+		{ID: "other", Label: "Other", Provider: "omp", Authoritative: true},
+	}, *now)
+
+	if supported, known := reg.DaemonSupportsModel("a", "rt-1", "kimi"); !supported || !known {
+		t.Fatalf("a supports kimi = %v/%v, want true/true", supported, known)
+	}
+	if supported, known := reg.DaemonSupportsModel("b", "rt-1", "kimi"); supported || !known {
+		t.Fatalf("b supports kimi = %v/%v, want false/true", supported, known)
+	}
+	if supported, known := reg.DaemonSupportsModel("a", "rt-1", "omp/kimi"); !supported || !known {
+		t.Fatalf("provider-prefixed selector = %v/%v, want true/true", supported, known)
+	}
+	if supported, known := reg.DaemonSupportsModel("a", "rt-2", "kimi"); supported || known {
+		t.Fatalf("unknown runtime = %v/%v, want false/false", supported, known)
+	}
+
+	groups := reg.RuntimeGroups("ws")
+	if len(groups) != 1 || groups[0].RuntimeID != "rt-1" {
+		t.Fatalf("groups = %+v, want one rt-1", groups)
+	}
+	if len(groups[0].Daemons) != 2 {
+		t.Fatalf("group daemons = %v, want both", groups[0].Daemons)
+	}
+	if len(groups[0].Models) != 2 {
+		t.Fatalf("group models = %+v, want union of two", groups[0].Models)
+	}
+}
+
+func TestFallbackModelCatalogIsNotAuthoritative(t *testing.T) {
+	reg, now := fixedClock(t)
+	reg.PutDaemon(Daemon{ID: "a", WorkspaceID: "ws", Runtimes: []string{"rt-1"}})
+	reg.SetDaemonModels("a", "rt-1", []Model{
+		{ID: "kimi", Provider: "omp", Authoritative: false},
+	}, *now)
+	if supported, known := reg.DaemonSupportsModel("a", "rt-1", "kimi"); supported || known {
+		t.Fatalf("fallback catalog = %v/%v, want unused for dispatch", supported, known)
 	}
 }
