@@ -187,6 +187,36 @@ func (u *Upstream) FailTask(ctx context.Context, id Identity, taskID, reason str
 	return nil
 }
 
+// GetWorkspace answers whether workspaceID exists upstream and, when it does,
+// its display name. The list endpoint can report an id the detail endpoint
+// does not know (the server answers its list from one instance and its data
+// from another); that id cannot be served because everything scoped to it
+// answers 404.
+func (u *Upstream) GetWorkspace(ctx context.Context, token, workspaceID string) (workspace.Ref, bool, error) {
+	code, raw, err := u.doOnce(ctx, Identity{Token: token},
+		http.MethodGet, "/api/workspaces/"+url.PathEscape(workspaceID), nil)
+	if err != nil {
+		return workspace.Ref{}, false, fmt.Errorf("get workspace: %w", err)
+	}
+	if code == http.StatusNotFound {
+		return workspace.Ref{}, false, nil
+	}
+	if code < 200 || code >= 300 {
+		return workspace.Ref{}, false, fmt.Errorf("get workspace: %w", &StatusError{Code: code, Body: raw})
+	}
+	var ws struct {
+		ID   string `json:"id"`
+		Name string `json:"name"`
+	}
+	if err := json.Unmarshal(raw, &ws); err != nil {
+		return workspace.Ref{}, false, fmt.Errorf("get workspace: decode: %w", err)
+	}
+	if ws.ID == "" {
+		return workspace.Ref{}, false, fmt.Errorf("get workspace: empty id")
+	}
+	return workspace.Ref{ID: ws.ID, Name: ws.Name}, true, nil
+}
+
 func (u *Upstream) doOnce(ctx context.Context, id Identity, method, path string, body []byte) (int, []byte, error) {
 	return u.doOnceCapabilities(ctx, id, method, path, body, "")
 }

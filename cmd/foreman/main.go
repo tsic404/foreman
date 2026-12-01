@@ -234,6 +234,7 @@ func resolveIdentities(ctx context.Context, deployment workspace.Deployment, ups
 				return nil, nil, nil, fmt.Errorf("workspace discovery: server returned an unusable workspace id %q", ref.ID)
 			}
 		}
+		visible = replacePhantomWorkspaces(ctx, deployment, upstream, visible, identities, names, log)
 		set, excluded, err := workspace.ResolveDiscoverySet(visible, deployment.Manifest)
 		if err != nil {
 			return nil, nil, nil, fmt.Errorf("workspace discovery: %w", err)
@@ -289,6 +290,61 @@ func resolveIdentities(ctx context.Context, deployment workspace.Deployment, ups
 	}
 	sortStrings(ids)
 	return identities, ids, names, nil
+}
+
+// replacePhantomWorkspaces drops the ids the upstream lists but cannot serve.
+// The list endpoint may answer from one instance while the workspace data
+// lives under another id; a workspace the detail endpoint does not know
+// answers 404 to every scoped call, so serving it only strands work. A
+// configured alias whose detail answer names the same workspace takes the
+// phantom's place, which keeps the served set equal to the id the daemons
+// already know.
+func replacePhantomWorkspaces(ctx context.Context, deployment workspace.Deployment, upstream *gateway.Upstream,
+	visible []workspace.Ref, identities map[string]gateway.Identity, names map[string]string, log *slog.Logger) []workspace.Ref {
+	aliasNames := make(map[string]string, len(deployment.Aliases))
+	out := make([]workspace.Ref, 0, len(visible))
+	for _, ref := range visible {
+		ws, ok, err := upstream.GetWorkspace(ctx, deployment.UserToken, ref.ID)
+		if err != nil {
+			log.Warn("workspace.validate_failed", "workspace_id", ref.ID, "err", err)
+			out = append(out, ref)
+			continue
+		}
+		if ok {
+			out = append(out, ws)
+			continue
+		}
+		replaced := ""
+		for _, alias := range deployment.Aliases {
+			name, known := aliasNames[alias]
+			if !known {
+				aliasWS, aliasOK, aliasErr := upstream.GetWorkspace(ctx, deployment.UserToken, alias)
+				if aliasErr != nil || !aliasOK {
+					continue
+				}
+				name = aliasWS.Name
+				aliasNames[alias] = name
+			}
+			if name == ref.Name {
+				replaced = alias
+				break
+			}
+		}
+		if replaced == "" {
+			log.Warn("workspace.dropped_unservable", "workspace_id", ref.ID, "name", ref.Name)
+			continue
+		}
+		log.Warn("workspace.alias_replaces_phantom",
+			"reported", ref.ID, "alias", replaced, "name", ref.Name)
+		identities[replaced] = gateway.Identity{
+			WorkspaceID: replaced,
+			Token:       deployment.UserToken,
+			DaemonID:    workspace.DerivedDaemonID(deployment.BaseDaemonID, replaced),
+		}
+		names[replaced] = ref.Name
+		out = append(out, workspace.Ref{ID: replaced, Name: ref.Name})
+	}
+	return out
 }
 
 // bindDaemonWorkspaces expands every resident daemon credential's "*" binding
