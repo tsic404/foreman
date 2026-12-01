@@ -187,8 +187,8 @@ func run() error {
 	}()
 
 	log.Info("foreman.started",
-		"version", version, "workspaces", workspaceIDs, "listen", *listen,
-		"ops_listen", *opsListen, "daemon_credential_id", daemonCreds.ID())
+		"version", version, "workspaces", workspaceIDs, "aliases", deployment.Aliases,
+		"listen", *listen, "ops_listen", *opsListen, "daemon_credential_id", daemonCreds.ID())
 
 	<-ctx.Done()
 
