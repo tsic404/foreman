@@ -243,6 +243,19 @@ func (s *Server) releaseRestartedRuntime(ctx context.Context, cred daemonauth.Cr
 	return released
 }
 
+// knownRuntimes keeps the ids Foreman has a registration mapping for. An id
+// it has never seen is not evidence of anything and must not be recorded from
+// a claim.
+func (s *Server) knownRuntimes(ids []string) []string {
+	out := make([]string, 0, len(ids))
+	for _, id := range ids {
+		if _, known := s.reg.RuntimeWorkspace(id); known {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
 // recoverOrphansPath matches /api/daemon/runtimes/{rid}/recover-orphans.
 func recoverOrphansPath(path string) bool {
 	rest, ok := strings.CutPrefix(path, "/api/daemon/runtimes/")
@@ -354,7 +367,14 @@ func (s *Server) handleClaim(w http.ResponseWriter, r *http.Request, cred daemon
 		if req.DaemonID != "" {
 			s.reg.SetDeclaredID(daemonID, req.DaemonID)
 		}
-		delivery, err := s.disp.Deliver(r.Context(), workspaceID, daemonID, req.RuntimeIDs, req.MaxTasks)
+		// Name only runtimes Foreman already knows. The raw claim may carry
+		// an id it has never seen, and handing that to the dispatcher would
+		// record it under this workspace: a mistyped id would then resolve
+		// here forever instead of being refused. Known ids are safe to name
+		// even when they belong to another workspace — the dispatcher refuses
+		// to move them — and they are what lets a queue filed under an alias
+		// id still be served.
+		delivery, err := s.disp.Deliver(r.Context(), workspaceID, daemonID, s.knownRuntimes(req.RuntimeIDs), req.MaxTasks)
 		if err != nil {
 			s.log.Error("deliver failed", "daemon_id", daemonID,
 				"workspace_id", workspaceID, "err", err)

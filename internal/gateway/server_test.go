@@ -711,6 +711,29 @@ func TestRecoverOrphansCountsReleasesAndIsIdempotent(t *testing.T) {
 	}
 }
 
+// A claim may name an id Foreman has never seen. Recording it from the claim
+// would make a typo resolve to the claim's workspace forever; only a
+// registration may establish that mapping.
+func TestClaimDoesNotAdoptAnUnknownRuntime(t *testing.T) {
+	g := newGatewayRig(t)
+	if rec := g.do(t, http.MethodPost, "/api/daemon/register", "daemon-token-m",
+		http.Header{"Content-Type": {"application/json"}, "X-Daemon-Id": {"node-m"}}, registerBody()); rec.Code != http.StatusOK {
+		t.Fatalf("register status = %d", rec.Code)
+	}
+	rec := g.do(t, http.MethodPost, "/api/daemon/tasks/claim", "daemon-token-m",
+		http.Header{"Content-Type": {"application/json"}},
+		`{"daemon_id":"node-m","runtime_ids":["rt-1","rt-typo"],"max_tasks":1}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("claim status = %d", rec.Code)
+	}
+	if ws, ok := g.reg.RuntimeWorkspace("rt-typo"); ok {
+		t.Fatalf("rt-typo resolved to %q after a claim", ws)
+	}
+	if ws, _ := g.reg.RuntimeWorkspace("rt-1"); ws != "ws-1" {
+		t.Fatalf("rt-1 resolved to %q, want ws-1", ws)
+	}
+}
+
 func TestClaimServesAQueueFiledUnderAnotherWorkspaceId(t *testing.T) {
 	g := newGatewayRig(t)
 	// worker-m serves two workspaces. Registering under one creates the
