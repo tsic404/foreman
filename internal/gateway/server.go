@@ -280,7 +280,12 @@ func (s *Server) handleClaim(w http.ResponseWriter, r *http.Request, cred daemon
 	for _, runtimeID := range req.RuntimeIDs {
 		workspaceID, status := s.workspaceForRuntime(cred, runtimeID)
 		if status != 0 {
-			workspaceID = first
+			// A runtime Foreman has not seen since its restart belongs to no
+			// known workspace. Filing the claim under the first served
+			// workspace would bind the runtime there and keep the daemon from
+			// ever re-registering its real workspace; answer empty instead,
+			// and let the 404 heartbeat drive the re-registration.
+			continue
 		}
 		if _, seen := groups[workspaceID]; !seen {
 			order = append(order, workspaceID)

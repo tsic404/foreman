@@ -120,6 +120,12 @@ func (s *Server) requestWorkspace(cred daemonauth.Credential, r *http.Request) (
 			return workspaceID, 0
 		}
 	}
+	if len(head.RuntimeIDs) > 0 && r.URL.Path == "/api/daemon/tasks/claim" {
+		// A claim whose runtimes are all unknown must not be filed under the
+		// first served workspace: that would bind the runtime there and stop
+		// the daemon from re-registering. The handler answers an empty claim.
+		return "", http.StatusNotFound
+	}
 	// The legacy per-runtime claim names its runtime in the path; the
 	// runtimePath branch above already handled it, but keep this for a shape
 	// the parser recognises without a runtime path.

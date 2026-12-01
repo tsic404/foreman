@@ -490,6 +490,27 @@ func TestBatchClaimAliasIsLocal(t *testing.T) {
 	}
 }
 
+func TestClaimOfAnUnknownRuntimeDoesNotBindItToTheFirstWorkspace(t *testing.T) {
+	g := newGatewayRig(t)
+	// worker-m serves two workspaces, so an unknown runtime has no obvious
+	// home and must not be guessed.
+	rec := g.do(t, http.MethodPost, "/api/daemon/tasks/claim", "daemon-token-m",
+		http.Header{"Content-Type": {"application/json"}},
+		`{"daemon_id":"node-m","runtime_ids":["rt-unknown"],"max_tasks":1}`)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("claim status = %d, want 404 for a runtime no workspace serves", rec.Code)
+	}
+	if got := g.upstream.count(); got != 0 {
+		t.Fatalf("unknown-runtime claim reached upstream (%d calls)", got)
+	}
+	if daemons := g.reg.DaemonsInWorkspace("ws-1"); len(daemons) != 0 {
+		t.Fatalf("unknown runtime was bound to ws-1: %+v", daemons)
+	}
+	if ws, ok := g.reg.RuntimeWorkspace("rt-unknown"); ok {
+		t.Fatalf("unknown runtime resolved to workspace %q", ws)
+	}
+}
+
 func TestLegacyRuntimeClaimAnswersTaskShape(t *testing.T) {
 	g := newGatewayRig(t)
 	header := http.Header{"Content-Type": {"application/json"}, "X-Daemon-Id": {"node-a"}}
