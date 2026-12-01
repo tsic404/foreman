@@ -155,6 +155,55 @@ func TestAffinityFallsBackWhenHolderIsOffline(t *testing.T) {
 	}
 }
 
+func TestConcurrentClaimsFromOneDaemonNeverExceedItsCapacity(t *testing.T) {
+	r := newRig(t, Config{})
+	r.daemon("a", "rt-1")
+	ctx := context.Background()
+	for _, id := range []string{"t1", "t2", "t3", "t4", "t5"} {
+		if err := r.disp.OnClaim(ctx, "ws", task(id, "issue-"+id, "agent", "rt-1")); err != nil {
+			t.Fatalf("OnClaim %s: %v", id, err)
+		}
+	}
+
+	const claims = 5
+	const asked = 3
+	var wg sync.WaitGroup
+	ids := make(chan string, claims*asked)
+	for i := 0; i < claims; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			delivery, err := r.disp.Deliver(ctx, "ws", "a", []string{"rt-1"}, asked)
+			if err != nil {
+				return
+			}
+			for _, raw := range delivery.Tasks {
+				var payload struct {
+					ID string `json:"id"`
+				}
+				_ = json.Unmarshal(raw, &payload)
+				ids <- payload.ID
+			}
+		}()
+	}
+	wg.Wait()
+	close(ids)
+
+	seen := make(map[string]bool)
+	for id := range ids {
+		if seen[id] {
+			t.Fatalf("%s was delivered twice", id)
+		}
+		seen[id] = true
+	}
+	if len(seen) != asked {
+		t.Fatalf("delivered %d tasks, want exactly the %d the daemon asked for", len(seen), asked)
+	}
+	if got := r.reg.FreeSlots("a"); got != 0 {
+		t.Fatalf("free slots = %d after filling, want 0", got)
+	}
+}
+
 func TestDroppedStartedTaskIsFailedUpstream(t *testing.T) {
 	r := newRig(t, Config{})
 	r.daemon("a", "rt-1")
