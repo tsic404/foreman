@@ -270,6 +270,9 @@ func (d *Dispatcher) Deliver(_ context.Context, workspaceID, daemonID string, ru
 	if maxTasks > free {
 		maxTasks = free
 	}
+	if limit := d.fairShare(workspaceID, maxTasks); limit < maxTasks {
+		maxTasks = limit
+	}
 	// A claim names the daemon's runtime ids; they are also how the registry
 	// rebuilds a daemon's runtime set after a restart, before its next
 	// registration arrives.
@@ -330,6 +333,28 @@ func (d *Dispatcher) Deliver(_ context.Context, workspaceID, daemonID string, ru
 	}
 	delivery.Delivered = true
 	return delivery, nil
+}
+
+// fairShare caps one claim so a single fast-polling daemon cannot drain the
+// whole queue: with several daemons able to take work, each gets an even slice
+// of what is waiting. A lone daemon still fills all of its slots.
+func (d *Dispatcher) fairShare(workspaceID string, limit int) int {
+	daemons := d.reg.DaemonsWithFreeSlots(workspaceID)
+	if len(daemons) < 2 {
+		return limit
+	}
+	pending := len(d.reg.PendingInWorkspace(workspaceID))
+	if pending == 0 {
+		return limit
+	}
+	share := (pending + len(daemons) - 1) / len(daemons)
+	if share < 1 {
+		share = 1
+	}
+	if share < limit {
+		return share
+	}
+	return limit
 }
 
 // OnWaitLocalDir records that the daemon parked the task on a local-directory

@@ -246,6 +246,38 @@ func TestDeliveryFillsTheSlotsADaemonAsksFor(t *testing.T) {
 	}
 }
 
+func TestOneDaemonCannotDrainTheQueueWhenOthersCanWork(t *testing.T) {
+	r := newRig(t, Config{})
+	r.daemon("a", "rt-1")
+	r.daemon("b", "rt-1")
+	ctx := context.Background()
+	ids := []string{"t1", "t2", "t3", "t4"}
+	for _, id := range ids {
+		if err := r.disp.OnClaim(ctx, "ws", task(id, "issue-"+id, "agent", "rt-1")); err != nil {
+			t.Fatalf("OnClaim %s: %v", id, err)
+		}
+	}
+	first, err := r.disp.Deliver(ctx, "ws", "a", []string{"rt-1"}, 10)
+	if err != nil {
+		t.Fatalf("Deliver a: %v", err)
+	}
+	if got := len(first.Tasks); got != 2 {
+		t.Fatalf("a received %d tasks, want an even share of 2", got)
+	}
+	// The rest reaches the other daemon instead of a draining the queue.
+	delivered := len(first.Tasks)
+	for _, daemon := range []string{"b", "a", "b"} {
+		d, err := r.disp.Deliver(ctx, "ws", daemon, []string{"rt-1"}, 10)
+		if err != nil {
+			t.Fatalf("Deliver %s: %v", daemon, err)
+		}
+		delivered += len(d.Tasks)
+	}
+	if delivered != len(ids) {
+		t.Fatalf("delivered %d of %d tasks", delivered, len(ids))
+	}
+}
+
 func TestSingleSlotDaemonGetsOneTaskAndReportsCapacity(t *testing.T) {
 	r := newRig(t, Config{})
 	r.daemon("a", "rt-1")
