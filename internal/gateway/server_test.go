@@ -714,6 +714,24 @@ func TestRecoverOrphansCountsReleasesAndIsIdempotent(t *testing.T) {
 // A claim may name an id Foreman has never seen. Recording it from the claim
 // would make a typo resolve to the claim's workspace forever; only a
 // registration may establish that mapping.
+// The register body carries the daemon identity Foreman rewrites. A body past
+// the inspection window cannot be rewritten, so it must be refused rather than
+// forwarded with the caller's own daemon_id.
+func TestOversizedRegisterBodyIsRefused(t *testing.T) {
+	g := newGatewayRig(t)
+	huge := strings.Repeat("x", maxInspectBody+1)
+	body := `{"workspace_id":"ws-1","daemon_id":"node-a","pad":"` + huge + `"}`
+	before := g.upstream.count()
+	rec := g.do(t, http.MethodPost, "/api/daemon/register", "daemon-token",
+		http.Header{"Content-Type": {"application/json"}, "X-Daemon-Id": {"node-a"}}, body)
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("register status = %d, want 413", rec.Code)
+	}
+	if got := g.upstream.count(); got != before {
+		t.Fatalf("oversized register reached upstream (%d calls)", got-before)
+	}
+}
+
 func TestClaimDoesNotAdoptAnUnknownRuntime(t *testing.T) {
 	g := newGatewayRig(t)
 	if rec := g.do(t, http.MethodPost, "/api/daemon/register", "daemon-token-m",

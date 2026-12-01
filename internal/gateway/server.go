@@ -533,6 +533,13 @@ func (s *Server) readForwardBody(w http.ResponseWriter, r *http.Request, workspa
 		return r.Body, r.ContentLength, nil, "", "", true
 	}
 	if r.ContentLength > maxInspectBody {
+		if r.URL.Path == "/api/daemon/register" {
+			// The register body carries the daemon identity Foreman rewrites.
+			// Forwarding a body this large untouched would let a caller pick
+			// its own daemon_id upstream, so refuse it instead.
+			writeError(w, http.StatusRequestEntityTooLarge, "register body too large")
+			return nil, 0, nil, "", "", false
+		}
 		return r.Body, r.ContentLength, nil, "", "", true
 	}
 	raw, err := io.ReadAll(io.LimitReader(r.Body, maxInspectBody+1))
@@ -541,6 +548,10 @@ func (s *Server) readForwardBody(w http.ResponseWriter, r *http.Request, workspa
 		return nil, 0, nil, "", "", false
 	}
 	if len(raw) > maxInspectBody {
+		if r.URL.Path == "/api/daemon/register" {
+			writeError(w, http.StatusRequestEntityTooLarge, "register body too large")
+			return nil, 0, nil, "", "", false
+		}
 		// Larger than the inspection window: leave it untouched and stream the
 		// prefix plus the rest. Such a body is a payload report, never an
 		// identity-bearing control body.
