@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"log/slog"
@@ -159,12 +160,16 @@ func (s *Server) handleDaemon(w http.ResponseWriter, r *http.Request, cred daemo
 		return
 	}
 	if r.Method == http.MethodPost && recoverOrphansPath(r.URL.Path) {
-		// RecoverOrphanedTasks fails every dispatched/running task of the
-		// runtime row. With one upstream runtime row shared by many daemons,
-		// forwarding one daemon's startup recovery would kill the other
-		// daemons' in-flight runs. The runtime heartbeat sweeper remains the
-		// authority for genuinely orphaned work.
-		writeJSON(w, http.StatusOK, map[string]int{"orphaned": 0, "retried": 0})
+		// The daemon announces a restart by asking to recover the orphans of
+		// a runtime row. That row is shared by every daemon behind Foreman,
+		// so the upstream call is not forwarded: it would kill the other
+		// daemons' in-flight runs. What this daemon lost is its own work, and
+		// that is released here — a crash that the daemon restarts from
+		// within the heartbeat window never expires, so nothing else would
+		// ever settle those tasks.
+		runtimeID := strings.Split(strings.TrimPrefix(r.URL.Path, "/api/daemon/runtimes/"), "/")[0]
+		released := s.releaseRestartedRuntime(r.Context(), cred, runtimeID)
+		writeJSON(w, http.StatusOK, map[string]int{"orphaned": released, "retried": 0})
 		return
 	}
 
@@ -218,6 +223,26 @@ func splitCapabilities(raw string) []string {
 		}
 	}
 	return out
+}
+
+// releaseRestartedRuntime drops the work this daemon held on runtimeID when it
+// announces a restart, reporting each started task upstream as failed so its
+// session is not blocked by a run that will never finish. Tasks of the other
+// daemons sharing the runtime row are untouched.
+func (s *Server) releaseRestartedRuntime(ctx context.Context, cred daemonauth.Credential, runtimeID string) int {
+	workspaceID, ok := s.reg.RuntimeWorkspace(runtimeID)
+	if !ok {
+		return 0
+	}
+	daemonID := daemonKey(cred.DaemonID, workspaceID)
+	before := len(s.reg.List())
+	s.disp.RuntimeGone(ctx, daemonID, runtimeID)
+	released := before - len(s.reg.List())
+	if released > 0 {
+		s.log.Warn("daemon.restarted", "daemon_id", daemonID,
+			"runtime_id", runtimeID, "released", released)
+	}
+	return released
 }
 
 // recoverOrphansPath matches /api/daemon/runtimes/{rid}/recover-orphans.

@@ -107,10 +107,34 @@ func (nopLease) PrepareLease(context.Context, string, string, string) (bool, err
 
 func (nopLease) FailTask(context.Context, string, string, string) error { return nil }
 
+// recordingLease is nopLease plus the upstream verdicts the dispatcher owes.
+type recordingLease struct {
+	mu     sync.Mutex
+	failed []string
+}
+
+func (l *recordingLease) PrepareLease(context.Context, string, string, string) (bool, error) {
+	return true, nil
+}
+
+func (l *recordingLease) FailTask(_ context.Context, _, taskID, _ string) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.failed = append(l.failed, taskID)
+	return nil
+}
+
+func (l *recordingLease) failedTasks() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]string(nil), l.failed...)
+}
+
 type gatewayRig struct {
 	server   *Server
 	reg      *registry.Registry
 	disp     *dispatch.Dispatcher
+	lease    *recordingLease
 	upstream *fakeUpstream
 	http     *httptest.Server
 }
@@ -169,7 +193,8 @@ func newGatewayRig(t *testing.T) *gatewayRig {
 		t.Fatalf("daemonauth.Load: %v", err)
 	}
 	reg := registry.New()
-	disp := dispatch.New(dispatch.Config{}, reg, nopLease{}, nil)
+	lease := &recordingLease{}
+	disp := dispatch.New(dispatch.Config{}, reg, lease, nil)
 	client := NewUpstream(up.URL, "test")
 	server := New(Options{
 		Credentials: creds,
@@ -186,7 +211,7 @@ func newGatewayRig(t *testing.T) *gatewayRig {
 		Registry:   reg,
 		Dispatcher: disp,
 	})
-	return &gatewayRig{server: server, reg: reg, disp: disp, upstream: fake, http: up}
+	return &gatewayRig{server: server, reg: reg, disp: disp, lease: lease, upstream: fake, http: up}
 }
 
 func (g *gatewayRig) do(t *testing.T, method, path, token string, header http.Header, body string) *httptest.ResponseRecorder {
@@ -542,6 +567,83 @@ func TestLegacyRuntimeClaimAnswersTaskShape(t *testing.T) {
 	}
 	if answer.Task == nil || answer.Task.ID != "t1" {
 		t.Fatalf("claim task = %+v", answer.Task)
+	}
+}
+
+// A daemon that restarts faster than the heartbeat timeout re-registers, so
+// nothing expires its row. It announces the restart with recover-orphans, and
+// that is the only moment Foreman can settle the run it left behind.
+func TestRestartedDaemonSettlesItsOwnStrandedTask(t *testing.T) {
+	g := newGatewayRig(t)
+	header := http.Header{"Content-Type": {"application/json"}, "X-Daemon-Id": {"node-a"}}
+	if rec := g.do(t, http.MethodPost, "/api/daemon/register", "daemon-token", header, registerBody()); rec.Code != http.StatusOK {
+		t.Fatalf("register status = %d", rec.Code)
+	}
+	if err := g.disp.OnClaim(context.Background(), "ws-1",
+		[]byte(`{"id":"t1","workspace_id":"ws-1","issue_id":"i","agent_id":"a","runtime_id":"rt-1"}`)); err != nil {
+		t.Fatalf("OnClaim: %v", err)
+	}
+	if rec := g.do(t, http.MethodPost, "/api/daemon/tasks/claim", "daemon-token",
+		http.Header{"Content-Type": {"application/json"}, "X-Daemon-Id": {"node-a"}},
+		`{"daemon_id":"node-a","runtime_ids":["rt-1"],"max_tasks":1}`); rec.Code != http.StatusOK {
+		t.Fatalf("claim status = %d", rec.Code)
+	}
+	if rec := g.do(t, http.MethodPost, "/api/daemon/tasks/t1/start", "daemon-token",
+		http.Header{"Content-Type": {"application/json"}}, `{"runtime_id":"rt-1"}`); rec.Code != http.StatusOK {
+		t.Fatalf("start status = %d", rec.Code)
+	}
+	before := g.upstream.count()
+
+	rec := g.do(t, http.MethodPost, "/api/daemon/runtimes/rt-1/recover-orphans", "daemon-token",
+		http.Header{"Content-Type": {"application/json"}}, `{}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("recover-orphans status = %d", rec.Code)
+	}
+	if _, ok := g.reg.Get("t1"); ok {
+		t.Fatal("the restarted daemon's stranded task is still held")
+	}
+	if failed := g.lease.failedTasks(); len(failed) != 1 || failed[0] != "t1" {
+		t.Fatalf("fail reports = %v, want [t1]", failed)
+	}
+	if got := g.upstream.count(); got != before {
+		t.Fatalf("recover-orphans reached upstream (%d extra calls)", got-before)
+	}
+}
+
+// The runtime row is shared, so one daemon's restart must not touch the work
+// another daemon is running on the same runtime.
+func TestRestartedDaemonLeavesSiblingWorkAlone(t *testing.T) {
+	g := newGatewayRig(t)
+	header := http.Header{"Content-Type": {"application/json"}, "X-Daemon-Id": {"node-b"}}
+	if rec := g.do(t, http.MethodPost, "/api/daemon/register", "daemon-token-b", header, registerBody()); rec.Code != http.StatusOK {
+		t.Fatalf("register status = %d", rec.Code)
+	}
+	if err := g.disp.OnClaim(context.Background(), "ws-1",
+		[]byte(`{"id":"t9","workspace_id":"ws-1","issue_id":"i","agent_id":"a","runtime_id":"rt-1"}`)); err != nil {
+		t.Fatalf("OnClaim: %v", err)
+	}
+	// worker-a holds the run; worker-b is the daemon that restarts.
+	g.reg.PutDaemon(registry.Daemon{
+		ID: daemonKey("worker-a", "ws-1"), WorkspaceID: "ws-1", Runtimes: []string{"rt-1"},
+	})
+	if rec := g.do(t, http.MethodPost, "/api/daemon/tasks/claim", "daemon-token",
+		http.Header{"Content-Type": {"application/json"}, "X-Daemon-Id": {"node-a"}},
+		`{"daemon_id":"node-a","runtime_ids":["rt-1"],"max_tasks":1}`); rec.Code != http.StatusOK {
+		t.Fatalf("claim status = %d", rec.Code)
+	}
+	if rec := g.do(t, http.MethodPost, "/api/daemon/tasks/t9/start", "daemon-token",
+		http.Header{"Content-Type": {"application/json"}}, `{"runtime_id":"rt-1"}`); rec.Code != http.StatusOK {
+		t.Fatalf("start status = %d", rec.Code)
+	}
+
+	rec := g.do(t, http.MethodPost, "/api/daemon/runtimes/rt-1/recover-orphans", "daemon-token-b",
+		http.Header{"Content-Type": {"application/json"}}, `{}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("recover-orphans status = %d", rec.Code)
+	}
+	e, ok := g.reg.Get("t9")
+	if !ok || e.State != registry.StateRunning {
+		t.Fatalf("sibling task = %+v, want still running", e)
 	}
 }
 
