@@ -87,6 +87,24 @@ func TestRuntimeWorkspaceFollowsTheRegistrationAnswer(t *testing.T) {
 	}
 }
 
+func TestForeignRuntimeIsNotCarriedOnAnotherWorkspaceRow(t *testing.T) {
+	reg, now := fixedClock(t)
+	reg.PutDaemon(Daemon{ID: "d@ws1", WorkspaceID: "ws1", Runtimes: []string{"rt-1"}})
+	reg.PutDaemon(Daemon{ID: "d@ws2", WorkspaceID: "ws2", Runtimes: []string{"rt-2"}})
+
+	// A claim resolved for ws-2 names rt-1 as well; carrying it there would
+	// name a runtime the server knows under another workspace and its claim
+	// would come back empty forever.
+	reg.AddDaemonRuntime("d@ws2", "rt-1", *now)
+	d, _ := reg.Daemon("d@ws2")
+	if d.HoldsRuntime("rt-1") {
+		t.Fatal("ws-2 row carries a runtime registered under ws-1")
+	}
+	if ws, _ := reg.RuntimeWorkspace("rt-1"); ws != "ws1" {
+		t.Fatalf("RuntimeWorkspace(rt-1) = %q, want ws1", ws)
+	}
+}
+
 func TestOfflineTasksReququesUnstartedDropsRunning(t *testing.T) {
 	reg, now := fixedClock(t)
 	reg.PutDaemon(Daemon{ID: "a", WorkspaceID: "ws", Runtimes: []string{"rt-1"}})

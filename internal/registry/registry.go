@@ -123,8 +123,29 @@ func (r *Registry) PutDaemon(d Daemon) {
 	d.Capabilities = normalizeRuntimes(d.Capabilities)
 	r.daemons[d.ID] = d
 	if d.WorkspaceID != "" {
+		base := strings.TrimSuffix(d.ID, "@"+d.WorkspaceID)
 		for _, runtimeID := range d.Runtimes {
 			r.runtimeWS[runtimeID] = d.WorkspaceID
+			// The same id may have been carried by a sibling row (a claim names
+			// the runtimes it resolved for). Registration says which workspace
+			// owns it, so take it off the others.
+			for id, other := range r.daemons {
+				if id == d.ID || other.WorkspaceID == d.WorkspaceID || !other.HoldsRuntime(runtimeID) {
+					continue
+				}
+				if !strings.HasPrefix(id, base+"@") {
+					continue
+				}
+				kept := other.Runtimes[:0]
+				for _, rid := range other.Runtimes {
+					if rid != runtimeID {
+						kept = append(kept, rid)
+					}
+				}
+				other.Runtimes = append([]string(nil), kept...)
+				delete(other.Models, runtimeID)
+				r.daemons[id] = other
+			}
 		}
 	}
 }
@@ -378,6 +399,14 @@ func (r *Registry) AddDaemonRuntime(id, runtimeID string, at time.Time) {
 	d, ok := r.daemons[id]
 	if !ok {
 		d = Daemon{ID: id, RegisteredAt: at}
+	}
+	if d.WorkspaceID != "" {
+		if mapped, known := r.runtimeWS[runtimeID]; known && mapped != d.WorkspaceID {
+			// The id is registered under another workspace. Carrying it on this
+			// row would name a foreign runtime upstream, and the server skips
+			// such ids, leaving the claim permanently empty.
+			return
+		}
 	}
 	for _, have := range d.Runtimes {
 		if have == runtimeID {
