@@ -59,7 +59,7 @@ spec:
           env:
             # --- server identity / credentials ---
             - name: MULTICA_SERVER_URL
-              value: "http://backend.multica.svc.cluster.local:8080"
+              value: "https://multica.tsic.top"
             # Credential form: one user-scoped credential, no workspace id, so
             # startup's C-17 discovery serves every workspace the credential
             # can see. FOREMAN_DAEMON_ID is the base identity and each
