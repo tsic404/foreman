@@ -157,6 +157,7 @@ func run() error {
 							"declared_id":  d.DeclaredID,
 							"runtimes":     d.Runtimes,
 							"capabilities": d.Capabilities,
+							"capacity":     d.Capacity,
 							"online":       d.Online,
 						})
 					}
