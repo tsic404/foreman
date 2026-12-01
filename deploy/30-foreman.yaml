@@ -87,6 +87,12 @@ spec:
                   key: MULTICA_TOKEN
             - name: FOREMAN_DAEMON_ID
               value: "foreman"
+            # The upstream has answered its workspace list with one id while
+            # the chat/issue data for that workspace lives under another
+            # (tsic coding: f311e8ff reported, 8e2e928f writable). List the
+            # writable id here so tasks created against it are claimed too.
+            - name: FOREMAN_WORKSPACE_ALIASES
+              value: "f311e8ff-e026-4c6e-b267-dcc004f08782"
             # --- the long-lived daemons that register to Foreman ---
             # Their operator-issued credential set (see 10-secrets.yaml).
             - name: FOREMAN_DAEMON_TOKENS

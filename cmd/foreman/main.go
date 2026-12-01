@@ -249,6 +249,21 @@ func resolveIdentities(ctx context.Context, deployment workspace.Deployment, ups
 			}
 			names[ref.ID] = ref.Name
 		}
+		for _, alias := range deployment.Aliases {
+			if _, known := identities[alias]; known {
+				continue
+			}
+			// The upstream may report one id for a workspace while its data
+			// lives under another. Serving the configured id lets tasks
+			// created against it be claimed.
+			identities[alias] = gateway.Identity{
+				WorkspaceID: alias,
+				Token:       deployment.UserToken,
+				DaemonID:    workspace.DerivedDaemonID(deployment.BaseDaemonID, alias),
+			}
+			names[alias] = alias
+			log.Info("workspace.alias_served", "workspace_id", alias)
+		}
 	}
 	ids := make([]string, 0, len(identities))
 	for _, workspaceID := range deployment.Set.IDs() {

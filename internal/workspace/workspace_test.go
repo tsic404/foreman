@@ -40,6 +40,26 @@ func TestLoadDeploymentUserScope(t *testing.T) {
 	}
 }
 
+func TestLoadDeploymentWorkspaceAliases(t *testing.T) {
+	dep, err := LoadDeployment(envMap(map[string]string{
+		"MULTICA_TOKEN":             "mul_user",
+		"FOREMAN_WORKSPACE_ALIASES": "f311e8ff-e026-4c6e-b267-dcc004f08782, f311e8ff-e026-4c6e-b267-dcc004f08782",
+	}))
+	if err != nil {
+		t.Fatalf("LoadDeployment: %v", err)
+	}
+	if len(dep.Aliases) != 1 || dep.Aliases[0] != "f311e8ff-e026-4c6e-b267-dcc004f08782" {
+		t.Fatalf("Aliases = %v, want the one id once", dep.Aliases)
+	}
+
+	if _, err := LoadDeployment(envMap(map[string]string{
+		"MULTICA_TOKEN":             "mul_user",
+		"FOREMAN_WORKSPACE_ALIASES": "-not a workspace id",
+	})); err == nil {
+		t.Fatal("an unusable alias id must refuse startup")
+	}
+}
+
 func TestLoadDeploymentManifest(t *testing.T) {
 	dep, err := LoadDeployment(envMap(map[string]string{
 		"MULTICA_TOKEN":               "mul_user",

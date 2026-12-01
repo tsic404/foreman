@@ -36,6 +36,12 @@ const (
 	EnvWorkspacesManifest = "FOREMAN_WORKSPACES_MANIFEST"
 	// EnvWorkspacesManifestFile names a mounted file holding the same list.
 	EnvWorkspacesManifestFile = "FOREMAN_WORKSPACES_MANIFEST_FILE"
+	// EnvWorkspaceAliases lists extra workspace ids the user-scoped credential
+	// must serve although discovery did not report them. The upstream can
+	// answer its workspace list from one instance while the chat/issue data
+	// lives under another id for the same workspace; serving that id keeps
+	// tasks created against it claimable.
+	EnvWorkspaceAliases = "FOREMAN_WORKSPACE_ALIASES"
 	// Legacy single-workspace keys: a legal workspace-scoped set of one.
 	EnvWorkspaceID = "MULTICA_WORKSPACE_ID"
 	EnvDaemonID    = "FOREMAN_DAEMON_ID"
@@ -105,6 +111,8 @@ type Deployment struct {
 	UserToken    string
 	BaseDaemonID string
 	Manifest     []string
+	// Aliases are extra workspace ids served alongside the discovered set.
+	Aliases []string
 }
 
 // LoadDeployment parses the deployment shape. The two forms are selected by
@@ -186,12 +194,43 @@ func loadSingleOrUserScope(getenv func(string) string, manifest []string, manife
 	if base == "" {
 		base = DefaultDaemonID
 	}
+	aliases, err := loadAliases(getenv)
+	if err != nil {
+		return Deployment{}, err
+	}
 	return Deployment{
 		Scope:        ScopeUser,
 		UserToken:    token,
 		BaseDaemonID: base,
 		Manifest:     manifest,
+		Aliases:      aliases,
 	}, nil
+}
+
+// loadAliases reads the optional extra workspace ids. Duplicates collapse in
+// first-seen order; an unusable id refuses startup rather than being dropped.
+func loadAliases(getenv func(string) string) ([]string, error) {
+	raw := strings.TrimSpace(getenv(EnvWorkspaceAliases))
+	if raw == "" {
+		return nil, nil
+	}
+	seen := make(map[string]struct{})
+	out := make([]string, 0, 4)
+	for _, field := range strings.Split(raw, ",") {
+		id := strings.TrimSpace(field)
+		if id == "" {
+			continue
+		}
+		if !ValidWorkspaceID(id) {
+			return nil, fmt.Errorf("%s: %q is not a canonical workspace id", EnvWorkspaceAliases, id)
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	return out, nil
 }
 
 // loadManifest reads the optional narrowing list. A present-but-empty list is
