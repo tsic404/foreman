@@ -53,7 +53,6 @@ type Metrics interface {
 type Delivery struct {
 	Tasks     []json.RawMessage
 	Delivered bool
-	Latency   time.Duration
 }
 
 // Dispatcher owns the workspace task queues and the affinity table (issue or
@@ -194,53 +193,61 @@ func (d *Dispatcher) Capabilities(workspaceID string) string {
 // name: the idle daemons' runtimes, minus the tasks already waiting in the
 // queue. A workspace with no idle daemon claims nothing.
 func (d *Dispatcher) ClaimPlan(workspaceID string) (maxTasks int, runtimeIDs []string) {
-	idle := d.reg.IdleDaemonsInWorkspace(workspaceID)
-	if len(idle) == 0 {
+	available := d.reg.DaemonsWithFreeSlots(workspaceID)
+	if len(available) == 0 {
 		return 0, nil
 	}
-	idleByID := make(map[string]struct{}, len(idle))
-	seen := make(map[string]struct{}, len(idle))
-	for _, daemon := range idle {
-		idleByID[daemon.ID] = struct{}{}
+	// free is the workspace's remaining capacity: the sum of the daemons'
+	// unused slots. A daemon that reports twenty slots is claimed for twenty,
+	// so a long run on one host does not stop Foreman from filling the others.
+	free := 0
+	serving := make(map[string]struct{}, len(available))
+	for _, daemon := range available {
+		free += d.reg.FreeSlots(daemon.ID)
 		for _, id := range daemon.Runtimes {
-			seen[id] = struct{}{}
+			serving[id] = struct{}{}
 		}
 	}
-	if len(seen) == 0 {
+	if free <= 0 || len(serving) == 0 {
 		return 0, nil
 	}
-	// A queued task occupies an idle daemon unless it is pinned to a live but
-	// busy daemon: that one is waiting for its own slot and must not suppress
-	// claims for unrelated work.
+	// A queued task occupies a slot unless it is pinned to a daemon that is
+	// alive and able to run it: that one is waiting for its own slot and must
+	// not suppress claims for unrelated work.
 	ready := 0
 	for _, task := range d.reg.PendingInWorkspace(workspaceID) {
 		if task.RuntimeID != "" {
-			if _, served := seen[task.RuntimeID]; !served {
+			if _, served := serving[task.RuntimeID]; !served {
 				continue
 			}
 		}
 		key := registry.AffinityKeyFor(task.WorkspaceID, task.IssueID, task.ChatSessionID, task.AgentID)
-		if pinned := d.reg.Affinity(key); pinned != "" {
-			if _, idlePinned := idleByID[pinned]; !idlePinned && d.pinnedHolds(pinned, task, workspaceID) {
-				continue
+		if pinned := d.reg.Affinity(key); pinned != "" && d.pinnedHolds(pinned, task, workspaceID) {
+			// The task belongs to that daemon. A free slot there means it will
+			// be handed over locally; a full daemon means it waits for its own
+			// next slot instead of consuming capacity meant for other work.
+			if d.reg.FreeSlots(pinned) > 0 {
+				ready++
 			}
+			continue
 		}
 		ready++
 	}
-	maxTasks = len(idle) - ready
+	maxTasks = free - ready
 	if maxTasks <= 0 {
 		return 0, nil
 	}
-	runtimeIDs = make([]string, 0, len(seen))
-	for id := range seen {
+	runtimeIDs = make([]string, 0, len(serving))
+	for id := range serving {
 		runtimeIDs = append(runtimeIDs, id)
 	}
 	sortStrings(runtimeIDs)
 	return maxTasks, runtimeIDs
 }
 
-// Deliver answers a daemon's claim with at most one task. The daemon has one
-// slot, so a task already assigned to it means "nothing more".
+// Deliver answers a daemon's claim with up to the slots it asked for. A
+// daemon runs maxTasks tasks at once, so a claim that still reports free slots
+// gets that many tasks back; the answer shape carries a list for this reason.
 func (d *Dispatcher) Deliver(_ context.Context, workspaceID, daemonID string, runtimeIDs []string, maxTasks int) (Delivery, error) {
 	if maxTasks < 1 {
 		return Delivery{}, nil
@@ -255,8 +262,13 @@ func (d *Dispatcher) Deliver(_ context.Context, workspaceID, daemonID string, ru
 	if !daemon.Online {
 		return Delivery{}, nil
 	}
-	if _, busy := d.reg.ActiveTask(daemonID); busy {
+	d.reg.ObserveDaemonCapacity(daemonID, maxTasks)
+	free := d.reg.FreeSlots(daemonID)
+	if free < 1 {
 		return Delivery{}, nil
+	}
+	if maxTasks > free {
+		maxTasks = free
 	}
 	// A claim names the daemon's runtime ids; they are also how the registry
 	// rebuilds a daemon's runtime set after a restart, before its next
@@ -268,7 +280,11 @@ func (d *Dispatcher) Deliver(_ context.Context, workspaceID, daemonID string, ru
 	if len(candidates) == 0 {
 		candidates = daemon.Runtimes
 	}
+	var delivery Delivery
 	for _, task := range d.reg.PendingInWorkspace(workspaceID) {
+		if len(delivery.Tasks) >= maxTasks {
+			break
+		}
 		if task.RuntimeID != "" && !contains(candidates, task.RuntimeID) {
 			continue
 		}
@@ -304,15 +320,16 @@ func (d *Dispatcher) Deliver(_ context.Context, workspaceID, daemonID string, ru
 		d.log.Info("task.delivered",
 			"task_id", assigned.TaskID, "daemon_id", daemonID,
 			"runtime_id", assigned.RuntimeID, "model", assigned.Model,
-			"issue_identifier", assigned.IssueIdentifier, "agent_id", assigned.AgentID)
-		return Delivery{
-			Tasks:     []json.RawMessage{append(json.RawMessage(nil), assigned.Payload...)},
-			Delivered: true,
-			Latency:   now.Sub(assigned.ClaimedAt),
-		}, nil
+			"issue_identifier", assigned.IssueIdentifier, "agent_id", assigned.AgentID,
+			"slots_used", len(delivery.Tasks)+1, "slots_asked", maxTasks)
+		delivery.Tasks = append(delivery.Tasks, append(json.RawMessage(nil), assigned.Payload...))
 	}
-	d.metrics.DeliveryClaim("empty")
-	return Delivery{}, nil
+	if len(delivery.Tasks) == 0 {
+		d.metrics.DeliveryClaim("empty")
+		return Delivery{}, nil
+	}
+	delivery.Delivered = true
+	return delivery, nil
 }
 
 // OnWaitLocalDir records that the daemon parked the task on a local-directory

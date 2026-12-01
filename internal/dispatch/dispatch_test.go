@@ -221,7 +221,7 @@ func TestSilentDaemonIsExpiredAndItsWorkRequeued(t *testing.T) {
 	}
 }
 
-func TestDeliveryReturnsOneTaskAtATime(t *testing.T) {
+func TestDeliveryFillsTheSlotsADaemonAsksFor(t *testing.T) {
 	r := newRig(t, Config{})
 	r.daemon("a", "rt-1")
 	ctx := context.Background()
@@ -231,11 +231,39 @@ func TestDeliveryReturnsOneTaskAtATime(t *testing.T) {
 		}
 	}
 	d, err := r.disp.Deliver(ctx, "ws", "a", []string{"rt-1"}, 10)
+	if err != nil || len(d.Tasks) != 2 {
+		t.Fatalf("Deliver = %+v, %v; want both queued tasks (the daemon asked for 10)", d, err)
+	}
+	if d, _ := r.disp.Deliver(ctx, "ws", "a", []string{"rt-1"}, 10); d.Delivered {
+		t.Fatal("a daemon at capacity must receive nothing")
+	}
+	if err := r.disp.OnClaim(ctx, "ws", task("t3", "issue-t3", "agent", "rt-1")); err != nil {
+		t.Fatalf("OnClaim t3: %v", err)
+	}
+	r.disp.OnTerminal("t1", "complete")
+	if d, _ := r.disp.Deliver(ctx, "ws", "a", []string{"rt-1"}, 10); !d.Delivered || len(d.Tasks) != 1 {
+		t.Fatalf("after one slot frees Deliver = %+v, want t3", d)
+	}
+}
+
+func TestSingleSlotDaemonGetsOneTaskAndReportsCapacity(t *testing.T) {
+	r := newRig(t, Config{})
+	r.daemon("a", "rt-1")
+	ctx := context.Background()
+	for _, id := range []string{"t1", "t2"} {
+		if err := r.disp.OnClaim(ctx, "ws", task(id, "issue-"+id, "agent", "rt-1")); err != nil {
+			t.Fatalf("OnClaim %s: %v", id, err)
+		}
+	}
+	d, err := r.disp.Deliver(ctx, "ws", "a", []string{"rt-1"}, 1)
 	if err != nil || len(d.Tasks) != 1 {
 		t.Fatalf("Deliver = %+v, %v; want exactly one task", d, err)
 	}
-	if d, _ := r.disp.Deliver(ctx, "ws", "a", []string{"rt-1"}, 10); d.Delivered {
-		t.Fatal("a busy daemon must receive nothing")
+	if d, _ := r.disp.Deliver(ctx, "ws", "a", []string{"rt-1"}, 1); d.Delivered {
+		t.Fatal("a single-slot daemon must receive nothing while its task runs")
+	}
+	if maxTasks, _ := r.disp.ClaimPlan("ws"); maxTasks != 0 {
+		t.Fatalf("ClaimPlan = %d, want 0: the only daemon is full", maxTasks)
 	}
 }
 

@@ -83,6 +83,15 @@ type TaskEntry struct {
 	Payload json.RawMessage `json:"-"`
 }
 
+// Slots is how many tasks the daemon runs at once. An unreported capacity is
+// one slot, which is the conservative reading for a daemon that never claimed.
+func (d Daemon) Slots() int {
+	if d.Capacity > 0 {
+		return d.Capacity
+	}
+	return 1
+}
+
 // IsTerminal reports whether e has reached a terminal state.
 func (e TaskEntry) IsTerminal() bool { return e.State == StateTerminal }
 
@@ -105,9 +114,13 @@ type Daemon struct {
 	Runtimes     []string           `json:"runtimes"`
 	Models       map[string][]Model `json:"models,omitempty"` // runtimeID → last observed list
 	Capabilities []string           `json:"capabilities,omitempty"`
-	Online       bool               `json:"online"`
-	RegisteredAt time.Time          `json:"registered_at"`
-	LastSeen     time.Time          `json:"last_seen"`
+	// Capacity is how many tasks the daemon runs at once, learned from the
+	// max_tasks it asks for on a claim. Zero means "not reported yet" and
+	// behaves as one slot.
+	Capacity     int       `json:"capacity,omitempty"`
+	Online       bool      `json:"online"`
+	RegisteredAt time.Time `json:"registered_at"`
+	LastSeen     time.Time `json:"last_seen"`
 }
 
 // Model is one model entry a daemon reported for a runtime.

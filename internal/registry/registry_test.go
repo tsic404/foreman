@@ -21,8 +21,8 @@ func TestClaimAssignTerminalReleasesDaemon(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("PutClaim: %v", err)
 	}
-	if _, ok := reg.ActiveTask("a"); ok {
-		t.Fatal("pending task must not hold a daemon slot")
+	if free := reg.FreeSlots("a"); free != 1 {
+		t.Fatalf("FreeSlots = %d, want 1 before assignment", free)
 	}
 	if got := reg.PendingCount("ws"); got != 1 {
 		t.Fatalf("PendingCount = %d, want 1", got)
@@ -30,11 +30,11 @@ func TestClaimAssignTerminalReleasesDaemon(t *testing.T) {
 	if _, ok := reg.Assign("t1", "a", *now); !ok {
 		t.Fatal("Assign failed")
 	}
-	if _, ok := reg.ActiveTask("a"); !ok {
-		t.Fatal("assigned task must hold the daemon slot")
+	if free := reg.FreeSlots("a"); free != 0 {
+		t.Fatalf("FreeSlots = %d, want 0 while the task is assigned", free)
 	}
-	if idle := reg.IdleDaemonsInWorkspace("ws"); len(idle) != 0 {
-		t.Fatalf("idle daemons = %v, want none", idle)
+	if idle := reg.DaemonsWithFreeSlots("ws"); len(idle) != 0 {
+		t.Fatalf("free-slot daemons = %v, want none", idle)
 	}
 	reg.MarkStarted("t1", *now)
 	if e, _ := reg.Get("t1"); e.State != StateRunning {
@@ -49,8 +49,8 @@ func TestClaimAssignTerminalReleasesDaemon(t *testing.T) {
 	if !reg.IsDone("ws", "t1") {
 		t.Fatal("terminal task must enter the settled index")
 	}
-	if idle := reg.IdleDaemonsInWorkspace("ws"); len(idle) != 1 {
-		t.Fatalf("idle daemons = %v, want the daemon back", idle)
+	if idle := reg.DaemonsWithFreeSlots("ws"); len(idle) != 1 {
+		t.Fatalf("free-slot daemons = %v, want the daemon back", idle)
 	}
 	if _, ok := reg.SettledInWorkspace("ws", "t1"); !ok {
 		t.Fatal("SettledInWorkspace must answer inside retention")

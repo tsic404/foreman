@@ -108,6 +108,11 @@ func (r *Registry) PutDaemon(d Daemon) {
 	if hasPrev && d.Capabilities == nil && prev.Capabilities != nil {
 		d.Capabilities = append([]string(nil), prev.Capabilities...)
 	}
+	if hasPrev && d.Capacity == 0 {
+		// A register body carries no concurrency; keep what the daemon's
+		// claims taught us instead of dropping back to one slot.
+		d.Capacity = prev.Capacity
+	}
 	d.Capabilities = normalizeRuntimes(d.Capabilities)
 	r.daemons[d.ID] = d
 }
@@ -480,20 +485,15 @@ func (r *Registry) DaemonsInWorkspace(workspaceID string) []Daemon {
 	return out
 }
 
-// IdleDaemonsInWorkspace returns the online daemons of a workspace that hold
-// no assigned or running task, in registration order.
-func (r *Registry) IdleDaemonsInWorkspace(workspaceID string) []Daemon {
+// DaemonsWithFreeSlots returns the online daemons of a workspace that can take
+// another task, in registration order.
+func (r *Registry) DaemonsWithFreeSlots(workspaceID string) []Daemon {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	busy := make(map[string]bool, len(r.daemons))
-	for _, e := range r.tasks {
-		if e.Assigned() && e.DaemonID != "" {
-			busy[e.DaemonID] = true
-		}
-	}
+	load := r.loadLocked()
 	out := make([]Daemon, 0, len(r.daemons))
 	for _, d := range r.daemons {
-		if !d.Online || busy[d.ID] || len(d.Runtimes) == 0 {
+		if !d.Online || len(d.Runtimes) == 0 || load[d.ID] >= d.Slots() {
 			continue
 		}
 		if workspaceID != "" && d.WorkspaceID != workspaceID {
@@ -503,6 +503,47 @@ func (r *Registry) IdleDaemonsInWorkspace(workspaceID string) []Daemon {
 	}
 	sortDaemons(out)
 	return out
+}
+
+// ObserveDaemonCapacity learns a daemon's concurrency from the max_tasks it
+// asks for on a claim. The daemon names its free slots, so the observed number
+// is a lower bound on the concurrency and the estimate only grows; a daemon
+// running work asks for fewer and must not shrink the limit it stated while
+// idle. A daemon that only ever asks for one keeps one slot.
+func (r *Registry) ObserveDaemonCapacity(id string, maxTasks int) {
+	if id == "" || maxTasks <= 0 {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	d, ok := r.daemons[id]
+	if !ok || maxTasks <= d.Capacity {
+		return
+	}
+	d.Capacity = maxTasks
+	r.daemons[id] = d
+}
+
+// FreeSlots is the daemon's capacity minus the tasks assigned to it.
+func (r *Registry) FreeSlots(daemonID string) int {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	d, ok := r.daemons[daemonID]
+	if !ok {
+		return 0
+	}
+	return d.Slots() - r.loadLocked()[daemonID]
+}
+
+// loadLocked counts the assigned tasks per daemon. The caller holds the lock.
+func (r *Registry) loadLocked() map[string]int {
+	load := make(map[string]int, len(r.daemons))
+	for _, e := range r.tasks {
+		if e.Assigned() && e.DaemonID != "" {
+			load[e.DaemonID]++
+		}
+	}
+	return load
 }
 
 // RuntimeWorkspace resolves a runtime id to the workspace that registered it.
@@ -663,18 +704,6 @@ func (r *Registry) PendingCount(workspaceID string) int {
 		}
 	}
 	return n
-}
-
-// ActiveTask returns the task currently assigned to daemonID, if any.
-func (r *Registry) ActiveTask(daemonID string) (TaskEntry, bool) {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	for _, e := range r.tasks {
-		if e.DaemonID == daemonID && e.Assigned() {
-			return e, true
-		}
-	}
-	return TaskEntry{}, false
 }
 
 // Assign hands a pending task to a daemon.
