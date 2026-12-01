@@ -1032,3 +1032,28 @@ func TestHeartbeatForUnknownRuntimeAsksTheDaemonToReregister(t *testing.T) {
 		t.Fatalf("known-runtime heartbeat = %d, want 200", rec.Code)
 	}
 }
+
+func TestRegisterWithUnknownContentLengthKeepsItsWorkspace(t *testing.T) {
+	g := newGatewayRig(t)
+	body := `{"workspace_id":"ws-2","daemon_id":"node-a","device_name":"host-a",` +
+		`"runtimes":[{"name":"omp","type":"omp","version":"1","status":"online","profile_id":""}]}`
+	req := httptest.NewRequest(http.MethodPost, "/api/daemon/register", strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer daemon-token-m")
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	g.server.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("register status = %d, body %s", rec.Code, rec.Body.String())
+	}
+	var forwarded map[string]any
+	if err := json.Unmarshal(g.upstream.last(t).Body, &forwarded); err != nil {
+		t.Fatalf("upstream body: %v", err)
+	}
+	if forwarded["workspace_id"] != "ws-2" {
+		t.Fatalf("forwarded workspace_id = %v, want ws-2", forwarded["workspace_id"])
+	}
+	d, ok := g.reg.Daemon(daemonKey("worker-m", "ws-2"))
+	if !ok || len(d.Runtimes) != 1 || d.Runtimes[0] != "rt-2" {
+		t.Fatalf("daemon row = %+v, want rt-2 under ws-2", d)
+	}
+}

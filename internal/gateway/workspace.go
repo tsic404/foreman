@@ -128,21 +128,26 @@ func (s *Server) requestWorkspace(cred daemonauth.Credential, r *http.Request) (
 }
 
 // peekJSONBody reads a small JSON body and puts it back for the downstream
-// handler. Bodies with an unknown or oversized length are left untouched: a
-// large payload report must stream verbatim.
+// handler. A body with an unknown length (a chunked request through the
+// ingress) is still peeked: the daemon's register and heartbeat bodies name
+// the workspace/runtime there, and dropping the hint would file the request
+// under the first served workspace. A body larger than the inspection cap is
+// restored in front of its unread remainder so it still streams verbatim.
 func peekJSONBody(r *http.Request) []byte {
-	if r.Body == nil || r.ContentLength < 0 || r.ContentLength > maxInspectBody {
+	if r.Body == nil || r.ContentLength > maxInspectBody {
 		return nil
 	}
 	raw, err := io.ReadAll(io.LimitReader(r.Body, maxInspectBody+1))
 	if err != nil {
+		r.Body = io.NopCloser(bytes.NewReader(raw))
+		return nil
+	}
+	if len(raw) > maxInspectBody {
+		r.Body = io.NopCloser(io.MultiReader(bytes.NewReader(raw), r.Body))
 		return nil
 	}
 	r.Body = io.NopCloser(bytes.NewReader(raw))
 	r.ContentLength = int64(len(raw))
-	if len(raw) > maxInspectBody {
-		return nil
-	}
 	return raw
 }
 
