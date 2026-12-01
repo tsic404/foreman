@@ -37,6 +37,14 @@ spec:
       # runs without a service-account token. ghcr.io is reachable
       # anonymously for this repository, so no imagePullSecret is needed.
       automountServiceAccountToken: false
+      # The same DNS name resolves to the in-cluster service inside the
+      # cluster, which serves a different multica database than the public
+      # backend the daemons and users use. Pin it to the cluster ingress that
+      # fronts the public backend so discovery, bindings and tasks agree.
+      hostAliases:
+        - ip: "192.168.18.10"
+          hostnames:
+            - "multica.tsic.top"
       securityContext:
         runAsNonRoot: true
         runAsUser: 1000

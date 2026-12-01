@@ -103,6 +103,7 @@ func run() error {
 		Upstream:       upstream,
 		Identities:     identities,
 		WorkspaceNames: workspaceNames,
+		DeviceName:     deployment.BaseDaemonID,
 		Registry:       reg,
 		Dispatcher:     disp,
 		Metrics:        metrics,

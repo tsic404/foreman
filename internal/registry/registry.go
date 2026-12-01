@@ -903,13 +903,28 @@ func (r *Registry) OwnerOf(taskID string) string {
 
 // ---- affinity ----
 
-// AffinityKey is the (workspace, issue, agent) triple. An incomplete triple
-// has no key: affinity only makes sense when both identities are known.
+// AffinityKey is the issue-scoped key: (workspace, issue, agent). A chat task
+// has no issue_id, so it has no issue key; AffinityKeyFor covers it.
 func AffinityKey(workspaceID, issueID, agentID string) string {
-	if issueID == "" || agentID == "" {
+	return AffinityKeyFor(workspaceID, issueID, "", agentID)
+}
+
+// AffinityKeyFor is the task affinity key. Issue tasks pin by (workspace,
+// issue, agent); chat tasks have no issue and pin by (workspace, chat session,
+// agent), so separate conversations with the same agent do not share a daemon.
+// A task with neither identity has no affinity.
+func AffinityKeyFor(workspaceID, issueID, chatSessionID, agentID string) string {
+	if agentID == "" {
 		return ""
 	}
-	return workspaceID + "\x00" + issueID + "\x00" + agentID
+	switch {
+	case issueID != "":
+		return workspaceID + "\x00issue\x00" + issueID + "\x00" + agentID
+	case chatSessionID != "":
+		return workspaceID + "\x00chat\x00" + chatSessionID + "\x00" + agentID
+	default:
+		return ""
+	}
 }
 
 // Affinity returns the daemon pinned to key, or "".

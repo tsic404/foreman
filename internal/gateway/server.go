@@ -34,6 +34,7 @@ type Options struct {
 	Upstream       *Upstream
 	Identities     map[string]Identity
 	WorkspaceNames map[string]string
+	DeviceName     string
 	Registry       *registry.Registry
 	Dispatcher     *dispatch.Dispatcher
 	Metrics        Metrics
@@ -46,6 +47,7 @@ type Server struct {
 	upstream       *Upstream
 	identities     map[string]Identity
 	workspaceNames map[string]string
+	deviceName     string
 	reg            *registry.Registry
 	disp           *dispatch.Dispatcher
 	metrics        Metrics
@@ -84,6 +86,7 @@ func New(opts Options) *Server {
 		upstream:       opts.Upstream,
 		identities:     identities,
 		workspaceNames: names,
+		deviceName:     opts.DeviceName,
 		reg:            opts.Registry,
 		disp:           opts.Dispatcher,
 		metrics:        metrics,
@@ -465,7 +468,7 @@ func (s *Server) readForwardBody(w http.ResponseWriter, r *http.Request, workspa
 		// device_name is pinned to Foreman: the upstream runtime row is shared
 		// by every daemon of the same provider/profile, so the last
 		// registering daemon must not rename the aggregate.
-		rewritten, changed = rewriteRegisterBody(raw, target, declaredDevice, target)
+		rewritten, changed = rewriteRegisterBody(raw, target, declaredDevice, deviceName)
 	} else {
 		rewritten, changed = rewriteDaemonIDs(raw, target)
 	}

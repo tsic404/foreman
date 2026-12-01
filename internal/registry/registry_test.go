@@ -208,3 +208,51 @@ func TestFallbackModelCatalogIsNotAuthoritative(t *testing.T) {
 		t.Fatalf("fallback catalog = %v/%v, want unused for dispatch", supported, known)
 	}
 }
+
+func TestAffinityKeyForChatSession(t *testing.T) {
+	if AffinityKeyFor("ws", "", "", "agent") != "" {
+		t.Fatal("task with no issue or chat must have no affinity key")
+	}
+	if AffinityKeyFor("ws", "", "chat", "") != "" {
+		t.Fatal("key without agent must be empty")
+	}
+	one := AffinityKeyFor("ws", "", "chat-1", "agent")
+	two := AffinityKeyFor("ws", "", "chat-2", "agent")
+	if one == "" || two == "" || one == two {
+		t.Fatalf("chat keys = %q, %q; want distinct non-empty keys", one, two)
+	}
+	if AffinityKeyFor("ws", "issue", "chat", "agent") == one {
+		t.Fatal("an issue task must not share a chat session's affinity key")
+	}
+	if AffinityKey("ws", "", "agent") != "" {
+		t.Fatal("the issue-only key must stay empty for a chat task")
+	}
+}
+
+func TestRuntimeGroupsSeparateDistinctRuntimes(t *testing.T) {
+	reg, now := fixedClock(t)
+	reg.PutDaemon(Daemon{ID: "a", WorkspaceID: "ws", Runtimes: []string{"rt-1"}})
+	reg.PutDaemon(Daemon{ID: "b", WorkspaceID: "ws", Runtimes: []string{"rt-2"}})
+	reg.SetDaemonModels("a", "rt-1", []Model{
+		{ID: "kimi", Provider: "omp", Authoritative: true},
+	}, *now)
+	reg.SetDaemonModels("b", "rt-2", []Model{
+		{ID: "kimi", Provider: "omp", Authoritative: true},
+	}, *now)
+
+	groups := reg.RuntimeGroups("ws")
+	if len(groups) != 2 {
+		t.Fatalf("groups = %+v, want one per runtime", groups)
+	}
+	for _, group := range groups {
+		if len(group.Daemons) != 1 || len(group.Models) != 1 {
+			t.Fatalf("group %s = %+v, want one daemon and one model", group.RuntimeID, group)
+		}
+	}
+	if supported, known := reg.DaemonSupportsModel("a", "rt-1", "kimi"); !supported || !known {
+		t.Fatalf("a/rt-1 kimi = %v/%v", supported, known)
+	}
+	if supported, known := reg.DaemonSupportsModel("a", "rt-2", "kimi"); supported || known {
+		t.Fatalf("a/rt-2 kimi = %v/%v, want no cross-runtime support", supported, known)
+	}
+}

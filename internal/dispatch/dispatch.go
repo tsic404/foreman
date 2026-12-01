@@ -4,8 +4,8 @@
 // Everything else a daemon asks the server is forwarded verbatim by the
 // gateway, so the dispatcher never forwards a report or invents a verdict. Its
 // job is narrower: keep a workspace queue of claimed tasks, pick the daemon for
-// each with (issue, agent) affinity, and release a daemon's slot when its task
-// settles or the daemon disappears.
+// each with issue/agent or chat-session/agent affinity, and release a daemon's
+// slot when its task settles or the daemon disappears.
 package dispatch
 
 import (
@@ -56,8 +56,8 @@ type Delivery struct {
 	Latency   time.Duration
 }
 
-// Dispatcher owns the workspace task queues and the (issue, agent) affinity
-// table.
+// Dispatcher owns the workspace task queues and the affinity table (issue or
+// chat session, plus agent).
 type Dispatcher struct {
 	cfg     Config
 	reg     *registry.Registry
@@ -133,11 +133,16 @@ func (d *Dispatcher) OnClaim(_ context.Context, workspaceID string, task json.Ra
 		head.ID = id
 	}
 	if workspaceID != "" {
-		if head.WorkspaceID != "" && head.WorkspaceID != workspaceID {
-			d.metrics.ClaimError("workspace_mismatch")
-			return fmt.Errorf("claim workspace %q does not match payload %q", workspaceID, head.WorkspaceID)
+		if head.WorkspaceID == "" {
+			head.WorkspaceID = workspaceID
+		} else if head.WorkspaceID != workspaceID {
+			// The server may expose one workspace under two ids: daemon
+			// discovery can name an alias while the claim payload names the
+			// canonical id. The payload is the server's own record; queue it
+			// there instead of dropping a real task.
+			d.log.Warn("task.workspace_alias", "task_id", head.ID,
+				"claim_workspace", workspaceID, "task_workspace", head.WorkspaceID)
 		}
-		head.WorkspaceID = workspaceID
 	}
 	if d.reg.IsDone(head.WorkspaceID, head.ID) {
 		d.metrics.DuplicateDispatch()
@@ -153,6 +158,7 @@ func (d *Dispatcher) OnClaim(_ context.Context, workspaceID string, task json.Ra
 		TaskID:          head.ID,
 		WorkspaceID:     head.WorkspaceID,
 		IssueID:         head.IssueID,
+		ChatSessionID:   head.ChatSessionID,
 		IssueIdentifier: head.IssueIdentifier,
 		AgentID:         head.AgentID,
 		RuntimeID:       head.RuntimeID,
@@ -212,14 +218,10 @@ func (d *Dispatcher) ClaimPlan(workspaceID string) (maxTasks int, runtimeIDs []s
 				continue
 			}
 		}
-		key := registry.AffinityKey(task.WorkspaceID, task.IssueID, task.AgentID)
+		key := registry.AffinityKeyFor(task.WorkspaceID, task.IssueID, task.ChatSessionID, task.AgentID)
 		if pinned := d.reg.Affinity(key); pinned != "" {
-			if _, idlePinned := idleByID[pinned]; !idlePinned {
-				if holder, ok := d.reg.Daemon(pinned); ok && holder.Online &&
-					(task.RuntimeID == "" || holder.HoldsRuntime(task.RuntimeID)) &&
-					(d.modelAllows(pinned, task) || !d.modelSupportedElsewhere(workspaceID, task)) {
-					continue
-				}
+			if _, idlePinned := idleByID[pinned]; !idlePinned && d.pinnedHolds(pinned, task, workspaceID) {
+				continue
 			}
 		}
 		ready++
@@ -269,18 +271,15 @@ func (d *Dispatcher) Deliver(_ context.Context, workspaceID, daemonID string, ru
 		if task.RuntimeID != "" && !contains(candidates, task.RuntimeID) {
 			continue
 		}
-		key := registry.AffinityKey(task.WorkspaceID, task.IssueID, task.AgentID)
-		if pinned := d.reg.Affinity(key); pinned != "" && pinned != daemonID {
-			if holder, found := d.reg.Daemon(pinned); found && holder.Online &&
-				(task.RuntimeID == "" || holder.HoldsRuntime(task.RuntimeID)) &&
-				(d.modelAllows(pinned, task) || !d.modelSupportedElsewhere(workspaceID, task)) {
-				// Strict affinity: the pair's daemon is alive and able to run
-				// this task, so it waits for its own slot instead of moving
-				// and losing the daemon-local session state. A pinned daemon
-				// missing the agent's model is not able to run it when another
-				// daemon advertised that model.
-				continue
-			}
+		key := registry.AffinityKeyFor(task.WorkspaceID, task.IssueID, task.ChatSessionID, task.AgentID)
+		if pinned := d.reg.Affinity(key); pinned != "" && pinned != daemonID &&
+			d.pinnedHolds(pinned, task, workspaceID) {
+			// Strict affinity: the pair's daemon is alive and able to run this
+			// task, so it waits for its own slot instead of moving and losing
+			// the daemon-local session state. A pinned daemon missing the
+			// agent's model is not able to run it when another daemon
+			// advertised that model.
+			continue
 		}
 		if !d.modelAllows(daemonID, task) && d.modelSupportedElsewhere(workspaceID, task) {
 			// The observed model lists say this daemon cannot run the agent's
@@ -503,6 +502,23 @@ func (d *Dispatcher) modelSupportedElsewhere(workspaceID string, task registry.T
 		}
 	}
 	return false
+}
+
+// pinnedHolds reports whether the affinity pin still qualifies: its daemon is
+// online, holds the task's runtime, and can run (or is the only chance to run)
+// the task's model. A pin that no longer qualifies must not block delivery.
+func (d *Dispatcher) pinnedHolds(pinned string, task registry.TaskEntry, workspaceID string) bool {
+	if pinned == "" {
+		return false
+	}
+	holder, ok := d.reg.Daemon(pinned)
+	if !ok || !holder.Online {
+		return false
+	}
+	if task.RuntimeID != "" && !holder.HoldsRuntime(task.RuntimeID) {
+		return false
+	}
+	return d.modelAllows(pinned, task) || !d.modelSupportedElsewhere(workspaceID, task)
 }
 
 func claimID(task json.RawMessage) string {

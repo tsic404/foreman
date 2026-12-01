@@ -180,6 +180,7 @@ func newGatewayRig(t *testing.T) *gatewayRig {
 			"ws-1": "coding",
 			"ws-2": "uniontech",
 		},
+		DeviceName: "foreman",
 		Registry:   reg,
 		Dispatcher: disp,
 	})
@@ -245,16 +246,16 @@ func TestRegisterIsForwardedWithForemanIdentity(t *testing.T) {
 	if body["workspace_id"] != "ws-1" {
 		t.Fatalf("workspace_id must pass verbatim, got %v", body["workspace_id"])
 	}
-	if body["device_name"] != "foreman-ws-1" {
-		t.Fatalf("device_name = %v, want Foreman's identity", body["device_name"])
+	if body["device_name"] != "foreman" {
+		t.Fatalf("device_name = %v, want the base Foreman device", body["device_name"])
 	}
 	upstreamRuntimes, _ := body["runtimes"].([]any)
 	if len(upstreamRuntimes) != 1 {
 		t.Fatalf("upstream runtimes = %v", body["runtimes"])
 	}
 	runtime, _ := upstreamRuntimes[0].(map[string]any)
-	if runtime["name"] != "omp (foreman-ws-1)" {
-		t.Fatalf("upstream runtime name = %v, want Foreman's device in the display name", runtime["name"])
+	if runtime["name"] != "omp (foreman)" {
+		t.Fatalf("upstream runtime name = %v, want the base device in the display name", runtime["name"])
 	}
 
 	daemon, ok := g.reg.Daemon(daemonKey("worker-a", "ws-1"))

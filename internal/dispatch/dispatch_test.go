@@ -421,3 +421,153 @@ func TestWaitLocalDirectoryIsExemptFromAssignTimeout(t *testing.T) {
 		t.Fatalf("task = %+v, want still assigned while parked on the local-directory lock", e)
 	}
 }
+
+func taskChatModel(id, chat, agent, runtimeID, model string) json.RawMessage {
+	raw, _ := json.Marshal(map[string]any{
+		"id": id, "workspace_id": "ws", "chat_session_id": chat,
+		"agent_id": agent, "runtime_id": runtimeID,
+		"agent": map[string]any{"model": model},
+	})
+	return raw
+}
+
+func TestChatAffinityPinsChatSessionToDaemon(t *testing.T) {
+	r := newRig(t, Config{})
+	r.daemon("a", "rt-1")
+	r.daemon("b", "rt-1")
+	ctx := context.Background()
+
+	if err := r.disp.OnClaim(ctx, "ws", taskChatModel("t1", "chat-1", "agent-1", "rt-1", "")); err != nil {
+		t.Fatalf("OnClaim t1: %v", err)
+	}
+	if d, _ := r.disp.Deliver(ctx, "ws", "b", []string{"rt-1"}, 1); !d.Delivered {
+		t.Fatal("b must take the unpinned chat task")
+	}
+	r.disp.OnTerminal("t1", "complete")
+
+	if err := r.disp.OnClaim(ctx, "ws", taskChatModel("t2", "chat-1", "agent-1", "rt-1", "")); err != nil {
+		t.Fatalf("OnClaim t2: %v", err)
+	}
+	if d, _ := r.disp.Deliver(ctx, "ws", "a", []string{"rt-1"}, 1); d.Delivered {
+		t.Fatal("a must not steal a chat pinned to b")
+	}
+	if d, _ := r.disp.Deliver(ctx, "ws", "b", []string{"rt-1"}, 1); !d.Delivered {
+		t.Fatal("b must receive the continuation of its chat")
+	}
+	r.disp.OnTerminal("t2", "complete")
+
+	// The same agent in another conversation is a different affinity domain.
+	if err := r.disp.OnClaim(ctx, "ws", taskChatModel("t3", "chat-2", "agent-1", "rt-1", "")); err != nil {
+		t.Fatalf("OnClaim t3: %v", err)
+	}
+	if d, _ := r.disp.Deliver(ctx, "ws", "a", []string{"rt-1"}, 1); !d.Delivered {
+		t.Fatal("a must take the other chat")
+	}
+	if got := r.reg.Affinity(registry.AffinityKeyFor("ws", "", "chat-1", "agent-1")); got != "b" {
+		t.Fatalf("chat-1 affinity = %q, want b", got)
+	}
+	if got := r.reg.Affinity(registry.AffinityKeyFor("ws", "", "chat-2", "agent-1")); got != "a" {
+		t.Fatalf("chat-2 affinity = %q, want a", got)
+	}
+}
+
+func TestChatAffinityFollowsModelWithinRuntime(t *testing.T) {
+	r := newRig(t, Config{})
+	r.daemon("a", "rt-1")
+	r.daemon("b", "rt-1")
+	r.daemon("c", "rt-2")
+	r.reg.SetDaemonModels("a", "rt-1", []registry.Model{
+		{ID: "m1", Provider: "omp", Authoritative: true},
+	}, *r.now)
+	r.reg.SetDaemonModels("b", "rt-1", []registry.Model{
+		{ID: "m2", Provider: "omp", Authoritative: true},
+	}, *r.now)
+	r.reg.SetDaemonModels("c", "rt-2", []registry.Model{
+		{ID: "m2", Provider: "omp", Authoritative: true},
+	}, *r.now)
+	ctx := context.Background()
+	claim := func(taskID, model string) {
+		t.Helper()
+		if err := r.disp.OnClaim(ctx, "ws", taskChatModel(taskID, "chat-1", "agent-1", "rt-1", model)); err != nil {
+			t.Fatalf("OnClaim %s: %v", taskID, err)
+		}
+	}
+	runtimes := map[string]string{"a": "rt-1", "b": "rt-1", "c": "rt-2"}
+	deliver := func(daemon string) bool {
+		t.Helper()
+		d, err := r.disp.Deliver(ctx, "ws", daemon, []string{runtimes[daemon]}, 1)
+		if err != nil {
+			t.Fatalf("Deliver %s: %v", daemon, err)
+		}
+		return d.Delivered
+	}
+
+	claim("t1", "m1")
+	if !deliver("a") {
+		t.Fatal("a must take the m1 chat task")
+	}
+	r.disp.OnTerminal("t1", "complete")
+
+	// Same chat, model only on b: the pin moves within the runtime. c holds
+	// the model too but backs a different runtime and must not take it.
+	claim("t2", "m2")
+	if deliver("a") {
+		t.Fatal("a does not advertise m2; the task must move")
+	}
+	if deliver("c") {
+		t.Fatal("c backs rt-2, not the task's rt-1")
+	}
+	if !deliver("b") {
+		t.Fatal("b advertises m2 in the task's runtime")
+	}
+	r.disp.OnTerminal("t2", "complete")
+
+	// The pin follows the model again: b lacks m1, a has it.
+	claim("t3", "m1")
+	if deliver("b") {
+		t.Fatal("b does not advertise m1")
+	}
+	if !deliver("a") {
+		t.Fatal("a advertises m1")
+	}
+	if got := r.reg.Affinity(registry.AffinityKeyFor("ws", "", "chat-1", "agent-1")); got != "a" {
+		t.Fatalf("affinity = %q, want a after the model move", got)
+	}
+}
+
+func TestDifferentRuntimeModelDoesNotCountAsRuntimeSupport(t *testing.T) {
+	r := newRig(t, Config{})
+	r.daemon("a", "rt-1")
+	r.daemon("b", "rt-2")
+	r.reg.SetDaemonModels("a", "rt-1", []registry.Model{
+		{ID: "other", Provider: "omp", Authoritative: true},
+	}, *r.now)
+	r.reg.SetDaemonModels("b", "rt-2", []registry.Model{
+		{ID: "kimi", Provider: "omp", Authoritative: true},
+	}, *r.now)
+	ctx := context.Background()
+	if err := r.disp.OnClaim(ctx, "ws", taskChatModel("t1", "chat-1", "agent-1", "rt-1", "kimi")); err != nil {
+		t.Fatalf("OnClaim: %v", err)
+	}
+	if d, _ := r.disp.Deliver(ctx, "ws", "b", []string{"rt-2"}, 1); d.Delivered {
+		t.Fatal("b must not take a task for rt-1")
+	}
+	// No daemon of rt-1 advertises kimi; the documented fallback lets the
+	// runtime's daemon fail the task instead of stalling the queue forever.
+	if d, _ := r.disp.Deliver(ctx, "ws", "a", []string{"rt-1"}, 1); !d.Delivered {
+		t.Fatal("the rt-1 daemon must receive the task so the missing model fails there")
+	}
+}
+
+func TestClaimWorkspaceAliasIsTolerated(t *testing.T) {
+	r := newRig(t, Config{})
+	r.daemon("a", "rt-1")
+	ctx := context.Background()
+	if err := r.disp.OnClaim(ctx, "alias-ws", task("t1", "issue-1", "agent-1", "rt-1")); err != nil {
+		t.Fatalf("OnClaim with an aliased claim workspace: %v", err)
+	}
+	e, ok := r.reg.Get("t1")
+	if !ok || e.WorkspaceID != "ws" {
+		t.Fatalf("task = %+v, want the payload's canonical workspace ws", e)
+	}
+}
