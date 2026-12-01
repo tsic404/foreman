@@ -1004,3 +1004,31 @@ func TestMultiWorkspaceDaemonRegistersClaimsAndReports(t *testing.T) {
 		t.Fatal("complete must release t2")
 	}
 }
+
+func TestHeartbeatForUnknownRuntimeAsksTheDaemonToReregister(t *testing.T) {
+	g := newGatewayRig(t)
+	before := g.upstream.count()
+	rec := g.do(t, http.MethodPost, "/api/daemon/heartbeat", "daemon-token-m",
+		http.Header{"Content-Type": {"application/json"}}, `{"runtime_id":"rt-lost"}`)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("heartbeat status = %d, want 404", rec.Code)
+	}
+	if !strings.Contains(strings.ToLower(rec.Body.String()), "runtime not found") {
+		t.Fatalf("heartbeat body = %q, want the daemon's runtime-not-found shape", rec.Body.String())
+	}
+	if g.upstream.count() != before {
+		t.Fatal("an unknown-runtime heartbeat must not reach the upstream")
+	}
+	register := `{"workspace_id":"ws-1","daemon_id":"node-m","device_name":"host-m",` +
+		`"runtimes":[{"name":"omp","type":"omp","version":"1","status":"online","profile_id":""}]}`
+	if rec := g.do(t, http.MethodPost, "/api/daemon/register", "daemon-token-m",
+		http.Header{"Content-Type": {"application/json"}}, register); rec.Code != http.StatusOK {
+		t.Fatalf("register status = %d", rec.Code)
+	}
+	// The register answer taught the registry rt-1 for worker-m/ws-1; the same
+	// beat must now be forwarded instead of asking for another registration.
+	if rec := g.do(t, http.MethodPost, "/api/daemon/heartbeat", "daemon-token-m",
+		http.Header{"Content-Type": {"application/json"}}, `{"runtime_id":"rt-1"}`); rec.Code != http.StatusOK {
+		t.Fatalf("known-runtime heartbeat = %d, want 200", rec.Code)
+	}
+}

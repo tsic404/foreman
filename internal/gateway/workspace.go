@@ -58,6 +58,21 @@ func (s *Server) requestWorkspace(cred daemonauth.Credential, r *http.Request) (
 	if len(body) > 0 {
 		_ = json.Unmarshal(body, &head)
 	}
+	heartbeat := r.URL.Path == "/api/daemon/heartbeat"
+	if heartbeat {
+		// A heartbeat names the runtime it keeps alive. Resolve that before
+		// any workspace hint: after a Foreman restart the runtime is unknown,
+		// and the official daemon only re-registers when the heartbeat
+		// answers exactly 404 "runtime not found". Falling back to the
+		// daemon's workspace would forward the beat upstream and leave the
+		// workspace unregistered until its periodic sync.
+		if runtimeID := runtimePath(r.URL.Path); runtimeID != "" {
+			return s.workspaceForRuntime(cred, runtimeID)
+		}
+		if head.RuntimeID != "" {
+			return s.workspaceForRuntime(cred, head.RuntimeID)
+		}
+	}
 	if head.WorkspaceID != "" {
 		if !cred.Allows(head.WorkspaceID) {
 			return "", http.StatusForbidden
@@ -70,7 +85,6 @@ func (s *Server) requestWorkspace(cred daemonauth.Credential, r *http.Request) (
 		}
 		return workspaceID, 0
 	}
-	heartbeat := r.URL.Path == "/api/daemon/heartbeat"
 	if runtimeID := runtimePath(r.URL.Path); runtimeID != "" {
 		workspaceID, status := s.workspaceForRuntime(cred, runtimeID)
 		if status == 0 {

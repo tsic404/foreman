@@ -170,6 +170,14 @@ func (s *Server) handleDaemon(w http.ResponseWriter, r *http.Request, cred daemo
 
 	workspaceID, status := s.requestWorkspace(cred, r)
 	if status != 0 {
+		if status == http.StatusNotFound && r.URL.Path == "/api/daemon/heartbeat" {
+			// The official daemon's runtime-gone recovery matches 404 with a
+			// "runtime not found" body exactly. Answering "workspace is not
+			// served" instead leaves it beating a runtime this Foreman lost in
+			// a restart, until its slow periodic workspace sync re-registers.
+			writeError(w, http.StatusNotFound, "runtime not found")
+			return
+		}
 		writeError(w, status, "workspace is not served")
 		return
 	}
