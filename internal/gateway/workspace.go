@@ -58,6 +58,10 @@ func (s *Server) requestWorkspace(cred daemonauth.Credential, r *http.Request) (
 	if len(body) > 0 {
 		_ = json.Unmarshal(body, &head)
 	}
+	if r.URL.Path == "/api/daemon/register" {
+		s.log.Debug("register.workspace_hint", "workspaces", len(cred.Workspaces),
+			"body_len", len(body), "body_workspace", head.WorkspaceID)
+	}
 	heartbeat := r.URL.Path == "/api/daemon/heartbeat"
 	if heartbeat {
 		// A heartbeat names the runtime it keeps alive. Resolve that before
