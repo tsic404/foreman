@@ -91,7 +91,7 @@ Tokens are compared by SHA-256 digest in constant time and are never logged.
 | `FOREMAN_WORKSPACES_FILE` | — | path to the same JSON list |
 | `FOREMAN_WORKSPACES_MANIFEST` | — | JSON list of workspace ids the user-scoped credential may serve; workspaces outside it are excluded. Refuses startup when a listed workspace is not visible |
 | `FOREMAN_WORKSPACES_MANIFEST_FILE` | — | path to the same manifest |
-
+| `FOREMAN_WORKSPACE_ALIASES` | — | comma-separated workspace ids the user-scoped credential must serve although discovery did not report them. The upstream can list one id while the chat/issue data lives under another for the same workspace; serving that id keeps its queue claimable. A configured id with no daemon row is inert (no capacity, no claims) |
 
 ## Migrating an existing v1 Deployment
 
@@ -134,6 +134,19 @@ reachable from where they live. `30-foreman.yaml` therefore also publishes the
 daemon face as `Service foreman-daemon` (NodePort `30080`) and, when an ingress
 controller is present, as `foreman.tsic.top`. The daemons' `server_url` is
 whichever of those they can reach; the ops face is never published.
+
+## Changing the served workspace set
+
+A daemon reads the workspace list once at startup and again only when a
+runtime heartbeat answers 404 `runtime not found`. Adding, removing or
+renaming a served workspace therefore does not reach the daemons on its own:
+after a rollout that changes the set, restart each daemon so it registers the
+new set. Until then a queue filed under a new id has no daemon row to claim
+it, and the tasks sit undispatched.
+
+The same applies to `FOREMAN_WORKSPACE_ALIASES`: the alias is served
+immediately, but the daemons register under it only after their next sync. A
+queue filed under the alias id stays pending until they do.
 
 ## Post-install checks
 
