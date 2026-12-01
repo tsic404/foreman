@@ -26,6 +26,7 @@ spec:
     metadata:
       labels:
         app.kubernetes.io/name: foreman
+        app.kubernetes.io/component: scheduler
       annotations:
         # The metric endpoint is on the ops listener, not the daemon face.
         prometheus.io/scrape: "true"
@@ -134,6 +135,8 @@ spec:
               cpu: "1"
               memory: 512Mi
           securityContext:
+            capabilities:
+              drop: ["ALL"]
             runAsNonRoot: true
             runAsUser: 1000
             allowPrivilegeEscalation: false
