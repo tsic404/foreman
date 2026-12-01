@@ -57,6 +57,36 @@ func TestClaimAssignTerminalReleasesDaemon(t *testing.T) {
 	}
 }
 
+func TestRuntimeWorkspaceFollowsTheRegistrationAnswer(t *testing.T) {
+	reg, now := fixedClock(t)
+	reg.PutDaemon(Daemon{ID: "a@ws1", WorkspaceID: "ws1", Runtimes: []string{"rt-1"}})
+	if ws, ok := reg.RuntimeWorkspace("rt-1"); !ok || ws != "ws1" {
+		t.Fatalf("RuntimeWorkspace = %q,%v, want ws1", ws, ok)
+	}
+
+	// A claim resolved for another row may add the same id there; that is not
+	// evidence about which workspace the runtime belongs to.
+	reg.PutDaemon(Daemon{ID: "b@ws2", WorkspaceID: "ws2"})
+	reg.AddDaemonRuntime("b@ws2", "rt-1", *now)
+	if ws, _ := reg.RuntimeWorkspace("rt-1"); ws != "ws1" {
+		t.Fatalf("RuntimeWorkspace = %q after an alias row, want ws1", ws)
+	}
+
+	// A genuine re-registration under another workspace is authoritative.
+	reg.PutDaemon(Daemon{ID: "c@ws3", WorkspaceID: "ws3", Runtimes: []string{"rt-1"}})
+	if ws, _ := reg.RuntimeWorkspace("rt-1"); ws != "ws3" {
+		t.Fatalf("RuntimeWorkspace = %q after re-registration, want ws3", ws)
+	}
+
+	// Removing the runtime everywhere drops the mapping.
+	reg.RemoveDaemonRuntimes("a@ws1", []string{"rt-1"})
+	reg.RemoveDaemonRuntimes("b@ws2", []string{"rt-1"})
+	reg.RemoveDaemonRuntimes("c@ws3", []string{"rt-1"})
+	if _, ok := reg.RuntimeWorkspace("rt-1"); ok {
+		t.Fatal("RuntimeWorkspace still resolves a runtime no row holds")
+	}
+}
+
 func TestOfflineTasksReququesUnstartedDropsRunning(t *testing.T) {
 	reg, now := fixedClock(t)
 	reg.PutDaemon(Daemon{ID: "a", WorkspaceID: "ws", Runtimes: []string{"rt-1"}})

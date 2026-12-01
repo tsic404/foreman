@@ -44,6 +44,12 @@ type Registry struct {
 	tasks    map[string]TaskEntry
 	done     map[string]settled
 	affinity map[string]affinityEntry
+	// runtimeWS is the workspace each upstream runtime id was registered
+	// under. A scan over daemon rows is ambiguous: claims add their runtime ids
+	// to the row they were resolved for, so the same id can appear under more
+	// than one workspace and map order would decide which one a heartbeat or
+	// report resolves to. The registration answer is the authority.
+	runtimeWS map[string]string
 
 	now func() time.Time
 }
@@ -59,11 +65,12 @@ func WithClock(now func() time.Time) Option {
 // New returns an empty registry.
 func New(opts ...Option) *Registry {
 	r := &Registry{
-		daemons:  map[string]Daemon{},
-		tasks:    map[string]TaskEntry{},
-		done:     map[string]settled{},
-		affinity: map[string]affinityEntry{},
-		now:      time.Now,
+		daemons:   map[string]Daemon{},
+		tasks:     map[string]TaskEntry{},
+		done:      map[string]settled{},
+		affinity:  map[string]affinityEntry{},
+		runtimeWS: map[string]string{},
+		now:       time.Now,
 	}
 	for _, opt := range opts {
 		opt(r)
@@ -115,6 +122,11 @@ func (r *Registry) PutDaemon(d Daemon) {
 	}
 	d.Capabilities = normalizeRuntimes(d.Capabilities)
 	r.daemons[d.ID] = d
+	if d.WorkspaceID != "" {
+		for _, runtimeID := range d.Runtimes {
+			r.runtimeWS[runtimeID] = d.WorkspaceID
+		}
+	}
 }
 
 // TouchDaemon marks a daemon online and records the instant, creating the row
@@ -380,6 +392,13 @@ func (r *Registry) AddDaemonRuntime(id, runtimeID string, at time.Time) {
 	d.Online = true
 	d.LastSeen = at
 	r.daemons[id] = d
+	if d.WorkspaceID != "" {
+		if _, known := r.runtimeWS[runtimeID]; !known {
+			// Claims name runtime ids for the row they were resolved for; only
+			// the registration answer is allowed to establish the mapping.
+			r.runtimeWS[runtimeID] = d.WorkspaceID
+		}
+	}
 }
 
 // RemoveDaemonRuntimes drops the named runtimes from a daemon and marks it
@@ -413,6 +432,18 @@ func (r *Registry) RemoveDaemonRuntimes(id string, runtimeIDs []string) (Daemon,
 		d.Online = false
 	}
 	r.daemons[id] = d
+	for _, rid := range runtimeIDs {
+		stillHeld := false
+		for _, other := range r.daemons {
+			if other.HoldsRuntime(rid) {
+				stillHeld = true
+				break
+			}
+		}
+		if !stillHeld {
+			delete(r.runtimeWS, rid)
+		}
+	}
 	return copyDaemon(d), true
 }
 
@@ -555,12 +586,8 @@ func (r *Registry) RuntimeWorkspace(runtimeID string) (string, bool) {
 	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	for _, d := range r.daemons {
-		if d.WorkspaceID != "" && d.HoldsRuntime(runtimeID) {
-			return d.WorkspaceID, true
-		}
-	}
-	return "", false
+	workspaceID, ok := r.runtimeWS[runtimeID]
+	return workspaceID, ok
 }
 
 // OnlineBackersOfRuntime returns the online daemons that still hold runtimeID.

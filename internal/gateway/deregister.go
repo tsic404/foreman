@@ -129,6 +129,24 @@ func (s *Server) handleDeregister(w http.ResponseWriter, r *http.Request, cred d
 			"workspace_id", workspaceID, "runtime_ids", forward,
 			"remaining", daemon.Runtimes, "online", daemon.Online)
 	}
+	// A runtime id can sit on several of this daemon's rows, one per workspace
+	// id the server exposes. The identity it resolves to names one row; drop it
+	// from the rest as well so the deregistration is not half-applied and the
+	// work bound to those rows is released.
+	for _, runtimeID := range req.RuntimeIDs {
+		if runtimeID == "" {
+			continue
+		}
+		for _, workspaceID := range cred.Workspaces {
+			daemonID := daemonKey(cred.DaemonID, workspaceID)
+			daemon, ok := s.reg.Daemon(daemonID)
+			if !ok || !daemon.HoldsRuntime(runtimeID) {
+				continue
+			}
+			s.reg.RemoveDaemonRuntimes(daemonID, []string{runtimeID})
+			s.disp.RuntimeGone(r.Context(), daemonID, runtimeID)
+		}
+	}
 	if failed {
 		writeError(w, http.StatusBadGateway, "deregister failed")
 		return
