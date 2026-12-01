@@ -295,12 +295,43 @@ func (s *Server) handleClaim(w http.ResponseWriter, r *http.Request, cred daemon
 	if len(order) == 0 {
 		order = []string{first}
 	}
+	tried := make(map[string]bool, len(cred.Workspaces))
 	for _, workspaceID := range order {
+		tried[workspaceID] = true
 		daemonID := daemonKey(cred.DaemonID, workspaceID)
 		if req.DaemonID != "" {
 			s.reg.SetDeclaredID(daemonID, req.DaemonID)
 		}
 		delivery, err := s.disp.Deliver(r.Context(), workspaceID, daemonID, groups[workspaceID], req.MaxTasks)
+		if err != nil {
+			s.log.Error("deliver failed", "daemon_id", daemonID,
+				"workspace_id", workspaceID, "err", err)
+			writeError(w, http.StatusInternalServerError, "deliver failed")
+			return
+		}
+		if !delivery.Delivered {
+			continue
+		}
+		if shape == "-" {
+			writeRaw(w, http.StatusOK, mustJSON(map[string]any{"tasks": delivery.Tasks}))
+			return
+		}
+		writeRaw(w, http.StatusOK, mustJSON(map[string]any{"task": delivery.Tasks[0]}))
+		return
+	}
+	// A workspace can be exposed under two ids: the daemon's claim resolves to
+	// the id its runtime row names while the queue holds tasks under the other.
+	// Try the credential's remaining workspaces before answering empty, so the
+	// alias split cannot starve a queue the daemon is allowed to serve.
+	for _, workspaceID := range cred.Workspaces {
+		if tried[workspaceID] {
+			continue
+		}
+		daemonID := daemonKey(cred.DaemonID, workspaceID)
+		if req.DaemonID != "" {
+			s.reg.SetDeclaredID(daemonID, req.DaemonID)
+		}
+		delivery, err := s.disp.Deliver(r.Context(), workspaceID, daemonID, req.RuntimeIDs, req.MaxTasks)
 		if err != nil {
 			s.log.Error("deliver failed", "daemon_id", daemonID,
 				"workspace_id", workspaceID, "err", err)

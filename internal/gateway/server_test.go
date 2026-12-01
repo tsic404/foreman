@@ -545,6 +545,38 @@ func TestLegacyRuntimeClaimAnswersTaskShape(t *testing.T) {
 	}
 }
 
+func TestClaimServesAQueueFiledUnderAnotherWorkspaceId(t *testing.T) {
+	g := newGatewayRig(t)
+	// worker-m serves two workspaces. Registering under one creates the
+	// runtime row the claim resolves to.
+	if rec := g.do(t, http.MethodPost, "/api/daemon/register", "daemon-token-m",
+		http.Header{"Content-Type": {"application/json"}, "X-Daemon-Id": {"node-m"}}, registerBody()); rec.Code != http.StatusOK {
+		t.Fatalf("register status = %d", rec.Code)
+	}
+	// The queue, however, holds the task under the other id.
+	if err := g.disp.OnClaim(context.Background(), "ws-2",
+		[]byte(`{"id":"t1","workspace_id":"ws-2","issue_id":"i","agent_id":"a","runtime_id":"rt-1"}`)); err != nil {
+		t.Fatalf("OnClaim: %v", err)
+	}
+	rec := g.do(t, http.MethodPost, "/api/daemon/tasks/claim", "daemon-token-m",
+		http.Header{"Content-Type": {"application/json"}},
+		`{"daemon_id":"node-m","runtime_ids":["rt-1"],"max_tasks":1}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("claim status = %d, body %s", rec.Code, rec.Body.String())
+	}
+	var answer struct {
+		Tasks []struct {
+			ID string `json:"id"`
+		} `json:"tasks"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &answer); err != nil {
+		t.Fatalf("claim answer: %v", err)
+	}
+	if len(answer.Tasks) != 1 || answer.Tasks[0].ID != "t1" {
+		t.Fatalf("claim tasks = %+v, want t1 from the alias workspace", answer.Tasks)
+	}
+}
+
 func TestModelListResultIsObserved(t *testing.T) {
 	g := newGatewayRig(t)
 	header := http.Header{"Content-Type": {"application/json"}, "X-Daemon-Id": {"node-a"}}

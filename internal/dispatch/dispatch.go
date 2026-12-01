@@ -220,14 +220,20 @@ func (d *Dispatcher) ClaimPlan(workspaceID string) (maxTasks int, runtimeIDs []s
 	// alive and able to run it: that one is waiting for its own slot and must
 	// not suppress claims for unrelated work.
 	ready := 0
-	for _, task := range d.reg.PendingInWorkspace(workspaceID) {
+	// Count every queued task the serving runtimes can take, not only the ones
+	// filed under this workspace id: the server may expose one workspace under
+	// two ids, and a queue filed under the alias must still consume capacity.
+	for _, task := range d.reg.List() {
+		if task.State != registry.StatePending || task.DaemonID != "" {
+			continue
+		}
 		if task.RuntimeID != "" {
 			if _, served := serving[task.RuntimeID]; !served {
 				continue
 			}
 		}
 		key := registry.AffinityKeyFor(task.WorkspaceID, task.IssueID, task.ChatSessionID, task.AgentID)
-		if pinned := d.reg.Affinity(key); pinned != "" && d.pinnedHolds(pinned, task, workspaceID) {
+		if pinned := d.reg.Affinity(key); pinned != "" && d.pinnedHolds(pinned, task, task.WorkspaceID) {
 			// The task belongs to that daemon. A free slot there means it will
 			// be handed over locally; a full daemon means it waits for its own
 			// next slot instead of consuming capacity meant for other work.

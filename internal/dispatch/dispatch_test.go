@@ -155,6 +155,24 @@ func TestAffinityFallsBackWhenHolderIsOffline(t *testing.T) {
 	}
 }
 
+func TestClaimPlanCountsQueuedWorkFiledUnderAnAlias(t *testing.T) {
+	r := newRig(t, Config{})
+	r.daemon("a", "rt-1")
+	ctx := context.Background()
+	payload, _ := json.Marshal(map[string]any{
+		"id": "t1", "workspace_id": "ws-alias", "issue_id": "i",
+		"agent_id": "agent", "runtime_id": "rt-1",
+	})
+	if err := r.disp.OnClaim(ctx, "ws-alias", payload); err != nil {
+		t.Fatalf("OnClaim: %v", err)
+	}
+	// The daemon's one slot is already spoken for by work the server filed
+	// under the alias id; claiming more would over-subscribe the workspace.
+	if maxTasks, _ := r.disp.ClaimPlan("ws"); maxTasks != 0 {
+		t.Fatalf("ClaimPlan = %d, want 0: the alias queue already uses the slot", maxTasks)
+	}
+}
+
 func TestConcurrentClaimsFromOneDaemonNeverExceedItsCapacity(t *testing.T) {
 	r := newRig(t, Config{})
 	r.daemon("a", "rt-1")
