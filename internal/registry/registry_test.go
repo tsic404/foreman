@@ -184,6 +184,21 @@ func TestExpireStaleAndRuntimeUnion(t *testing.T) {
 	}
 }
 
+// A bogus claim limit must not inflate the capacity Foreman learns: the value
+// feeds the upstream claim's max_tasks.
+func TestObservedCapacityIsBounded(t *testing.T) {
+	r := New()
+	r.PutDaemon(Daemon{ID: "d1", WorkspaceID: "ws", Online: true})
+	r.ObserveDaemonCapacity("d1", 1_000_000_000)
+	if d, _ := r.Daemon("d1"); d.Capacity != maxObservedCapacity {
+		t.Fatalf("capacity = %d, want %d", d.Capacity, maxObservedCapacity)
+	}
+	r.ObserveDaemonCapacity("d1", 20)
+	if d, _ := r.Daemon("d1"); d.Capacity != maxObservedCapacity {
+		t.Fatalf("a smaller claim shrank the estimate: %d", d.Capacity)
+	}
+}
+
 func TestRemoveDaemonRuntimesKeepsRemainingOnes(t *testing.T) {
 	reg, now := fixedClock(t)
 	reg.PutDaemon(Daemon{ID: "a", WorkspaceID: "ws", Runtimes: []string{"rt-1", "rt-2"}})

@@ -574,6 +574,12 @@ func (r *Registry) ObserveDaemonCapacity(id string, maxTasks int) {
 	if id == "" || maxTasks <= 0 {
 		return
 	}
+	// The claimed limit is a lower bound on nothing but the daemon's own
+	// slots; the pinned daemon declares 20. Bound it so a bogus value cannot
+	// inflate the upstream claim's max_tasks and the capacity arithmetic.
+	if maxTasks > maxObservedCapacity {
+		maxTasks = maxObservedCapacity
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	d, ok := r.daemons[id]
@@ -583,6 +589,10 @@ func (r *Registry) ObserveDaemonCapacity(id string, maxTasks int) {
 	d.Capacity = maxTasks
 	r.daemons[id] = d
 }
+
+// maxObservedCapacity bounds the concurrency learned from a claim; a daemon
+// declaring more is clamped. The pinned daemon declares 20.
+const maxObservedCapacity = 1024
 
 // FreeSlots is the daemon's capacity minus the tasks assigned to it.
 func (r *Registry) FreeSlots(daemonID string) int {
