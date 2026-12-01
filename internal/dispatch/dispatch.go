@@ -111,6 +111,7 @@ type claimHead struct {
 	WorkspaceID     string `json:"workspace_id"`
 	IssueID         string `json:"issue_id"`
 	IssueIdentifier string `json:"issue_identifier"`
+	ChatSessionID   string `json:"chat_session_id"`
 	AgentID         string `json:"agent_id"`
 	RuntimeID       string `json:"runtime_id"`
 	Agent           struct {

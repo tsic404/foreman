@@ -462,6 +462,10 @@ func (s *Server) readForwardBody(w http.ResponseWriter, r *http.Request, workspa
 	_ = r.Body.Close()
 	declaredID, declaredDevice := daemonIdentityFields(raw)
 	target := s.upstreamDaemonID(workspaceID)
+	deviceName := s.deviceName
+	if deviceName == "" {
+		deviceName = target
+	}
 	var rewritten []byte
 	var changed bool
 	if r.URL.Path == "/api/daemon/register" {

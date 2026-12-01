@@ -54,7 +54,7 @@ type TaskEntry struct {
 	// ChatSessionID is the conversation a chat task belongs to. Chat tasks
 	// have no issue_id, so the dispatcher keys their affinity by this value.
 	ChatSessionID string `json:"chat_session_id,omitempty"`
-	AgentID         string `json:"agent_id"`
+	AgentID       string `json:"agent_id"`
 	// RuntimeID is the runtime the claim named. It is the server's upstream
 	// runtime id, the same id the daemon received from its registration
 	// response, so no translation is needed on delivery.
