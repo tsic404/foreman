@@ -265,18 +265,29 @@ func resolveIdentities(ctx context.Context, deployment workspace.Deployment, ups
 			log.Info("workspace.alias_served", "workspace_id", alias)
 		}
 	}
+	// Serve every identity this deployment resolved: the discovered set plus
+	// any configured alias. Building the list from the config set alone would
+	// silently drop an alias, leaving its claim loop unstarted and its queue
+	// unclaimed even though the identity exists.
+	seen := make(map[string]struct{}, len(identities))
 	ids := make([]string, 0, len(identities))
 	for _, workspaceID := range deployment.Set.IDs() {
-		if _, ok := identities[workspaceID]; ok {
-			ids = append(ids, workspaceID)
+		if _, ok := identities[workspaceID]; !ok {
+			continue
 		}
-	}
-	if len(ids) == 0 {
-		for workspaceID := range identities {
-			ids = append(ids, workspaceID)
+		if _, dup := seen[workspaceID]; dup {
+			continue
 		}
-		sortStrings(ids)
+		seen[workspaceID] = struct{}{}
+		ids = append(ids, workspaceID)
 	}
+	for workspaceID := range identities {
+		if _, dup := seen[workspaceID]; dup {
+			continue
+		}
+		ids = append(ids, workspaceID)
+	}
+	sortStrings(ids)
 	return identities, ids, names, nil
 }
 
