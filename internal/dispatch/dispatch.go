@@ -36,6 +36,11 @@ var (
 // Foreman holds before a daemon starts it.
 type Server interface {
 	PrepareLease(ctx context.Context, workspaceID, runtimeID, taskID string) (bool, error)
+	// FailTask settles a task upstream whose daemon disappeared with the work
+	// in flight. Foreman owns that verdict: the run died with its daemon and
+	// the server would otherwise keep it dispatched forever, blocking the
+	// chat session or issue it belongs to.
+	FailTask(ctx context.Context, workspaceID, taskID, reason string) error
 }
 
 // Metrics is the dispatcher's observability seam.
@@ -417,10 +422,12 @@ func (d *Dispatcher) releaseAttempt(taskID, reason string) {
 	d.log.Warn("task.attempt_released", "task_id", taskID, "reason", reason)
 }
 
-// DaemonOffline releases a vanished daemon's slot and work.
-func (d *Dispatcher) DaemonOffline(daemonID string) {
+// DaemonOffline releases a vanished daemon's slot and work. A task that had
+// started died with the daemon, so its upstream row is failed as well: the
+// server otherwise keeps it dispatched and a chat session or issue waits
+// behind work that will never report.
+func (d *Dispatcher) DaemonOffline(ctx context.Context, daemonID string) {
 	d.mu.Lock()
-	defer d.mu.Unlock()
 	requeued, dropped := d.reg.OfflineTasks(daemonID)
 	if len(requeued) > 0 || len(dropped) > 0 {
 		d.log.Warn("daemon.work_released", "daemon_id", daemonID,
@@ -429,21 +436,48 @@ func (d *Dispatcher) DaemonOffline(daemonID string) {
 	if len(dropped) > 0 {
 		d.metrics.InflightJobs(d.reg.Inflight())
 	}
+	d.mu.Unlock()
+	d.failDropped(ctx, dropped)
 }
 
 // RuntimeGone releases the work bound to one runtime a daemon deregistered
 // while keeping the rest of the daemon.
-func (d *Dispatcher) RuntimeGone(daemonID, runtimeID string) {
+func (d *Dispatcher) RuntimeGone(ctx context.Context, daemonID, runtimeID string) {
 	d.mu.Lock()
-	defer d.mu.Unlock()
 	requeued, dropped := d.reg.OfflineTasksForRuntime(daemonID, runtimeID)
 	if len(requeued) == 0 && len(dropped) == 0 {
+		d.mu.Unlock()
 		return
 	}
 	d.log.Warn("runtime.work_released", "daemon_id", daemonID, "runtime_id", runtimeID,
 		"requeued", requeued, "dropped", dropped)
 	if len(dropped) > 0 {
 		d.metrics.InflightJobs(d.reg.Inflight())
+	}
+	d.mu.Unlock()
+	d.failDropped(ctx, dropped)
+}
+
+// failDropped settles upstream the tasks whose daemon vanished mid-run. It
+// runs outside the dispatcher lock because it is a network call. A failed
+// report is logged, not retried: the next reconcile round does not hold these
+// rows any more.
+func (d *Dispatcher) failDropped(ctx context.Context, dropped []string) {
+	for _, taskID := range dropped {
+		entry, ok := d.reg.SettledInWorkspace("", taskID)
+		if !ok || entry.WorkspaceID == "" {
+			continue
+		}
+		reportCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		err := d.server.FailTask(reportCtx, entry.WorkspaceID, taskID, "daemon went silent")
+		cancel()
+		if err != nil {
+			d.log.Warn("task.fail_report_failed", "task_id", taskID,
+				"workspace_id", entry.WorkspaceID, "err", err)
+			continue
+		}
+		d.log.Info("task.failed_upstream", "task_id", taskID,
+			"workspace_id", entry.WorkspaceID, "reason", "daemon went silent")
 	}
 }
 
@@ -455,7 +489,7 @@ func (d *Dispatcher) Reconcile(ctx context.Context) error {
 	for _, daemon := range d.reg.ExpireStale(now, d.cfg.HeartbeatTimeout) {
 		d.log.Warn("daemon.heartbeat_lapsed", "daemon_id", daemon.ID,
 			"timeout", d.cfg.HeartbeatTimeout.String())
-		d.DaemonOffline(daemon.ID)
+		d.DaemonOffline(ctx, daemon.ID)
 	}
 	for _, e := range d.reg.List() {
 		select {

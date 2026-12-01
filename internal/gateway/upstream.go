@@ -162,6 +162,31 @@ func (u *Upstream) ListWorkspaces(ctx context.Context, token, daemonID string) (
 	return out, nil
 }
 
+// FailTask settles a task upstream whose daemon disappeared with the work in
+// flight. A task the server no longer knows (or has already settled) is not an
+// error: the verdict it needs is already recorded.
+func (u *Upstream) FailTask(ctx context.Context, id Identity, taskID, reason string) error {
+	body, err := json.Marshal(map[string]any{
+		"status":         "cancelled",
+		"failure_reason": reason,
+	})
+	if err != nil {
+		return err
+	}
+	path := "/api/daemon/tasks/" + url.PathEscape(taskID) + "/fail"
+	code, raw, err := u.doOnce(ctx, id, http.MethodPost, path, body)
+	if err != nil {
+		return fmt.Errorf("fail task: %w", err)
+	}
+	if code == http.StatusNotFound || code == http.StatusConflict {
+		return nil
+	}
+	if code < 200 || code >= 300 {
+		return fmt.Errorf("fail task: %w", &StatusError{Code: code, Body: raw})
+	}
+	return nil
+}
+
 func (u *Upstream) doOnce(ctx context.Context, id Identity, method, path string, body []byte) (int, []byte, error) {
 	return u.doOnceCapabilities(ctx, id, method, path, body, "")
 }

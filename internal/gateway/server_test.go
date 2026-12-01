@@ -105,6 +105,8 @@ func (nopLease) PrepareLease(context.Context, string, string, string) (bool, err
 	return true, nil
 }
 
+func (nopLease) FailTask(context.Context, string, string, string) error { return nil }
+
 type gatewayRig struct {
 	server   *Server
 	reg      *registry.Registry

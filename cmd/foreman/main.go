@@ -301,6 +301,17 @@ type leaseClient struct {
 	identities map[string]gateway.Identity
 }
 
+// FailTask reports a task failed under the workspace's upstream identity when
+// the daemon running it disappeared. The dispatcher owns that verdict; without
+// it the server keeps the run dispatched and the conversation behind it waits.
+func (c leaseClient) FailTask(ctx context.Context, workspaceID, taskID, reason string) error {
+	identity, ok := c.identities[workspaceID]
+	if !ok {
+		return fmt.Errorf("no upstream identity for workspace %s", workspaceID)
+	}
+	return c.upstream.FailTask(ctx, identity, taskID, reason)
+}
+
 func (c leaseClient) PrepareLease(ctx context.Context, workspaceID, runtimeID, taskID string) (bool, error) {
 	identity, ok := c.identities[workspaceID]
 	if !ok {

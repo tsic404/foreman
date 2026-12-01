@@ -39,7 +39,7 @@ func (s *Server) handleDeregister(w http.ResponseWriter, r *http.Request, cred d
 		for _, workspaceID := range cred.Workspaces {
 			daemonID := daemonKey(cred.DaemonID, workspaceID)
 			s.reg.SetDaemonOffline(daemonID)
-			s.disp.DaemonOffline(daemonID)
+			s.disp.DaemonOffline(r.Context(), daemonID)
 		}
 		s.log.Info("daemon.deregistered_all", "daemon_id", cred.DaemonID,
 			"workspaces", cred.Workspaces)
@@ -67,11 +67,11 @@ func (s *Server) handleDeregister(w http.ResponseWriter, r *http.Request, cred d
 		daemonID := daemonKey(cred.DaemonID, workspaceID)
 		daemon, known := s.reg.RemoveDaemonRuntimes(daemonID, runtimeIDs)
 		for _, runtimeID := range runtimeIDs {
-			s.disp.RuntimeGone(daemonID, runtimeID)
+			s.disp.RuntimeGone(r.Context(), daemonID, runtimeID)
 		}
 		if !known || !daemon.Online {
 			s.reg.SetDaemonOffline(daemonID)
-			s.disp.DaemonOffline(daemonID)
+			s.disp.DaemonOffline(r.Context(), daemonID)
 		}
 
 		forward := make([]string, 0, len(runtimeIDs))

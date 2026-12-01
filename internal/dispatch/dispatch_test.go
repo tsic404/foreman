@@ -14,11 +14,33 @@ type leaseStub struct {
 	ready bool
 	err   error
 	calls int
+
+	mu     sync.Mutex
+	failed []failedTask
+}
+
+type failedTask struct {
+	WorkspaceID string
+	TaskID      string
+	Reason      string
 }
 
 func (l *leaseStub) PrepareLease(context.Context, string, string, string) (bool, error) {
 	l.calls++
 	return l.ready, l.err
+}
+
+func (l *leaseStub) FailTask(_ context.Context, workspaceID, taskID, reason string) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.failed = append(l.failed, failedTask{WorkspaceID: workspaceID, TaskID: taskID, Reason: reason})
+	return nil
+}
+
+func (l *leaseStub) failedTasks() []failedTask {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]failedTask(nil), l.failed...)
 }
 
 type rig struct {
@@ -120,7 +142,7 @@ func TestAffinityFallsBackWhenHolderIsOffline(t *testing.T) {
 	r.disp.OnTerminal("t1", "complete")
 
 	r.reg.SetDaemonOffline("b")
-	r.disp.DaemonOffline("b")
+	r.disp.DaemonOffline(context.Background(), "b")
 
 	if err := r.disp.OnClaim(ctx, "ws", task("t2", "issue-1", "agent-1", "rt-1")); err != nil {
 		t.Fatalf("OnClaim t2: %v", err)
@@ -130,6 +152,47 @@ func TestAffinityFallsBackWhenHolderIsOffline(t *testing.T) {
 	}
 	if got := r.reg.Affinity(registry.AffinityKey("ws", "issue-1", "agent-1")); got != "a" {
 		t.Fatalf("affinity = %q, want a", got)
+	}
+}
+
+func TestDroppedStartedTaskIsFailedUpstream(t *testing.T) {
+	r := newRig(t, Config{})
+	r.daemon("a", "rt-1")
+	r.daemon("b", "rt-1")
+	ctx := context.Background()
+
+	// A started task dies with its daemon: the server must hear about it or
+	// the run stays dispatched and its chat session waits behind it.
+	if err := r.disp.OnClaim(ctx, "ws", task("t1", "issue-1", "agent-1", "rt-1")); err != nil {
+		t.Fatalf("OnClaim t1: %v", err)
+	}
+	if d, _ := r.disp.Deliver(ctx, "ws", "a", []string{"rt-1"}, 1); !d.Delivered {
+		t.Fatal("a must receive t1")
+	}
+	r.disp.OnStart("t1")
+	r.reg.SetDaemonOffline("a")
+	r.disp.DaemonOffline(ctx, "a")
+
+	failed := r.lease.failedTasks()
+	if len(failed) != 1 || failed[0].TaskID != "t1" || failed[0].WorkspaceID != "ws" {
+		t.Fatalf("failed reports = %+v, want t1 in ws", failed)
+	}
+
+	// An unstarted delivery only goes back to the queue: nothing ran, so no
+	// upstream verdict is owed.
+	if err := r.disp.OnClaim(ctx, "ws", task("t2", "issue-2", "agent-2", "rt-1")); err != nil {
+		t.Fatalf("OnClaim t2: %v", err)
+	}
+	if d, _ := r.disp.Deliver(ctx, "ws", "b", []string{"rt-1"}, 1); !d.Delivered {
+		t.Fatal("b must receive t2")
+	}
+	r.reg.SetDaemonOffline("b")
+	r.disp.DaemonOffline(ctx, "b")
+	if got := len(r.lease.failedTasks()); got != 1 {
+		t.Fatalf("fail reports = %d, want still 1 (unstarted work is requeued)", got)
+	}
+	if e, ok := r.reg.Get("t2"); !ok || e.State != registry.StatePending {
+		t.Fatalf("t2 = %+v, want requeued pending", e)
 	}
 }
 
