@@ -218,11 +218,22 @@ func splitCapabilities(raw string) []string {
 	parts := strings.Split(raw, ",")
 	out := make([]string, 0, len(parts))
 	for _, part := range parts {
-		if part = strings.TrimSpace(part); part != "" {
-			out = append(out, part)
+		part = strings.TrimSpace(part)
+		if part == "" || wsOnlyCapabilities[part] {
+			continue
 		}
+		out = append(out, part)
 	}
 	return out
+}
+
+// wsOnlyCapabilities never appear on Foreman's own HTTP claim. The pinned
+// daemon advertises claim-poll-hints-v1 only on the WebSocket handshake, and
+// Foreman does not proxy the WebSocket; letting a daemon request leak that
+// value into the union Foreman presents upstream could change the claim
+// answer to a shape the HTTP daemons cannot drive.
+var wsOnlyCapabilities = map[string]bool{
+	"claim-poll-hints-v1": true,
 }
 
 // releaseRestartedRuntime drops the work this daemon held on runtimeID when it

@@ -717,6 +717,28 @@ func TestRecoverOrphansCountsReleasesAndIsIdempotent(t *testing.T) {
 // The register body carries the daemon identity Foreman rewrites. A body past
 // the inspection window cannot be rewritten, so it must be refused rather than
 // forwarded with the caller's own daemon_id.
+// The WebSocket-only hint must not reach the union Foreman presents on its
+// own HTTP claim: the pinned daemon sends it only on the WS handshake.
+func TestWebSocketOnlyCapabilityDoesNotLeakIntoTheClaim(t *testing.T) {
+	g := newGatewayRig(t)
+	rec := g.do(t, http.MethodPost, "/api/daemon/tasks/claim", "daemon-token",
+		http.Header{
+			"Content-Type":          {"application/json"},
+			"X-Client-Capabilities": {"claim-poll-hints-v1,skill-bundles-v1"},
+		},
+		`{"daemon_id":"node-a","runtime_ids":["rt-1"],"max_tasks":1}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("claim status = %d", rec.Code)
+	}
+	got := g.reg.CapabilitiesInWorkspace("ws-1")
+	if strings.Contains(strings.Join(got, ","), "claim-poll-hints-v1") {
+		t.Fatalf("capabilities = %v, the WS-only hint must be dropped", got)
+	}
+	if !strings.Contains(strings.Join(got, ","), "skill-bundles-v1") {
+		t.Fatalf("capabilities = %v, the HTTP capability must be kept", got)
+	}
+}
+
 func TestOversizedRegisterBodyIsRefused(t *testing.T) {
 	g := newGatewayRig(t)
 	huge := strings.Repeat("x", maxInspectBody+1)
