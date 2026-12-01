@@ -16,6 +16,9 @@ metadata:
     app.kubernetes.io/component: scheduler
 spec:
   replicas: 1
+  # v2's claim loop and the old v1 pods cannot share a rollout.
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app.kubernetes.io/name: foreman
@@ -43,7 +46,7 @@ spec:
       containers:
         - name: foreman
           image: ghcr.io/tsic404/foreman:v2
-          imagePullPolicy: IfNotPresent
+          imagePullPolicy: Always
           args: ["-listen=:8080", "-ops-listen=:8081"]
           ports:
             - name: http
@@ -60,6 +63,10 @@ spec:
             # startup's C-17 discovery serves every workspace the credential
             # can see. FOREMAN_DAEMON_ID is the base identity and each
             # workspace's identity derives from it as <base>-<workspace-id>.
+            #
+            # Resident daemons are not bound to one workspace: the same
+            # daemon token may register every workspace this credential can
+            # see (see FOREMAN_DAEMON_TOKEN_WORKSPACES in 10-secrets.yaml).
             #
             # A workspace-scoped credential instead takes MULTICA_WORKSPACE_ID
             # (single workspace). Setting that and FOREMAN_WORKSPACES_MANIFEST

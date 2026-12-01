@@ -18,7 +18,7 @@ Foreman is a transparent reverse proxy in front of the multica server. Point
 the resident daemons' `server_url` at the daemon face: everything they ask is
 forwarded verbatim under Foreman's upstream credential and daemon identity,
 except the claim (answered locally by the dispatcher) and the workspace list
-(answered with the credential's one workspace).
+(answered with every workspace the daemon credential may serve).
 
 ```bash
 kubectl apply -f deploy/
@@ -53,7 +53,7 @@ Without a credential every route answers `401`.
 | `MULTICA_TOKEN` | the server credential (`mdt_`/`mul_`). Workspace-scoped form is bound to `MULTICA_WORKSPACE_ID`; the discovery form lists every workspace the credential sees. |
 | `FOREMAN_OPS_TOKEN` | the ops-surface bearer credential. `REPLACE_ME` is refused at startup. |
 | `FOREMAN_DAEMON_TOKENS` | the daemon credential set, `"<daemon-id>=<token>[, …]"`. |
-| `FOREMAN_DAEMON_TOKEN_WORKSPACES` | each daemon identity's workspace, `"<daemon-id>=<workspace-id>[, …]"`. A daemon with no binding refuses startup. |
+| `FOREMAN_DAEMON_TOKEN_WORKSPACES` | each daemon identity's workspace set, `"<daemon-id>=<workspace-id>[|<workspace-id>...][, …]"`. `*` means every served workspace. The discovery form widens an unbound token to the served set; the strict form refuses it. |
 
 Generate a token with `head -c 32 /dev/urandom | xxd -p -c 64`.
 
@@ -64,7 +64,9 @@ a bearer credential on every control-plane call (register, heartbeat, claim,
 report). The credential set is loaded once at startup:
 
 - a token shared by two daemon identities refuses startup;
-- a daemon identity with no workspace binding refuses startup;
+- the strict form refuses a daemon identity with no workspace binding; the
+  discovery form widens it to every served workspace, matching the official
+  daemon's register-all behaviour;
 - an empty set refuses startup — Foreman cannot serve a daemon it cannot
   authenticate.
 

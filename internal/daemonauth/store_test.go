@@ -38,12 +38,42 @@ func TestLoadRequiresBindingAndRejectsDuplicates(t *testing.T) {
 		t.Fatalf("unbound load: %v", err)
 	}
 	cred, err := store.Verify("tok-a")
-	if err != nil || cred.DaemonID != "a" || cred.WorkspaceID != "" {
+	if err != nil || cred.DaemonID != "a" || len(cred.Workspaces) != 0 {
 		t.Fatalf("verify = %+v err=%v", cred, err)
 	}
 	store.Bind("a", "ws-1")
-	if cred, _ := store.Verify("tok-a"); cred.WorkspaceID != "ws-1" {
+	if cred, _ := store.Verify("tok-a"); !cred.Allows("ws-1") {
 		t.Fatalf("bind did not stick: %+v", cred)
+	}
+}
+
+func TestMultiWorkspaceBindings(t *testing.T) {
+	store, err := daemonauth.LoadUnbound(env(map[string]string{
+		daemonauth.EnvDaemonTokens:          "demo-a" + "=" + "tok-a" + ",company-05" + "=" + "tok-b" + ",local" + "=" + "tok-c",
+		daemonauth.EnvDaemonTokenWorkspaces: "demo-a" + "=" + "ws-1" + "|" + "ws-2" + ",company-05" + "=" + "*" + ",local" + "=" + "ws-2",
+	}))
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	cred, _ := store.Verify("tok-a")
+	if !cred.Allows("ws-1") || !cred.Allows("ws-2") || cred.Allows("ws-3") {
+		t.Fatalf("company-02 = %+v", cred)
+	}
+	if !store.SetWorkspaces("company-05", []string{"ws-1", "ws-2", "ws-3"}) {
+		t.Fatal("set allowed workspaces failed")
+	}
+	cred, _ = store.Verify("tok-b")
+	if !cred.Allows("ws-3") || len(cred.Workspaces) != 3 {
+		t.Fatalf("company-05 = %+v", cred)
+	}
+	cred, _ = store.Verify("tok-c")
+	if !cred.Allows("ws-2") || cred.Allows("ws-1") {
+		t.Fatalf("local = %+v", cred)
+	}
+	if _, err := daemonauth.Load(env(map[string]string{
+		daemonauth.EnvDaemonTokens: "bare=tok",
+	})); !errors.Is(err, daemonauth.ErrWorkspaceUnbound) {
+		t.Fatalf("strict load err = %v, want ErrWorkspaceUnbound", err)
 	}
 }
 

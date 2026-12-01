@@ -159,8 +159,13 @@ against the pinned artifact (`multica-ai/multica@2ea01ae4`).
 
 **Scope of the premise.** These anchors settle the *client* side: which
 workspace set a credential may act for, and what a cross-workspace request
-answers. In the v2 gateway the daemons' own register requests are forwarded
-under the deployment identity, so the server-side runtime rows come from that
-passthrough — there is no Foreman-side probe or synthetic registration
-behind them. Re-verify when upstream changes the daemon route group or the
-C-17 answer shape (protocol change ⇒ 提案, per 01-scope 变更触发条件).
+answers. The v2 gateway answers `/api/daemon/workspaces` with the resident
+daemon credential's full allowed set, so one resident daemon registers every
+workspace it may serve, exactly like the official daemon; Foreman keeps one
+scheduling row per (daemon, workspace) and forwards each workspace's register,
+heartbeat and reports under that workspace's upstream identity. The daemons'
+own register requests are forwarded under the deployment identity, so the
+server-side runtime rows come from that passthrough — there is no Foreman-side
+probe or synthetic registration behind them. Re-verify when upstream changes
+the daemon route group or the C-17 answer shape (protocol change ⇒ 提案, per
+01-scope 变更触发条件).

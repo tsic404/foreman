@@ -71,12 +71,7 @@ func run() error {
 
 	// The daemon credential set: the resident daemons that register to
 	// Foreman. The user-scoped form binds identities after discovery.
-	var daemonCreds *daemonauth.Store
-	if deployment.Scope == workspace.ScopeUser {
-		daemonCreds, err = daemonauth.LoadUnbound(getenv)
-	} else {
-		daemonCreds, err = daemonauth.Load(getenv)
-	}
+	daemonCreds, err := daemonauth.LoadUnbound(getenv)
 	if err != nil {
 		return err
 	}
@@ -87,8 +82,11 @@ func run() error {
 	metrics := observability.NewMetrics()
 
 	upstream := gateway.NewUpstream(gwCfg.ServerURL, gwCfg.Version)
-	identities, workspaceIDs, err := resolveIdentities(context.Background(), deployment, daemonCreds, upstream, log)
+	identities, workspaceIDs, workspaceNames, err := resolveIdentities(context.Background(), deployment, upstream, log)
 	if err != nil {
+		return err
+	}
+	if err := bindDaemonWorkspaces(daemonCreds, workspaceIDs); err != nil {
 		return err
 	}
 
@@ -101,13 +99,14 @@ func run() error {
 		metrics, dispatch.WithLogger(baseLog))
 
 	server := gateway.New(gateway.Options{
-		Credentials: daemonCreds,
-		Upstream:    upstream,
-		Identities:  identities,
-		Registry:    reg,
-		Dispatcher:  disp,
-		Metrics:     metrics,
-		Logger:      baseLog,
+		Credentials:    daemonCreds,
+		Upstream:       upstream,
+		Identities:     identities,
+		WorkspaceNames: workspaceNames,
+		Registry:       reg,
+		Dispatcher:     disp,
+		Metrics:        metrics,
+		Logger:         baseLog,
 	})
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -206,9 +205,12 @@ func run() error {
 }
 
 // resolveIdentities turns the deployment shape into the (workspace, upstream
-// credential, daemon identity) map the gateway and the claim loops share.
-func resolveIdentities(ctx context.Context, deployment workspace.Deployment, creds *daemonauth.Store, upstream *gateway.Upstream, log *slog.Logger) (map[string]gateway.Identity, []string, error) {
+// credential, daemon identity) map the gateway and the claim loops share. The
+// resident daemon credentials are independent: they may each serve several of
+// these workspaces.
+func resolveIdentities(ctx context.Context, deployment workspace.Deployment, upstream *gateway.Upstream, log *slog.Logger) (map[string]gateway.Identity, []string, map[string]string, error) {
 	identities := map[string]gateway.Identity{}
+	names := map[string]string{}
 	switch deployment.Scope {
 	case workspace.ScopeWorkspace:
 		for _, workspaceID := range deployment.Set.IDs() {
@@ -218,36 +220,32 @@ func resolveIdentities(ctx context.Context, deployment workspace.Deployment, cre
 				Token:       identity.Token,
 				DaemonID:    identity.DaemonID,
 			}
+			names[workspaceID] = workspaceID
 		}
 	case workspace.ScopeUser:
 		visible, err := upstream.ListWorkspaces(ctx, deployment.UserToken, deployment.BaseDaemonID)
 		if err != nil {
-			return nil, nil, fmt.Errorf("workspace discovery: %w", err)
+			return nil, nil, nil, fmt.Errorf("workspace discovery: %w", err)
 		}
 		for _, ref := range visible {
 			if !workspace.ValidWorkspaceID(ref.ID) {
-				return nil, nil, fmt.Errorf("workspace discovery: server returned an unusable workspace id %q", ref.ID)
+				return nil, nil, nil, fmt.Errorf("workspace discovery: server returned an unusable workspace id %q", ref.ID)
 			}
 		}
 		set, excluded, err := workspace.ResolveDiscoverySet(visible, deployment.Manifest)
 		if err != nil {
-			return nil, nil, fmt.Errorf("workspace discovery: %w", err)
+			return nil, nil, nil, fmt.Errorf("workspace discovery: %w", err)
 		}
 		if len(excluded) > 0 {
 			log.Warn("workspaces excluded by the manifest", "count", len(excluded))
 		}
 		for _, ref := range set {
-			daemonID := workspace.DerivedDaemonID(deployment.BaseDaemonID, ref.ID)
-			if !creds.Bind(daemonID, ref.ID) {
-				return nil, nil, fmt.Errorf("workspace discovery: no daemon credential named %q "+
-					"(FOREMAN_DAEMON_TOKENS must key each identity as <base-daemon-id>-<workspace-id>)",
-					daemonID)
-			}
 			identities[ref.ID] = gateway.Identity{
 				WorkspaceID: ref.ID,
 				Token:       deployment.UserToken,
-				DaemonID:    daemonID,
+				DaemonID:    workspace.DerivedDaemonID(deployment.BaseDaemonID, ref.ID),
 			}
+			names[ref.ID] = ref.Name
 		}
 	}
 	ids := make([]string, 0, len(identities))
@@ -262,7 +260,36 @@ func resolveIdentities(ctx context.Context, deployment workspace.Deployment, cre
 		}
 		sortStrings(ids)
 	}
-	return identities, ids, nil
+	return identities, ids, names, nil
+}
+
+// bindDaemonWorkspaces expands every resident daemon credential's "*" binding
+// to the served set and rejects an explicit workspace the upstream credential
+// cannot reach. A daemon token with no binding serves every workspace, which
+// is what the official daemon does when its credential is not narrowed.
+func bindDaemonWorkspaces(creds *daemonauth.Store, served []string) error {
+	allowed := make(map[string]bool, len(served))
+	for _, id := range served {
+		allowed[id] = true
+	}
+	for _, cred := range creds.Credentials() {
+		workspaces := cred.Workspaces
+		if cred.AllWorkspaces || len(workspaces) == 0 {
+			workspaces = served
+		}
+		for _, id := range workspaces {
+			if !allowed[id] {
+				return fmt.Errorf("daemon %s is bound to workspace %q, which this Foreman does not serve", cred.DaemonID, id)
+			}
+		}
+		if len(workspaces) == 0 {
+			return fmt.Errorf("daemon %s has no workspace to serve", cred.DaemonID)
+		}
+		if !creds.SetWorkspaces(cred.DaemonID, workspaces) {
+			return fmt.Errorf("daemon %s disappeared while binding its workspaces", cred.DaemonID)
+		}
+	}
+	return nil
 }
 
 // leaseClient adapts the upstream client to the dispatcher's one upstream

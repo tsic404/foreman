@@ -12,12 +12,13 @@ import (
 // The upstream runtime row is shared by every daemon that registered the same
 // (provider, profile_id). Forwarding one daemon's deregister would take the
 // row offline while the other daemons still serve it. Foreman keeps the local
-// per-daemon runtime set, releases the leaving daemon's tasks, and forwards a
-// deregister only for the runtimes that no online daemon holds any more.
+// per-(daemon, workspace) runtime set, releases the leaving daemon's tasks,
+// and forwards a deregister only for the runtimes that no online daemon holds
+// any more. A daemon serving several workspaces sends one request; the
+// runtimes are grouped by workspace so each upstream identity is used.
 func (s *Server) handleDeregister(w http.ResponseWriter, r *http.Request, cred daemonauth.Credential) {
-	identity, served := s.identities[cred.WorkspaceID]
-	if !served {
-		writeError(w, http.StatusBadGateway, "workspace is not served")
+	if len(cred.Workspaces) == 0 {
+		writeError(w, http.StatusForbidden, "daemon credential has no workspace")
 		return
 	}
 	body, ok := s.readBody(w, r, maxInspectBody)
@@ -34,66 +35,103 @@ func (s *Server) handleDeregister(w http.ResponseWriter, r *http.Request, cred d
 			return
 		}
 	}
-
-	daemon, known := s.reg.RemoveDaemonRuntimes(cred.DaemonID, req.RuntimeIDs)
-	for _, runtimeID := range req.RuntimeIDs {
-		s.disp.RuntimeGone(cred.DaemonID, runtimeID)
-	}
-	if !known || !daemon.Online {
-		// A daemon with no declared runtimes is leaving entirely.
-		s.reg.SetDaemonOffline(cred.DaemonID)
-		s.disp.DaemonOffline(cred.DaemonID)
-	}
-
-	forward := make([]string, 0, len(req.RuntimeIDs))
-	seen := make(map[string]struct{}, len(req.RuntimeIDs))
-	for _, runtimeID := range req.RuntimeIDs {
-		if runtimeID == "" {
-			continue
+	if len(req.RuntimeIDs) == 0 {
+		for _, workspaceID := range cred.Workspaces {
+			daemonID := daemonKey(cred.DaemonID, workspaceID)
+			s.reg.SetDaemonOffline(daemonID)
+			s.disp.DaemonOffline(daemonID)
 		}
-		if _, duplicate := seen[runtimeID]; duplicate {
-			continue
-		}
-		seen[runtimeID] = struct{}{}
-		if len(s.reg.OnlineBackersOfRuntime(runtimeID)) == 0 {
-			forward = append(forward, runtimeID)
-		}
-	}
-	if len(forward) == 0 {
-		s.log.Info("daemon.deregistered_partial", "daemon_id", cred.DaemonID,
-			"workspace_id", cred.WorkspaceID, "runtime_ids", req.RuntimeIDs,
-			"remaining", daemon.Runtimes, "online", daemon.Online)
+		s.log.Info("daemon.deregistered_all", "daemon_id", cred.DaemonID,
+			"workspaces", cred.Workspaces)
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 		return
 	}
 
-	payload := map[string]any{"runtime_ids": forward}
-	if len(req.OfflineReasons) > 0 {
-		reasons := make(map[string]json.RawMessage, len(forward))
-		for _, runtimeID := range forward {
-			if reason, ok := req.OfflineReasons[runtimeID]; ok {
-				reasons[runtimeID] = reason
+	first := cred.Workspaces[0]
+	groups := make(map[string][]string, len(cred.Workspaces))
+	order := make([]string, 0, len(cred.Workspaces))
+	for _, runtimeID := range req.RuntimeIDs {
+		workspaceID, status := s.workspaceForRuntime(cred, runtimeID)
+		if status != 0 {
+			workspaceID = first
+		}
+		if _, seen := groups[workspaceID]; !seen {
+			order = append(order, workspaceID)
+		}
+		groups[workspaceID] = append(groups[workspaceID], runtimeID)
+	}
+
+	failed := false
+	for _, workspaceID := range order {
+		runtimeIDs := groups[workspaceID]
+		daemonID := daemonKey(cred.DaemonID, workspaceID)
+		daemon, known := s.reg.RemoveDaemonRuntimes(daemonID, runtimeIDs)
+		for _, runtimeID := range runtimeIDs {
+			s.disp.RuntimeGone(daemonID, runtimeID)
+		}
+		if !known || !daemon.Online {
+			s.reg.SetDaemonOffline(daemonID)
+			s.disp.DaemonOffline(daemonID)
+		}
+
+		forward := make([]string, 0, len(runtimeIDs))
+		seen := make(map[string]struct{}, len(runtimeIDs))
+		for _, runtimeID := range runtimeIDs {
+			if runtimeID == "" {
+				continue
+			}
+			if _, duplicate := seen[runtimeID]; duplicate {
+				continue
+			}
+			seen[runtimeID] = struct{}{}
+			if len(s.reg.OnlineBackersOfRuntime(runtimeID)) == 0 {
+				forward = append(forward, runtimeID)
 			}
 		}
-		if len(reasons) > 0 {
-			payload["offline_reasons"] = reasons
+		if len(forward) == 0 {
+			s.log.Info("daemon.deregistered_partial", "daemon_id", daemonID,
+				"workspace_id", workspaceID, "runtime_ids", runtimeIDs,
+				"remaining", daemon.Runtimes, "online", daemon.Online)
+			continue
 		}
+		identity, served := s.identities[workspaceID]
+		if !served {
+			failed = true
+			continue
+		}
+		payload := map[string]any{"runtime_ids": forward}
+		if len(req.OfflineReasons) > 0 {
+			reasons := make(map[string]json.RawMessage, len(forward))
+			for _, runtimeID := range forward {
+				if reason, ok := req.OfflineReasons[runtimeID]; ok {
+					reasons[runtimeID] = reason
+				}
+			}
+			if len(reasons) > 0 {
+				payload["offline_reasons"] = reasons
+			}
+		}
+		encoded, err := json.Marshal(payload)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "deregister encode failed")
+			return
+		}
+		code, raw, err := s.upstream.doOnce(r.Context(), identity, http.MethodPost,
+			"/api/daemon/deregister", encoded)
+		if err != nil || code < 200 || code >= 300 {
+			failed = true
+			s.log.Warn("deregister forward failed", "daemon_id", daemonID,
+				"workspace_id", workspaceID, "runtime_ids", forward,
+				"status", code, "err", err, "body", truncateForLog(raw))
+			continue
+		}
+		s.log.Info("daemon.deregistered", "daemon_id", daemonID,
+			"workspace_id", workspaceID, "runtime_ids", forward,
+			"remaining", daemon.Runtimes, "online", daemon.Online)
 	}
-	encoded, err := json.Marshal(payload)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "deregister encode failed")
+	if failed {
+		writeError(w, http.StatusBadGateway, "deregister failed")
 		return
 	}
-	code, raw, err := s.upstream.doOnce(r.Context(), identity, http.MethodPost,
-		"/api/daemon/deregister", encoded)
-	if err != nil {
-		s.log.Warn("deregister forward failed", "daemon_id", cred.DaemonID,
-			"runtime_ids", forward, "err", err)
-		writeError(w, http.StatusBadGateway, "upstream unavailable")
-		return
-	}
-	s.log.Info("daemon.deregistered", "daemon_id", cred.DaemonID,
-		"workspace_id", cred.WorkspaceID, "runtime_ids", forward,
-		"remaining", daemon.Runtimes, "online", daemon.Online)
-	writeRaw(w, code, raw)
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }

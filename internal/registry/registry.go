@@ -505,6 +505,23 @@ func (r *Registry) IdleDaemonsInWorkspace(workspaceID string) []Daemon {
 	return out
 }
 
+// RuntimeWorkspace resolves a runtime id to the workspace that registered it.
+// A runtime id is unique upstream, so the first row that holds it is the
+// workspace whose upstream identity a forwarded request must use.
+func (r *Registry) RuntimeWorkspace(runtimeID string) (string, bool) {
+	if runtimeID == "" {
+		return "", false
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	for _, d := range r.daemons {
+		if d.WorkspaceID != "" && d.HoldsRuntime(runtimeID) {
+			return d.WorkspaceID, true
+		}
+	}
+	return "", false
+}
+
 // OnlineBackersOfRuntime returns the online daemons that still hold runtimeID.
 // It is the aggregate's liveness answer: the upstream runtime row may go
 // offline only when this set is empty.

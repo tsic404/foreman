@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sort"
 	"strings"
 )
 
@@ -42,11 +43,27 @@ var (
 
 // Credential is one configured daemon identity.
 type Credential struct {
-	DaemonID    string
-	WorkspaceID string
+	DaemonID string
+	// Workspaces is the set this daemon token may act for. A daemon presents
+	// one token, and the official daemon registers every workspace its
+	// credential can reach; Foreman answers its workspace list from this set.
+	Workspaces []string
+	// AllWorkspaces records a "*" binding. It is expanded to the served set
+	// once upstream workspace discovery has finished.
+	AllWorkspaces bool
 	// digest is the SHA-256 of the token, the form the comparison keeps so the
 	// plaintext never sits in a map key.
 	digest [32]byte
+}
+
+// Allows reports whether the credential may act for workspaceID.
+func (c Credential) Allows(workspaceID string) bool {
+	for _, id := range c.Workspaces {
+		if id == workspaceID {
+			return true
+		}
+	}
+	return false
 }
 
 // Store is the loaded credential set.
@@ -54,15 +71,16 @@ type Store struct {
 	byDigest map[[32]byte]Credential
 }
 
-// Load reads the credential set from env. When allowUnbound is set a daemon
-// identity may omit its workspace binding: the user-scoped discovery form
-// derives one identity per discovered workspace, so the binding cannot be
-// written down ahead of time. The caller binds it once discovery completes.
+// LoadUnbound reads the credential set from env without requiring a workspace
+// binding. The discovery form uses it: the served workspace set is known only
+// after the upstream workspace list is resolved, and the caller then binds the
+// daemon identities to it.
 func LoadUnbound(getenv func(string) string) (*Store, error) {
 	return load(getenv, true)
 }
 
-// Load is the strict form: every daemon identity must name its workspace.
+// Load is the strict form: every daemon identity must name its workspace set
+// (a concrete list, or "*" for the whole served set).
 func Load(getenv func(string) string) (*Store, error) {
 	return load(getenv, false)
 }
@@ -75,16 +93,22 @@ func load(getenv func(string) string, allowUnbound bool) (*Store, error) {
 	if tokens == "" {
 		return nil, fmt.Errorf("%s is required: a daemon cannot register without a credential", EnvDaemonTokens)
 	}
-	workspaces := map[string]string{}
+	workspaces := map[string][]string{}
+	allWorkspaces := map[string]bool{}
 	for _, pair := range splitPairs(getenv(EnvDaemonTokenWorkspaces)) {
-		id, ws, ok := cutPair(pair)
-		if !ok {
-			return nil, fmt.Errorf("%s: malformed pair %q (want <daemon-id>=<workspace-id>)", EnvDaemonTokenWorkspaces, pair)
+		id, spec, ok := cutPair(pair)
+		if !ok || id == "" {
+			return nil, fmt.Errorf("%s: malformed pair %q (want <daemon-id>=<workspace-id>[|<workspace-id>...] or *)", EnvDaemonTokenWorkspaces, pair)
 		}
-		if ws == "" {
-			return nil, fmt.Errorf("%s: daemon %q has an empty workspace id", EnvDaemonTokenWorkspaces, id)
+		if spec == "*" {
+			allWorkspaces[id] = true
+			continue
 		}
-		workspaces[id] = ws
+		ids, err := parseWorkspaceSet(spec)
+		if err != nil {
+			return nil, fmt.Errorf("%s: daemon %q: %w", EnvDaemonTokenWorkspaces, id, err)
+		}
+		workspaces[id] = ids
 	}
 	store := &Store{byDigest: map[[32]byte]Credential{}}
 	for _, pair := range splitPairs(tokens) {
@@ -92,15 +116,21 @@ func load(getenv func(string) string, allowUnbound bool) (*Store, error) {
 		if !ok || id == "" || token == "" {
 			return nil, fmt.Errorf("%s: malformed pair %q (want <daemon-id>=<token>)", EnvDaemonTokens, pair)
 		}
-		ws, bound := workspaces[id]
-		if !bound && !allowUnbound {
+		ws := workspaces[id]
+		all := allWorkspaces[id]
+		if len(ws) == 0 && !all && !allowUnbound {
 			return nil, fmt.Errorf("%w: %s (set %s)", ErrWorkspaceUnbound, id, EnvDaemonTokenWorkspaces)
 		}
 		digest := sha256.Sum256([]byte(token))
 		if _, dup := store.byDigest[digest]; dup {
 			return nil, fmt.Errorf("%s: two daemon identities share one token", EnvDaemonTokens)
 		}
-		store.byDigest[digest] = Credential{DaemonID: id, WorkspaceID: ws, digest: digest}
+		store.byDigest[digest] = Credential{
+			DaemonID:      id,
+			Workspaces:    append([]string(nil), ws...),
+			AllWorkspaces: all,
+			digest:        digest,
+		}
 	}
 	if len(store.byDigest) == 0 {
 		return nil, fmt.Errorf("%s: no credential configured", EnvDaemonTokens)
@@ -108,24 +138,74 @@ func load(getenv func(string) string, allowUnbound bool) (*Store, error) {
 	return store, nil
 }
 
-// Bind records the workspace a daemon identity serves and reports whether a
-// credential with that identity exists. The user-scoped discovery form calls it
-// once per discovered workspace; the strict form already has the binding from
-// env and never needs it. A false result means the operator keyed
-// FOREMAN_DAEMON_TOKENS under a name the derivation does not produce, which
-// would otherwise surface only as a 403 at register time.
+func parseWorkspaceSet(raw string) ([]string, error) {
+	parts := strings.FieldsFunc(raw, func(r rune) bool { return r == '|' || r == ';' })
+	out := make([]string, 0, len(parts))
+	seen := map[string]bool{}
+	for _, part := range parts {
+		id := strings.TrimSpace(part)
+		if id == "" {
+			return nil, fmt.Errorf("empty workspace id in %q", raw)
+		}
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		out = append(out, id)
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("empty workspace set")
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+// Bind records the workspace a daemon identity serves (the single-workspace
+// convenience used by tests and the legacy form) and reports whether a
+// credential with that identity exists.
 func (s *Store) Bind(daemonID, workspaceID string) bool {
-	if daemonID == "" || workspaceID == "" {
+	return s.SetWorkspaces(daemonID, []string{workspaceID})
+}
+
+// SetWorkspaces replaces a daemon identity's allowed workspace set. It is the
+// discovery form's binding step; it returns false when the identity is not in
+// the configured set.
+func (s *Store) SetWorkspaces(daemonID string, workspaces []string) bool {
+	if daemonID == "" {
 		return false
+	}
+	set := make([]string, 0, len(workspaces))
+	seen := map[string]bool{}
+	for _, id := range workspaces {
+		id = strings.TrimSpace(id)
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		set = append(set, id)
 	}
 	for digest, cred := range s.byDigest {
 		if cred.DaemonID == daemonID {
-			cred.WorkspaceID = workspaceID
+			cred.Workspaces = set
+			cred.AllWorkspaces = false
 			s.byDigest[digest] = cred
 			return true
 		}
 	}
 	return false
+}
+
+// Credentials returns a copy of the configured credentials, sorted by daemon
+// identity. The discovery form uses it to expand "*" bindings after the served
+// workspace set is known.
+func (s *Store) Credentials() []Credential {
+	out := make([]Credential, 0, len(s.byDigest))
+	for _, cred := range s.byDigest {
+		cred.Workspaces = append([]string(nil), cred.Workspaces...)
+		out = append(out, cred)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].DaemonID < out[j].DaemonID })
+	return out
 }
 
 // Verify resolves a presented token to its credential. The comparison is a

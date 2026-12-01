@@ -46,53 +46,54 @@ type modelRound struct {
 // handleModelResult serves /api/daemon/runtimes/{rid}/models/{req}/result.
 // A report belonging to an active fan-out round is stored and answered 200
 // locally; otherwise the report is a normal upstream report and is forwarded.
-func (s *Server) handleModelResult(w http.ResponseWriter, r *http.Request, cred daemonauth.Credential, runtimeID, requestID string) {
+func (s *Server) handleModelResult(w http.ResponseWriter, r *http.Request, cred daemonauth.Credential, workspaceID, runtimeID, requestID string) {
 	if r.ContentLength > maxInspectBody {
 		// A catalog too large to inspect still belongs to a live request. Let
 		// the transparent path forward it; the server's request completes from
 		// that daemon's list, which is the pre-fan-out behaviour.
-		s.handleForward(w, r, cred)
+		s.handleForward(w, r, cred, workspaceID)
 		return
 	}
 	body, ok := s.readBody(w, r, maxInspectBody)
 	if !ok {
 		return
 	}
+	daemonID := daemonKey(cred.DaemonID, workspaceID)
 	// Every report feeds the daemon's own model matrix, round or not. The
 	// update is held-only so a report that crosses a deregister cannot add the
 	// departed runtime back.
-	held := s.reg.DaemonHoldsRuntime(cred.DaemonID, runtimeID)
-	s.observeModelResult(cred, runtimeID, body)
+	held := s.reg.DaemonHoldsRuntime(daemonID, runtimeID)
+	s.observeModelResult(daemonID, workspaceID, runtimeID, body)
 
-	key := modelRoundKey(cred.WorkspaceID, runtimeID)
+	key := modelRoundKey(workspaceID, runtimeID)
 	s.modelMu.Lock()
 	round := s.modelRounds[key]
 	if round != nil && round.requestID == requestID {
 		if held {
-			if _, reported := round.results[cred.DaemonID]; !reported {
-				round.results[cred.DaemonID] = append(json.RawMessage(nil), body...)
-				round.expected[cred.DaemonID] = struct{}{}
+			if _, reported := round.results[daemonID]; !reported {
+				round.results[daemonID] = append(json.RawMessage(nil), body...)
+				round.expected[daemonID] = struct{}{}
 			}
 		} else {
 			// The daemon left the aggregate after the round started; its
 			// catalog must not be advertised for the shared runtime.
-			delete(round.expected, cred.DaemonID)
+			delete(round.expected, daemonID)
 		}
 		complete := true
-		for daemonID := range round.expected {
-			if _, reported := round.results[daemonID]; !reported {
+		for expected := range round.expected {
+			if _, reported := round.results[expected]; !reported {
 				complete = false
 				break
 			}
 		}
 		s.modelMu.Unlock()
 		if complete {
-			go s.finishModelRound(cred.WorkspaceID, runtimeID, requestID)
+			go s.finishModelRound(workspaceID, runtimeID, requestID)
 		}
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 		return
 	}
-	if until, ok := s.modelDone[modelDoneKey(cred.WorkspaceID, runtimeID, requestID)]; ok && s.now().Before(until) {
+	if until, ok := s.modelDone[modelDoneKey(workspaceID, runtimeID, requestID)]; ok && s.now().Before(until) {
 		s.modelMu.Unlock()
 		// A late report from a finished round must not overwrite the merged
 		// upstream list with one daemon's list.
@@ -105,14 +106,14 @@ func (s *Server) handleModelResult(w http.ResponseWriter, r *http.Request, cred 
 	// when Foreman restarted): keep the transparent path.
 	r.Body = io.NopCloser(bytes.NewReader(body))
 	r.ContentLength = int64(len(body))
-	s.handleForward(w, r, cred)
+	s.handleForward(w, r, cred, workspaceID)
 }
 
 // startModelRound registers the pending model list request for a runtime and
 // snapshots its online backers. A newer request for the same runtime
 // supersedes an older one.
-func (s *Server) startModelRound(cred daemonauth.Credential, runtimeID, requestID string) {
-	identity, ok := s.identities[cred.WorkspaceID]
+func (s *Server) startModelRound(cred daemonauth.Credential, workspaceID, runtimeID, requestID string) {
+	identity, ok := s.identities[workspaceID]
 	if !ok {
 		return
 	}
@@ -121,9 +122,10 @@ func (s *Server) startModelRound(cred daemonauth.Credential, runtimeID, requestI
 	for _, daemonID := range backers {
 		expected[daemonID] = struct{}{}
 	}
-	expected[cred.DaemonID] = struct{}{}
+	trigger := daemonKey(cred.DaemonID, workspaceID)
+	expected[trigger] = struct{}{}
 
-	key := modelRoundKey(cred.WorkspaceID, runtimeID)
+	key := modelRoundKey(workspaceID, runtimeID)
 	var superseded *modelRound
 	s.modelMu.Lock()
 	if old := s.modelRounds[key]; old != nil {
@@ -131,22 +133,18 @@ func (s *Server) startModelRound(cred daemonauth.Credential, runtimeID, requestI
 			s.modelMu.Unlock()
 			return
 		}
-		// A newer server request for the same runtime supersedes the running
-		// round. Finish the old one with what it has instead of dropping it:
-		// its server-side request is already in "running" and would otherwise
-		// wait out the 60s running timeout.
 		delete(s.modelRounds, key)
 		s.modelDone[modelDoneKey(old.workspaceID, old.runtimeID, old.requestID)] = s.now().Add(defaultModelDoneRetention)
 		superseded = old
 	}
 	round := &modelRound{
-		workspaceID: cred.WorkspaceID,
+		workspaceID: workspaceID,
 		runtimeID:   runtimeID,
 		requestID:   requestID,
 		identity:    identity,
 		expected:    expected,
 		results:     make(map[string]json.RawMessage, len(expected)),
-		injected:    map[string]time.Time{cred.DaemonID: s.now()},
+		injected:    map[string]time.Time{trigger: s.now()},
 	}
 	s.modelRounds[key] = round
 	s.pruneModelDoneLocked()
@@ -160,14 +158,14 @@ func (s *Server) startModelRound(cred daemonauth.Credential, runtimeID, requestI
 		timeout = defaultModelRoundTimeout
 	}
 	time.AfterFunc(timeout, func() {
-		s.finishModelRound(cred.WorkspaceID, runtimeID, requestID)
+		s.finishModelRound(workspaceID, runtimeID, requestID)
 	})
 }
 
 // modelRoundResponse inspects one heartbeat answer. The daemon that receives
 // the server's pending request starts a round; every other backer gets the
 // round's id injected while it has not reported yet.
-func (s *Server) modelRoundResponse(cred daemonauth.Credential, requestBody, responseBody []byte) []byte {
+func (s *Server) modelRoundResponse(cred daemonauth.Credential, workspaceID string, requestBody, responseBody []byte) []byte {
 	if len(requestBody) == 0 || len(responseBody) == 0 {
 		return responseBody
 	}
@@ -189,20 +187,21 @@ func (s *Server) modelRoundResponse(cred daemonauth.Credential, requestBody, res
 			ID string `json:"id"`
 		}
 		if json.Unmarshal(raw, &pending) == nil && pending.ID != "" {
-			s.startModelRound(cred, req.RuntimeID, pending.ID)
+			s.startModelRound(cred, workspaceID, req.RuntimeID, pending.ID)
 			return responseBody
 		}
 	}
 	s.modelMu.Lock()
-	round := s.modelRounds[modelRoundKey(cred.WorkspaceID, req.RuntimeID)]
+	round := s.modelRounds[modelRoundKey(workspaceID, req.RuntimeID)]
 	inject := ""
 	if round != nil {
-		if _, reported := round.results[cred.DaemonID]; !reported {
+		daemonID := daemonKey(cred.DaemonID, workspaceID)
+		if _, reported := round.results[daemonID]; !reported {
 			now := s.now()
-			last, injected := round.injected[cred.DaemonID]
+			last, injected := round.injected[daemonID]
 			if !injected || now.Sub(last) >= modelInjectionRetry {
 				inject = round.requestID
-				round.injected[cred.DaemonID] = now
+				round.injected[daemonID] = now
 			}
 		}
 	}

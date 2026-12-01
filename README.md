@@ -100,7 +100,7 @@ been observed), so a newer daemon is not under-served by a fixed list.
 The daemon face carries two credential classes:
 
 1. **Foreman daemon tokens** (`FOREMAN_DAEMON_TOKENS`) are the daemon's own
-   control-plane credential. They map to a workspace and a local daemon
+   control-plane credential. They map to a workspace set and a local daemon
    identity, and their requests are the rewritten ones.
 2. **Everything else** — the task-scoped `mat_` token the daemon injects into
    the agent, the short-lived remote-MCP daemon token the local MCP broker
@@ -114,11 +114,11 @@ remote-MCP token. Without opaque forwarding the agent cannot call its own API.
 
 | Where | Rule |
 |---|---|
-| Foreman daemon `Authorization` | replaced with the workspace's upstream credential |
+| Foreman daemon `Authorization` | replaced with the request workspace's upstream credential |
 | any other `Authorization` | forwarded verbatim |
-| Foreman daemon `X-Daemon-Id` | rewritten to Foreman's daemon identity when present; absent stays absent |
+| Foreman daemon `X-Daemon-Id` | rewritten to the request workspace's Foreman daemon identity when present; absent stays absent |
 | opaque `X-Daemon-Id` | forwarded verbatim |
-| Foreman daemon JSON body `daemon_id` | rewritten to Foreman's daemon identity when present |
+| Foreman daemon JSON body `daemon_id` | rewritten to the request workspace's Foreman daemon identity when present |
 | JSON body `legacy_daemon_ids[]` | left verbatim (an entry equal to Foreman's id is dropped): the server uses these host-derived ids to merge the daemon's own old runtime rows, and rewriting them would merge every daemon's rows |
 | opaque request body | byte-for-byte |
 | everything else | byte-for-byte |
@@ -136,10 +136,10 @@ The local exceptions to passthrough are deliberate:
   legacy per-runtime `POST /api/daemon/runtimes/{id}/tasks/claim` — answered
   by the dispatcher (this is the one piece of protocol Foreman owns);
 - `GET /api/daemon/workspaces` and the legacy `GET /api/workspaces` — answered
-  with the credential's one workspace. A user-scoped upstream credential would
-  otherwise show the daemon every workspace the user belongs to, and the
-  daemon would register outside the workspace its Foreman credential is bound
-  to;
+  with every workspace the daemon credential may serve, exactly like the
+  official daemon's discovery. The daemon then registers once per workspace;
+  each register/heartbeat/report is forwarded under that workspace's upstream
+  identity;
 - `POST /api/daemon/runtimes/{id}/models/{request}/result` while a fan-out
   round is active — collected locally; one merged result is posted upstream
   with the original request id;
@@ -237,16 +237,18 @@ of two forms:
   narrowed by `FOREMAN_WORKSPACES_MANIFEST`, and each workspace's daemon
   identity derives as `<FOREMAN_DAEMON_ID>-<workspace-id>`.
 
-Each resident daemon is configured with a Foreman daemon token and the
-workspace it serves:
+Each resident daemon is configured with one Foreman daemon token. A token may
+serve several workspaces, matching the official daemon: it discovers all
+authorized workspaces and registers each.
 
 ```yaml
-FOREMAN_DAEMON_TOKENS: "worker-1=<token>,worker-2=<token>"
-FOREMAN_DAEMON_TOKEN_WORKSPACES: "worker-1=<workspace-id>,worker-2=<workspace-id>"
+FOREMAN_DAEMON_TOKENS: "company-02=<token>,company-05=<token>,local=<token>"
+FOREMAN_DAEMON_TOKEN_WORKSPACES: "company-02=*,company-05=*,local=*"
 ```
 
-A token shared by two identities refuses startup, and an identity with no
-workspace binding refuses startup. Tokens are compared by SHA-256 digest in
+`*` expands to every workspace this Foreman serves; an explicit list uses
+`|` between ids. The discovery form widens an unbound token to the served set,
+while the strict form refuses it. Tokens are compared by SHA-256 digest in
 constant time and are never logged.
 
 The daemons' `server_url` points at Foreman, not at multica. Their own
@@ -264,7 +266,7 @@ registration body and uses the credential identity as its scheduling key.
 | `FOREMAN_WORKSPACES` / `FOREMAN_WORKSPACES_FILE` | — | JSON identity list for the per-workspace credential form |
 | `FOREMAN_WORKSPACES_MANIFEST` / `_FILE` | — | optional narrowing list for the user-scoped form |
 | `FOREMAN_DAEMON_TOKENS` | — | daemon credential set, `"<id>=<token>[, …]"` |
-| `FOREMAN_DAEMON_TOKEN_WORKSPACES` | — | workspace binding per daemon identity |
+| `FOREMAN_DAEMON_TOKEN_WORKSPACES` | — | workspace set per daemon identity, `"<id>=<ws>[|<ws>...]"`; `*` = every served workspace |
 | `FOREMAN_CLAIM_INTERVAL` | `5s` | claim cadence while daemons are idle |
 | `FOREMAN_CLAIM_INTERVAL_IDLE` | `30s` | claim cadence when nothing is idle |
 | `FOREMAN_ASSIGN_TIMEOUT` | `60s` | assigned → start bound; `0` disables |
@@ -312,8 +314,8 @@ Answered locally:
 
 - `POST /api/daemon/tasks/claim`, `/api/daemon/claim`, and
   `/api/daemon/runtimes/{id}/tasks/claim` (Foreman daemon token);
-- `GET /api/daemon/workspaces` and legacy `GET /api/workspaces` (the
-  credential's one workspace, Foreman daemon token);
+- `GET /api/daemon/workspaces` and legacy `GET /api/workspaces` (every
+  workspace the credential may serve, Foreman daemon token);
 - `POST /api/daemon/runtimes/{id}/recover-orphans` (zeros, Foreman daemon
   token);
 - `POST /api/daemon/deregister` (the local aggregate decrement; the unbacked

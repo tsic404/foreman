@@ -75,6 +75,7 @@ func (f *fakeUpstream) failureFor(path string) (int, bool) {
 
 func (f *fakeUpstream) record(r *http.Request) {
 	body, _ := io.ReadAll(r.Body)
+	r.Body = io.NopCloser(bytes.NewReader(body))
 	f.mu.Lock()
 	f.calls = append(f.calls, captured{
 		Method: r.Method, Path: r.URL.Path, Header: r.Header.Clone(), Body: body,
@@ -117,8 +118,17 @@ func newGatewayRig(t *testing.T) *gatewayRig {
 	fake := &fakeUpstream{}
 	fake.handler = func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api/daemon/register" {
+			var req struct {
+				WorkspaceID string `json:"workspace_id"`
+			}
+			body, _ := io.ReadAll(r.Body)
+			_ = json.Unmarshal(body, &req)
+			id, name := "rt-1", "node-a"
+			if req.WorkspaceID == "ws-2" {
+				id, name = "rt-2", "node-b"
+			}
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"runtimes":[{"id":"rt-1","name":"node-a","provider":"omp","status":"online","profile_id":null}],"repos":[],"repos_version":""}`))
+			_, _ = fmt.Fprintf(w, `{"runtimes":[{"id":%q,"name":%q,"provider":"omp","status":"online","profile_id":null}],"repos":[],"repos_version":""}`, id, name)
 			return
 		}
 		if r.URL.Path == "/api/daemon/heartbeat" {
@@ -146,9 +156,9 @@ func newGatewayRig(t *testing.T) *gatewayRig {
 	creds, err := daemonauth.Load(func(key string) string {
 		switch key {
 		case daemonauth.EnvDaemonTokens:
-			return "worker-a=daemon-token,worker-b=daemon-token-b"
+			return "worker-a=daemon-token,worker-b=daemon-token-b,worker-m=daemon-token-m"
 		case daemonauth.EnvDaemonTokenWorkspaces:
-			return "worker-a=ws-1,worker-b=ws-1"
+			return "worker-a=ws-1,worker-b=ws-1,worker-m=ws-1|ws-2"
 		default:
 			return ""
 		}
@@ -164,6 +174,11 @@ func newGatewayRig(t *testing.T) *gatewayRig {
 		Upstream:    client,
 		Identities: map[string]Identity{
 			"ws-1": {WorkspaceID: "ws-1", Token: "upstream-token", DaemonID: "foreman-ws-1"},
+			"ws-2": {WorkspaceID: "ws-2", Token: "upstream-token-2", DaemonID: "foreman-ws-2"},
+		},
+		WorkspaceNames: map[string]string{
+			"ws-1": "coding",
+			"ws-2": "uniontech",
 		},
 		Registry:   reg,
 		Dispatcher: disp,
@@ -242,7 +257,7 @@ func TestRegisterIsForwardedWithForemanIdentity(t *testing.T) {
 		t.Fatalf("upstream runtime name = %v, want Foreman's device in the display name", runtime["name"])
 	}
 
-	daemon, ok := g.reg.Daemon("worker-a")
+	daemon, ok := g.reg.Daemon(daemonKey("worker-a", "ws-1"))
 	if !ok || !daemon.Online || daemon.DeclaredID != "node-a" || daemon.DeviceName != "host-a" {
 		t.Fatalf("daemon row = %+v", daemon)
 	}
@@ -369,7 +384,7 @@ func TestMissingDaemonHeaderIsNotInvented(t *testing.T) {
 	if got.Header.Get("X-Daemon-Id") != "" {
 		t.Fatalf("X-Daemon-Id = %q, want absent", got.Header.Get("X-Daemon-Id"))
 	}
-	if d, _ := g.reg.Daemon("worker-a"); len(d.Runtimes) != 1 || d.Runtimes[0] != "rt-9" {
+	if d, _ := g.reg.Daemon(daemonKey("worker-a", "ws-1")); len(d.Runtimes) != 1 || d.Runtimes[0] != "rt-9" {
 		t.Fatalf("heartbeat runtime not learned: %v", d.Runtimes)
 	}
 }
@@ -427,7 +442,7 @@ func TestDeregisterMarksDaemonOffline(t *testing.T) {
 		http.Header{"Content-Type": {"application/json"}}, `{"runtime_ids":["rt-1"]}`); rec.Code != http.StatusOK {
 		t.Fatalf("deregister status = %d", rec.Code)
 	}
-	if d, _ := g.reg.Daemon("worker-a"); d.Online {
+	if d, _ := g.reg.Daemon(daemonKey("worker-a", "ws-1")); d.Online {
 		t.Fatalf("daemon = %+v, want offline", d)
 	}
 }
@@ -435,7 +450,7 @@ func TestDeregisterMarksDaemonOffline(t *testing.T) {
 func TestDeregisterOfOneRuntimeKeepsTheDaemon(t *testing.T) {
 	g := newGatewayRig(t)
 	g.reg.PutDaemon(registry.Daemon{
-		ID: "worker-a", DeclaredID: "node-a", WorkspaceID: "ws-1",
+		ID: daemonKey("worker-a", "ws-1"), DeclaredID: "node-a", WorkspaceID: "ws-1",
 		Runtimes: []string{"rt-1", "rt-2"},
 	})
 	rec := g.do(t, http.MethodPost, "/api/daemon/deregister", "daemon-token",
@@ -443,7 +458,7 @@ func TestDeregisterOfOneRuntimeKeepsTheDaemon(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("deregister status = %d", rec.Code)
 	}
-	d, ok := g.reg.Daemon("worker-a")
+	d, ok := g.reg.Daemon(daemonKey("worker-a", "ws-1"))
 	if !ok || !d.Online {
 		t.Fatalf("daemon = %+v, want online with one runtime left", d)
 	}
@@ -521,12 +536,12 @@ func TestModelListResultIsObserved(t *testing.T) {
 	if got := g.upstream.last(t); got.Path != "/api/daemon/runtimes/rt-1/models/req-1/result" {
 		t.Fatalf("upstream path = %q", got.Path)
 	}
-	d, _ := g.reg.Daemon("worker-a")
+	d, _ := g.reg.Daemon(daemonKey("worker-a", "ws-1"))
 	models := d.Models["rt-1"]
 	if len(models) != 1 || models[0].ID != "kimi" || !models[0].Authoritative {
 		t.Fatalf("models = %+v, want authoritative kimi", models)
 	}
-	if supported, known := g.reg.DaemonSupportsModel("worker-a", "rt-1", "kimi"); !supported || !known {
+	if supported, known := g.reg.DaemonSupportsModel(daemonKey("worker-a", "ws-1"), "rt-1", "kimi"); !supported || !known {
 		t.Fatalf("supports kimi = %v/%v", supported, known)
 	}
 }
@@ -583,7 +598,7 @@ func TestRejectedTerminalReportReleasesWithoutSettling(t *testing.T) {
 	if err := g.disp.OnClaim(context.Background(), "ws-1", payload); err != nil {
 		t.Fatalf("OnClaim: %v", err)
 	}
-	if d, _ := g.disp.Deliver(context.Background(), "ws-1", "worker-a", []string{"rt-1"}, 1); !d.Delivered {
+	if d, _ := g.disp.Deliver(context.Background(), "ws-1", daemonKey("worker-a", "ws-1"), []string{"rt-1"}, 1); !d.Delivered {
 		t.Fatal("delivery failed")
 	}
 	g.upstream.setFailure("/api/daemon/tasks/t1/complete", http.StatusInternalServerError)
@@ -617,7 +632,7 @@ func TestRejectedStartReleasesWithoutSettling(t *testing.T) {
 	if err := g.disp.OnClaim(context.Background(), "ws-1", payload); err != nil {
 		t.Fatalf("OnClaim: %v", err)
 	}
-	if d, _ := g.disp.Deliver(context.Background(), "ws-1", "worker-a", []string{"rt-1"}, 1); !d.Delivered {
+	if d, _ := g.disp.Deliver(context.Background(), "ws-1", daemonKey("worker-a", "ws-1"), []string{"rt-1"}, 1); !d.Delivered {
 		t.Fatal("delivery failed")
 	}
 	g.upstream.setFailure("/api/daemon/tasks/t1/start", http.StatusConflict)
@@ -641,7 +656,7 @@ func TestModelListFansOutAndMerges(t *testing.T) {
 		t.Fatalf("register status = %d", rec.Code)
 	}
 	g.reg.PutDaemon(registry.Daemon{
-		ID: "worker-b", DeclaredID: "node-b", WorkspaceID: "ws-1",
+		ID: daemonKey("worker-b", "ws-1"), DeclaredID: "node-b", WorkspaceID: "ws-1",
 		Runtimes: []string{"rt-1"},
 	})
 	g.server.modelRoundTimeout = 5 * time.Second
@@ -715,8 +730,8 @@ func TestModelListFansOutAndMerges(t *testing.T) {
 
 func TestSharedRuntimeDeregisterAggregates(t *testing.T) {
 	g := newGatewayRig(t)
-	g.reg.PutDaemon(registry.Daemon{ID: "worker-a", WorkspaceID: "ws-1", Runtimes: []string{"rt-1"}})
-	g.reg.PutDaemon(registry.Daemon{ID: "worker-b", WorkspaceID: "ws-1", Runtimes: []string{"rt-1"}})
+	g.reg.PutDaemon(registry.Daemon{ID: daemonKey("worker-a", "ws-1"), WorkspaceID: "ws-1", Runtimes: []string{"rt-1"}})
+	g.reg.PutDaemon(registry.Daemon{ID: daemonKey("worker-b", "ws-1"), WorkspaceID: "ws-1", Runtimes: []string{"rt-1"}})
 
 	rec := g.do(t, http.MethodPost, "/api/daemon/deregister", "daemon-token",
 		http.Header{"Content-Type": {"application/json"}},
@@ -728,7 +743,7 @@ func TestSharedRuntimeDeregisterAggregates(t *testing.T) {
 		t.Fatalf("deregister forwarded while worker-b still backs rt-1: %d", len(calls))
 	}
 	groups := g.reg.RuntimeGroups("ws-1")
-	if len(groups) != 1 || !groups[0].Online || len(groups[0].Daemons) != 1 || groups[0].Daemons[0] != "worker-b" {
+	if len(groups) != 1 || !groups[0].Online || len(groups[0].Daemons) != 1 || groups[0].Daemons[0] != daemonKey("worker-b", "ws-1") {
 		t.Fatalf("aggregate = %+v, want rt-1 online backed by worker-b", groups)
 	}
 
@@ -781,7 +796,7 @@ func TestCancelAckIsForwardedAndSettles(t *testing.T) {
 	if err := g.disp.OnClaim(context.Background(), "ws-1", payload); err != nil {
 		t.Fatalf("OnClaim: %v", err)
 	}
-	if d, _ := g.disp.Deliver(context.Background(), "ws-1", "worker-a", []string{"rt-1"}, 1); !d.Delivered {
+	if d, _ := g.disp.Deliver(context.Background(), "ws-1", daemonKey("worker-a", "ws-1"), []string{"rt-1"}, 1); !d.Delivered {
 		t.Fatal("delivery failed")
 	}
 	ack := `{"reason":"user_cancel"}`
@@ -809,7 +824,7 @@ func TestNewModelRequestSupersedesRunningRound(t *testing.T) {
 		t.Fatalf("register status = %d", rec.Code)
 	}
 	g.reg.PutDaemon(registry.Daemon{
-		ID: "worker-b", DeclaredID: "node-b", WorkspaceID: "ws-1",
+		ID: daemonKey("worker-b", "ws-1"), DeclaredID: "node-b", WorkspaceID: "ws-1",
 		Runtimes: []string{"rt-1"},
 	})
 	g.server.modelRoundTimeout = 5 * time.Second
@@ -893,8 +908,98 @@ func TestModelResultAfterDeregisterDoesNotResurrectRuntime(t *testing.T) {
 	if g.upstream.count() != before+1 {
 		t.Fatal("a model result outside a round is still forwarded to the server")
 	}
-	d, _ := g.reg.Daemon("worker-a")
+	d, _ := g.reg.Daemon(daemonKey("worker-a", "ws-1"))
 	if len(d.Runtimes) != 0 || len(d.Models) != 0 {
 		t.Fatalf("daemon = %+v, want no runtime/models resurrected", d)
+	}
+}
+
+func TestMultiWorkspaceDaemonRegistersClaimsAndReports(t *testing.T) {
+	g := newGatewayRig(t)
+	token := "daemon-token-m"
+	wsList := g.do(t, http.MethodGet, "/api/daemon/workspaces", token, nil, "")
+	if wsList.Code != http.StatusOK {
+		t.Fatalf("workspace list = %d", wsList.Code)
+	}
+	var workspaces []struct {
+		ID   string `json:"id"`
+		Name string `json:"name"`
+	}
+	if err := json.Unmarshal(wsList.Body.Bytes(), &workspaces); err != nil {
+		t.Fatalf("workspace list body: %v", err)
+	}
+	if len(workspaces) != 2 || workspaces[0].ID != "ws-1" || workspaces[1].ID != "ws-2" ||
+		workspaces[0].Name != "coding" || workspaces[1].Name != "uniontech" {
+		t.Fatalf("workspaces = %+v", workspaces)
+	}
+
+	header := http.Header{"Content-Type": {"application/json"}, "X-Daemon-Id": {"node-m"}}
+	if rec := g.do(t, http.MethodPost, "/api/daemon/register", token, header, registerBody()); rec.Code != http.StatusOK {
+		t.Fatalf("register ws-1 = %d", rec.Code)
+	}
+	ws2Body := strings.Replace(registerBody(), `"workspace_id":"ws-1"`, `"workspace_id":"ws-2"`, 1)
+	if rec := g.do(t, http.MethodPost, "/api/daemon/register", token, header, ws2Body); rec.Code != http.StatusOK {
+		t.Fatalf("register ws-2 = %d", rec.Code)
+	}
+	d1, ok1 := g.reg.Daemon(daemonKey("worker-m", "ws-1"))
+	d2, ok2 := g.reg.Daemon(daemonKey("worker-m", "ws-2"))
+	if !ok1 || !ok2 || d1.Runtimes[0] != "rt-1" || d2.Runtimes[0] != "rt-2" {
+		t.Fatalf("daemon rows = %+v %+v", d1, d2)
+	}
+
+	t1 := []byte(`{"id":"t1","workspace_id":"ws-1","issue_id":"i1","agent_id":"a1","runtime_id":"rt-1"}`)
+	t2 := []byte(`{"id":"t2","workspace_id":"ws-2","issue_id":"i2","agent_id":"a2","runtime_id":"rt-2"}`)
+	if err := g.disp.OnClaim(context.Background(), "ws-1", t1); err != nil {
+		t.Fatalf("claim t1: %v", err)
+	}
+	if err := g.disp.OnClaim(context.Background(), "ws-2", t2); err != nil {
+		t.Fatalf("claim t2: %v", err)
+	}
+
+	claim := func() string {
+		rec := g.do(t, http.MethodPost, "/api/daemon/tasks/claim", token,
+			http.Header{"Content-Type": {"application/json"}},
+			`{"daemon_id":"node-m","runtime_ids":["rt-1","rt-2"],"max_tasks":1}`)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("claim = %d", rec.Code)
+		}
+		var answer struct {
+			Tasks []struct {
+				ID          string `json:"id"`
+				WorkspaceID string `json:"workspace_id"`
+			} `json:"tasks"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &answer); err != nil {
+			t.Fatalf("claim body: %v", err)
+		}
+		if len(answer.Tasks) != 1 {
+			t.Fatalf("claim tasks = %+v, want one", answer.Tasks)
+		}
+		return answer.Tasks[0].ID
+	}
+	if got := claim(); got != "t1" {
+		t.Fatalf("first claim = %q, want t1 from ws-1", got)
+	}
+	if rec := g.do(t, http.MethodPost, "/api/daemon/tasks/t1/start", token,
+		http.Header{"Content-Type": {"application/json"}}, `{"runtime_id":"rt-1"}`); rec.Code != http.StatusOK {
+		t.Fatalf("start t1 = %d", rec.Code)
+	}
+	if got := g.upstream.last(t); got.Path != "/api/daemon/tasks/t1/start" ||
+		got.Header.Get("Authorization") != "Bearer "+g.server.identities["ws-1"].Token {
+		t.Fatalf("t1 start upstream = %q auth=%q", got.Path, got.Header.Get("Authorization"))
+	}
+	if got := claim(); got != "t2" {
+		t.Fatalf("second claim = %q, want t2 from ws-2", got)
+	}
+	if rec := g.do(t, http.MethodPost, "/api/daemon/tasks/t2/complete", token,
+		http.Header{"Content-Type": {"application/json"}}, `{"output":"done"}`); rec.Code != http.StatusOK {
+		t.Fatalf("complete t2 = %d", rec.Code)
+	}
+	if got := g.upstream.last(t); got.Path != "/api/daemon/tasks/t2/complete" ||
+		got.Header.Get("Authorization") != "Bearer "+g.server.identities["ws-2"].Token {
+		t.Fatalf("t2 complete upstream = %q auth=%q", got.Path, got.Header.Get("Authorization"))
+	}
+	if _, ok := g.reg.Get("t2"); ok {
+		t.Fatal("complete must release t2")
 	}
 }

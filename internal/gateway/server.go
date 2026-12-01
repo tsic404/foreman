@@ -30,25 +30,27 @@ func (noopMetrics) AuthFailure(string)                 {}
 
 // Options are the gateway server's dependencies.
 type Options struct {
-	Credentials *daemonauth.Store
-	Upstream    *Upstream
-	Identities  map[string]Identity
-	Registry    *registry.Registry
-	Dispatcher  *dispatch.Dispatcher
-	Metrics     Metrics
-	Logger      *slog.Logger
+	Credentials    *daemonauth.Store
+	Upstream       *Upstream
+	Identities     map[string]Identity
+	WorkspaceNames map[string]string
+	Registry       *registry.Registry
+	Dispatcher     *dispatch.Dispatcher
+	Metrics        Metrics
+	Logger         *slog.Logger
 }
 
 // Server is the daemon-facing HTTP handler.
 type Server struct {
-	creds      *daemonauth.Store
-	upstream   *Upstream
-	identities map[string]Identity
-	reg        *registry.Registry
-	disp       *dispatch.Dispatcher
-	metrics    Metrics
-	log        *slog.Logger
-	now        func() time.Time
+	creds          *daemonauth.Store
+	upstream       *Upstream
+	identities     map[string]Identity
+	workspaceNames map[string]string
+	reg            *registry.Registry
+	disp           *dispatch.Dispatcher
+	metrics        Metrics
+	log            *slog.Logger
+	now            func() time.Time
 
 	// Model list fan-out state. The upstream runtime row is an aggregate of
 	// every daemon that registered the same (provider, profile_id); one model
@@ -65,6 +67,10 @@ func New(opts Options) *Server {
 	for workspaceID, id := range opts.Identities {
 		identities[workspaceID] = id
 	}
+	names := make(map[string]string, len(opts.WorkspaceNames))
+	for workspaceID, name := range opts.WorkspaceNames {
+		names[workspaceID] = name
+	}
 	log := opts.Logger
 	if log == nil {
 		log = slog.Default()
@@ -74,14 +80,15 @@ func New(opts Options) *Server {
 		metrics = noopMetrics{}
 	}
 	return &Server{
-		creds:      opts.Credentials,
-		upstream:   opts.Upstream,
-		identities: identities,
-		reg:        opts.Registry,
-		disp:       opts.Dispatcher,
-		metrics:    metrics,
-		log:        log.With("component", "gateway"),
-		now:        time.Now,
+		creds:          opts.Credentials,
+		upstream:       opts.Upstream,
+		identities:     identities,
+		workspaceNames: names,
+		reg:            opts.Registry,
+		disp:           opts.Dispatcher,
+		metrics:        metrics,
+		log:            log.With("component", "gateway"),
+		now:            time.Now,
 
 		modelRounds:       make(map[string]*modelRound),
 		modelDone:         make(map[string]time.Time),
@@ -128,14 +135,50 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 // handleDaemon serves a request carrying a Foreman daemon credential.
 func (s *Server) handleDaemon(w http.ResponseWriter, r *http.Request, cred daemonauth.Credential) {
-	s.reg.TouchDaemon(cred.DaemonID, cred.WorkspaceID, s.now())
+	if len(cred.Workspaces) == 0 {
+		writeError(w, http.StatusForbidden, "daemon credential has no workspace")
+		return
+	}
+	if r.Method == http.MethodGet && (r.URL.Path == "/api/daemon/workspaces" || r.URL.Path == "/api/workspaces") {
+		// Answer exactly like the official daemon's workspace discovery: every
+		// workspace the credential can reach. The daemon then registers once
+		// per workspace, and each registration is forwarded under that
+		// workspace's upstream identity.
+		out := make([]map[string]string, 0, len(cred.Workspaces))
+		for _, workspaceID := range cred.Workspaces {
+			name := s.workspaceNames[workspaceID]
+			if name == "" {
+				name = workspaceID
+			}
+			out = append(out, map[string]string{"id": workspaceID, "name": name})
+		}
+		writeJSON(w, http.StatusOK, out)
+		return
+	}
+	if r.Method == http.MethodPost && recoverOrphansPath(r.URL.Path) {
+		// RecoverOrphanedTasks fails every dispatched/running task of the
+		// runtime row. With one upstream runtime row shared by many daemons,
+		// forwarding one daemon's startup recovery would kill the other
+		// daemons' in-flight runs. The runtime heartbeat sweeper remains the
+		// authority for genuinely orphaned work.
+		writeJSON(w, http.StatusOK, map[string]int{"orphaned": 0, "retried": 0})
+		return
+	}
+
+	workspaceID, status := s.requestWorkspace(cred, r)
+	if status != 0 {
+		writeError(w, status, "workspace is not served")
+		return
+	}
+	daemonID := daemonKey(cred.DaemonID, workspaceID)
+	s.reg.TouchDaemon(daemonID, workspaceID, s.now())
 	if capabilities := splitCapabilities(r.Header.Get("X-Client-Capabilities")); len(capabilities) > 0 {
-		s.reg.SetDaemonCapabilities(cred.DaemonID, capabilities)
+		s.reg.SetDaemonCapabilities(daemonID, capabilities)
 	}
 
 	if r.Method == http.MethodPost {
 		if runtimeID, requestID := modelResultPath(r.URL.Path); runtimeID != "" {
-			s.handleModelResult(w, r, cred, runtimeID, requestID)
+			s.handleModelResult(w, r, cred, workspaceID, runtimeID, requestID)
 			return
 		}
 	}
@@ -144,26 +187,10 @@ func (s *Server) handleDaemon(w http.ResponseWriter, r *http.Request, cred daemo
 	switch {
 	case r.Method == http.MethodPost && shape != "":
 		s.handleClaim(w, r, cred, shape)
-	case r.Method == http.MethodGet &&
-		(r.URL.Path == "/api/daemon/workspaces" || r.URL.Path == "/api/workspaces"):
-		// The daemon credential is bound to one workspace; a user-scoped
-		// upstream credential would otherwise show the daemon every workspace
-		// the user belongs to and make it register outside its binding. The
-		// legacy /api/workspaces fallback gets the same answer. The answer is
-		// the identity boundary, not protocol logic: the daemon still sends
-		// register/heartbeat/reports through the proxy.
-		writeJSON(w, http.StatusOK, []map[string]string{{"id": cred.WorkspaceID, "name": ""}})
-	case r.Method == http.MethodPost && recoverOrphansPath(r.URL.Path):
-		// RecoverOrphanedTasks fails every dispatched/running task of the
-		// runtime row. With one upstream runtime row shared by many daemons,
-		// forwarding one daemon's startup recovery would kill the other
-		// daemons' in-flight runs. The runtime heartbeat sweeper remains the
-		// authority for genuinely orphaned work.
-		writeJSON(w, http.StatusOK, map[string]int{"orphaned": 0, "retried": 0})
 	case r.Method == http.MethodPost && r.URL.Path == "/api/daemon/deregister":
 		s.handleDeregister(w, r, cred)
 	default:
-		s.handleForward(w, r, cred)
+		s.handleForward(w, r, cred, workspaceID)
 	}
 }
 
@@ -211,9 +238,11 @@ func claimPath(path string) string {
 	return parts[0]
 }
 
-// handleClaim answers the daemon's claim locally from the dispatcher queue.
+// handleClaim answers the daemon's claim locally from the dispatcher queues.
 // shape is "-" for the batch answer ({"tasks":[...]}) or a runtime id for the
-// legacy per-runtime answer ({"task":...}).
+// legacy per-runtime answer ({"task":...}). A batch may name runtimes from
+// several workspaces; each workspace has its own dispatcher queue and daemon
+// row, so the claim is tried per workspace until one has a task.
 func (s *Server) handleClaim(w http.ResponseWriter, r *http.Request, cred daemonauth.Credential, shape string) {
 	body, ok := s.readBody(w, r, maxInspectBody)
 	if !ok {
@@ -230,55 +259,68 @@ func (s *Server) handleClaim(w http.ResponseWriter, r *http.Request, cred daemon
 			return
 		}
 	}
-	if req.DaemonID != "" {
-		// The credential authenticates the daemon; the body's daemon_id is the
-		// name it calls itself. Learning it here keeps a post-restart claim
-		// working before the daemon's next registration arrives.
-		s.reg.SetDeclaredID(cred.DaemonID, req.DaemonID)
-	}
+	first := cred.Workspaces[0]
 	if shape != "-" {
-		// The per-runtime shape names its runtime in the path and has no
-		// max_tasks field; it always claims for one runtime.
 		req.RuntimeIDs = []string{shape}
 		req.MaxTasks = 1
 	}
-	delivery, err := s.disp.Deliver(r.Context(), cred.WorkspaceID, cred.DaemonID, req.RuntimeIDs, req.MaxTasks)
-	if err != nil {
-		s.log.Error("deliver failed", "daemon_id", cred.DaemonID,
-			"workspace_id", cred.WorkspaceID, "err", err)
-		writeError(w, http.StatusInternalServerError, "deliver failed")
-		return
-	}
-	if !delivery.Delivered {
-		s.log.Debug("claim.empty", "daemon_id", cred.DaemonID, "runtime_ids", req.RuntimeIDs)
-	}
-	if shape == "-" {
-		tasks := delivery.Tasks
-		if tasks == nil {
-			tasks = []json.RawMessage{}
+	groups := make(map[string][]string, len(cred.Workspaces))
+	order := make([]string, 0, len(cred.Workspaces))
+	for _, runtimeID := range req.RuntimeIDs {
+		workspaceID, status := s.workspaceForRuntime(cred, runtimeID)
+		if status != 0 {
+			workspaceID = first
 		}
-		writeRaw(w, http.StatusOK, mustJSON(map[string]any{"tasks": tasks}))
+		if _, seen := groups[workspaceID]; !seen {
+			order = append(order, workspaceID)
+		}
+		groups[workspaceID] = append(groups[workspaceID], runtimeID)
+	}
+	if len(order) == 0 {
+		order = []string{first}
+	}
+	for _, workspaceID := range order {
+		daemonID := daemonKey(cred.DaemonID, workspaceID)
+		if req.DaemonID != "" {
+			s.reg.SetDeclaredID(daemonID, req.DaemonID)
+		}
+		delivery, err := s.disp.Deliver(r.Context(), workspaceID, daemonID, groups[workspaceID], req.MaxTasks)
+		if err != nil {
+			s.log.Error("deliver failed", "daemon_id", daemonID,
+				"workspace_id", workspaceID, "err", err)
+			writeError(w, http.StatusInternalServerError, "deliver failed")
+			return
+		}
+		if !delivery.Delivered {
+			continue
+		}
+		if shape == "-" {
+			writeRaw(w, http.StatusOK, mustJSON(map[string]any{"tasks": delivery.Tasks}))
+			return
+		}
+		writeRaw(w, http.StatusOK, mustJSON(map[string]any{"task": delivery.Tasks[0]}))
 		return
 	}
-	var task json.RawMessage
-	if len(delivery.Tasks) > 0 {
-		task = delivery.Tasks[0]
+	s.log.Debug("claim.empty", "daemon_id", cred.DaemonID, "runtime_ids", req.RuntimeIDs)
+	if shape == "-" {
+		writeRaw(w, http.StatusOK, mustJSON(map[string]any{"tasks": []json.RawMessage{}}))
+		return
 	}
-	writeRaw(w, http.StatusOK, mustJSON(map[string]any{"task": task}))
+	writeRaw(w, http.StatusOK, mustJSON(map[string]any{"task": nil}))
 }
 
 // handleForward is the transparent path: the method, path, query, headers and
 // body travel upstream as the daemon sent them, with only the credential and
 // the daemon identity replaced.
-func (s *Server) handleForward(w http.ResponseWriter, r *http.Request, cred daemonauth.Credential) {
-	identity, ok := s.identities[cred.WorkspaceID]
+func (s *Server) handleForward(w http.ResponseWriter, r *http.Request, cred daemonauth.Credential, workspaceID string) {
+	identity, ok := s.identities[workspaceID]
 	if !ok {
 		s.log.Error("no upstream identity for workspace",
-			"workspace_id", cred.WorkspaceID, "path", r.URL.Path)
+			"workspace_id", workspaceID, "path", r.URL.Path)
 		writeError(w, http.StatusBadGateway, "workspace is not served")
 		return
 	}
-	body, contentLength, inspected, declaredID, declaredDevice, ok := s.readForwardBody(w, r, cred.WorkspaceID)
+	body, contentLength, inspected, declaredID, declaredDevice, ok := s.readForwardBody(w, r, workspaceID)
 	if !ok {
 		return
 	}
@@ -330,12 +372,12 @@ func (s *Server) handleForward(w http.ResponseWriter, r *http.Request, cred daem
 			return
 		}
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-			s.observeRegister(cred, declaredID, declaredDevice, inspected, raw)
+			s.observeRegister(cred, workspaceID, declaredID, declaredDevice, inspected, raw)
 		}
 		s.writeResponse(w, resp, raw)
 		return
 	}
-	s.observe(cred, r, inspected, resp.StatusCode)
+	s.observe(cred, workspaceID, r, inspected, resp.StatusCode)
 	if r.Method == http.MethodPost && r.URL.Path == "/api/daemon/heartbeat" {
 		raw, rerr := readLimited(resp.Body, maxTypedBody)
 		if rerr != nil {
@@ -345,7 +387,7 @@ func (s *Server) handleForward(w http.ResponseWriter, r *http.Request, cred daem
 		}
 		out := raw
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-			out = s.modelRoundResponse(cred, inspected, raw)
+			out = s.modelRoundResponse(cred, workspaceID, inspected, raw)
 		}
 		s.writeResponse(w, resp, out)
 		return
@@ -467,13 +509,14 @@ func (s *Server) upstreamDaemonID(workspaceID string) string {
 // observe records the dispatch-side facts a forwarded request implies. A
 // terminal report releases the slot whatever the upstream answered (the run is
 // over either way); every other observation needs a successful answer.
-func (s *Server) observe(cred daemonauth.Credential, r *http.Request, body []byte, code int) {
+func (s *Server) observe(cred daemonauth.Credential, workspaceID string, r *http.Request, body []byte, code int) {
+	daemonID := daemonKey(cred.DaemonID, workspaceID)
 	// Model discovery is per runtime row; the daemon's answer is forwarded
 	// verbatim, and the observed list becomes that daemon's entry in the
 	// aggregated model matrix.
 	if runtimeID, _ := modelResultPath(r.URL.Path); runtimeID != "" {
 		if code >= 200 && code < 300 {
-			s.observeModelResult(cred, runtimeID, body)
+			s.observeModelResult(daemonID, workspaceID, runtimeID, body)
 		}
 		return
 	}
@@ -499,8 +542,6 @@ func (s *Server) observe(cred daemonauth.Credential, r *http.Request, body []byt
 			case code >= 200 && code < 300:
 				s.disp.OnStart(taskID)
 			case code == http.StatusConflict || code == http.StatusNotFound:
-				// The server refused the claim (stale or vanished); the daemon
-				// abandons it, so the slot must not wait out the assign timeout.
 				s.disp.OnStartRejected(taskID)
 			}
 			return
@@ -509,21 +550,17 @@ func (s *Server) observe(cred daemonauth.Credential, r *http.Request, body []byt
 	if code < 200 || code >= 300 {
 		return
 	}
-	switch {
-	case r.Method == http.MethodPost && r.URL.Path == "/api/daemon/heartbeat":
+	if r.Method == http.MethodPost && r.URL.Path == "/api/daemon/heartbeat" {
 		var req struct {
 			RuntimeID string `json:"runtime_id"`
 		}
 		if json.Unmarshal(body, &req) == nil && req.RuntimeID != "" {
-			s.reg.AddDaemonRuntime(cred.DaemonID, req.RuntimeID, s.now())
+			s.reg.AddDaemonRuntime(daemonID, req.RuntimeID, s.now())
 		}
 	}
 }
 
-// observeModelResult records one daemon's model list for one runtime. A
-// fallback catalog is stored non-authoritative: it is shown in the aggregate
-// but never used to constrain dispatch.
-func (s *Server) observeModelResult(cred daemonauth.Credential, runtimeID string, body []byte) {
+func (s *Server) observeModelResult(daemonID, workspaceID, runtimeID string, body []byte) {
 	var resp struct {
 		Status string `json:"status"`
 		Models []struct {
@@ -537,8 +574,8 @@ func (s *Server) observeModelResult(cred daemonauth.Credential, runtimeID string
 		return
 	}
 	if resp.Status != "completed" || len(resp.Models) == 0 {
-		s.log.Debug("model list not usable", "daemon_id", cred.DaemonID,
-			"runtime_id", runtimeID, "status", resp.Status)
+		s.log.Debug("model list not usable", "daemon_id", daemonID,
+			"workspace_id", workspaceID, "runtime_id", runtimeID, "status", resp.Status)
 		return
 	}
 	models := make([]registry.Model, 0, len(resp.Models))
@@ -554,13 +591,14 @@ func (s *Server) observeModelResult(cred daemonauth.Credential, runtimeID string
 	if len(models) == 0 {
 		return
 	}
-	if !s.reg.SetDaemonModelsIfHeld(cred.DaemonID, runtimeID, models, s.now()) {
-		s.log.Debug("model list for an unheld runtime", "daemon_id", cred.DaemonID,
-			"runtime_id", runtimeID)
+	if !s.reg.SetDaemonModelsIfHeld(daemonID, runtimeID, models, s.now()) {
+		s.log.Debug("model list for an unheld runtime", "daemon_id", daemonID,
+			"workspace_id", workspaceID, "runtime_id", runtimeID)
 		return
 	}
-	s.log.Info("daemon.models", "daemon_id", cred.DaemonID,
-		"runtime_id", runtimeID, "models", len(models), "authoritative", !resp.Fallback)
+	s.log.Info("daemon.models", "daemon_id", daemonID,
+		"workspace_id", workspaceID, "runtime_id", runtimeID,
+		"models", len(models), "authoritative", !resp.Fallback)
 }
 
 // modelResultPath recognizes /api/daemon/runtimes/{rid}/models/{request}/result.
@@ -578,7 +616,7 @@ func modelResultPath(path string) (string, string) {
 
 // observeRegister learns the daemon's identity and the runtime ids the server
 // assigned, which is what the claim loop names upstream.
-func (s *Server) observeRegister(cred daemonauth.Credential, declaredID, declaredDevice string, requestBody, responseBody []byte) {
+func (s *Server) observeRegister(cred daemonauth.Credential, workspaceID, declaredID, declaredDevice string, requestBody, responseBody []byte) {
 	var req struct {
 		DaemonID    string `json:"daemon_id"`
 		WorkspaceID string `json:"workspace_id"`
@@ -608,19 +646,20 @@ func (s *Server) observeRegister(cred daemonauth.Credential, declaredID, declare
 			ids = append(ids, rt.ID)
 		}
 	}
+	daemonID := daemonKey(cred.DaemonID, workspaceID)
 	if declaredID != "" {
-		s.reg.SetDeclaredID(cred.DaemonID, declaredID)
+		s.reg.SetDeclaredID(daemonID, declaredID)
 	}
 	s.reg.PutDaemon(registry.Daemon{
-		ID:          cred.DaemonID,
+		ID:          daemonID,
 		DeclaredID:  declaredID,
-		WorkspaceID: cred.WorkspaceID,
+		WorkspaceID: workspaceID,
 		DeviceName:  declaredDevice,
 		Runtimes:    ids,
 	})
 	s.log.Info("daemon.registered",
-		"daemon_id", cred.DaemonID, "declared_id", declaredID,
-		"workspace_id", cred.WorkspaceID, "runtimes", ids)
+		"daemon_id", daemonID, "declared_id", declaredID,
+		"workspace_id", workspaceID, "runtimes", ids)
 }
 
 func (s *Server) writeResponse(w http.ResponseWriter, resp *http.Response, body []byte) {
