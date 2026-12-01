@@ -647,6 +647,70 @@ func TestRestartedDaemonLeavesSiblingWorkAlone(t *testing.T) {
 	}
 }
 
+// The answer daemons read for their own restart must count what was released,
+// and a repeat announcement has nothing left to release.
+func TestRecoverOrphansCountsReleasesAndIsIdempotent(t *testing.T) {
+	g := newGatewayRig(t)
+	header := http.Header{"Content-Type": {"application/json"}, "X-Daemon-Id": {"node-a"}}
+	if rec := g.do(t, http.MethodPost, "/api/daemon/register", "daemon-token", header, registerBody()); rec.Code != http.StatusOK {
+		t.Fatalf("register status = %d", rec.Code)
+	}
+	if err := g.disp.OnClaim(context.Background(), "ws-1",
+		[]byte(`{"id":"t1","workspace_id":"ws-1","issue_id":"i","agent_id":"a","runtime_id":"rt-1"}`)); err != nil {
+		t.Fatalf("OnClaim: %v", err)
+	}
+	if rec := g.do(t, http.MethodPost, "/api/daemon/tasks/claim", "daemon-token",
+		http.Header{"Content-Type": {"application/json"}, "X-Daemon-Id": {"node-a"}},
+		`{"daemon_id":"node-a","runtime_ids":["rt-1"],"max_tasks":1}`); rec.Code != http.StatusOK {
+		t.Fatalf("claim status = %d", rec.Code)
+	}
+	if rec := g.do(t, http.MethodPost, "/api/daemon/tasks/t1/start", "daemon-token",
+		http.Header{"Content-Type": {"application/json"}}, `{"runtime_id":"rt-1"}`); rec.Code != http.StatusOK {
+		t.Fatalf("start status = %d", rec.Code)
+	}
+
+	first := g.do(t, http.MethodPost, "/api/daemon/runtimes/rt-1/recover-orphans", "daemon-token",
+		http.Header{"Content-Type": {"application/json"}}, `{}`)
+	if first.Code != http.StatusOK {
+		t.Fatalf("recover-orphans status = %d", first.Code)
+	}
+	var answer struct {
+		Orphaned int `json:"orphaned"`
+	}
+	if err := json.Unmarshal(first.Body.Bytes(), &answer); err != nil {
+		t.Fatalf("answer: %v", err)
+	}
+	if answer.Orphaned != 1 {
+		t.Fatalf("orphaned = %d, want 1", answer.Orphaned)
+	}
+
+	again := g.do(t, http.MethodPost, "/api/daemon/runtimes/rt-1/recover-orphans", "daemon-token",
+		http.Header{"Content-Type": {"application/json"}}, `{}`)
+	if err := json.Unmarshal(again.Body.Bytes(), &answer); err != nil {
+		t.Fatalf("second answer: %v", err)
+	}
+	if answer.Orphaned != 0 {
+		t.Fatalf("second announcement reported %d orphans, want 0", answer.Orphaned)
+	}
+	if failed := g.lease.failedTasks(); len(failed) != 1 {
+		t.Fatalf("fail reports = %v, want exactly one", failed)
+	}
+
+	// A runtime this Foreman does not know has nothing of the caller's to
+	// release, and must not be answered with a fabricated count.
+	unknown := g.do(t, http.MethodPost, "/api/daemon/runtimes/rt-nope/recover-orphans", "daemon-token",
+		http.Header{"Content-Type": {"application/json"}}, `{}`)
+	if unknown.Code != http.StatusOK {
+		t.Fatalf("unknown-runtime status = %d", unknown.Code)
+	}
+	if err := json.Unmarshal(unknown.Body.Bytes(), &answer); err != nil {
+		t.Fatalf("unknown-runtime answer: %v", err)
+	}
+	if answer.Orphaned != 0 {
+		t.Fatalf("unknown runtime orphaned = %d, want 0", answer.Orphaned)
+	}
+}
+
 func TestClaimServesAQueueFiledUnderAnotherWorkspaceId(t *testing.T) {
 	g := newGatewayRig(t)
 	// worker-m serves two workspaces. Registering under one creates the

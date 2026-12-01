@@ -447,13 +447,14 @@ func (d *Dispatcher) DaemonOffline(ctx context.Context, daemonID string) {
 }
 
 // RuntimeGone releases the work bound to one runtime a daemon deregistered
-// while keeping the rest of the daemon.
-func (d *Dispatcher) RuntimeGone(ctx context.Context, daemonID, runtimeID string) {
+// while keeping the rest of the daemon. It reports how many tasks it settled,
+// which is what a daemon restarting asks about its own orphans.
+func (d *Dispatcher) RuntimeGone(ctx context.Context, daemonID, runtimeID string) int {
 	d.mu.Lock()
 	requeued, dropped := d.reg.OfflineTasksForRuntime(daemonID, runtimeID)
 	if len(requeued) == 0 && len(dropped) == 0 {
 		d.mu.Unlock()
-		return
+		return 0
 	}
 	d.log.Warn("runtime.work_released", "daemon_id", daemonID, "runtime_id", runtimeID,
 		"requeued", requeued, "dropped", dropped)
@@ -462,6 +463,7 @@ func (d *Dispatcher) RuntimeGone(ctx context.Context, daemonID, runtimeID string
 	}
 	d.mu.Unlock()
 	d.failDropped(ctx, dropped)
+	return len(requeued) + len(dropped)
 }
 
 // failDropped settles upstream the tasks whose daemon vanished mid-run. It

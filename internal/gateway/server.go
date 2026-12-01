@@ -235,9 +235,7 @@ func (s *Server) releaseRestartedRuntime(ctx context.Context, cred daemonauth.Cr
 		return 0
 	}
 	daemonID := daemonKey(cred.DaemonID, workspaceID)
-	before := len(s.reg.List())
-	s.disp.RuntimeGone(ctx, daemonID, runtimeID)
-	released := before - len(s.reg.List())
+	released := s.disp.RuntimeGone(ctx, daemonID, runtimeID)
 	if released > 0 {
 		s.log.Warn("daemon.restarted", "daemon_id", daemonID,
 			"runtime_id", runtimeID, "released", released)
