@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -347,5 +348,63 @@ func TestDaemonWebSocketNudgesAClaimedTask(t *testing.T) {
 		if !strings.Contains(string(frame.Payload), want) {
 			t.Fatalf("payload = %s, missing %s", frame.Payload, want)
 		}
+	}
+}
+
+// One workspace's upstream socket dropping must not close the daemon
+// connection: the connection spans every workspace, so a single failure would
+// otherwise reconnect the daemon (and all its other workspaces) with it. A
+// write into the dead socket can succeed locally, so the frame that notices the
+// drop is lost; the next beat must reach a freshly dialed socket.
+func TestDaemonWebSocketRedialsAfterAnUpstreamDrop(t *testing.T) {
+	rig := newWSRig(t)
+	conn := rig.dialAs(t, "daemon-token")
+	beat := func() error {
+		raw, _ := json.Marshal(wsFrame{Type: "daemon:heartbeat", Payload: json.RawMessage(`{"runtime_id":"rt-1"}`)})
+		if err := conn.WriteMessage(websocket.TextMessage, raw); err != nil {
+			return err
+		}
+		if err := conn.SetReadDeadline(time.Now().Add(300 * time.Millisecond)); err != nil {
+			return err
+		}
+		_, got, err := conn.ReadMessage()
+		if err != nil {
+			return err
+		}
+		var frame wsFrame
+		if json.Unmarshal(got, &frame) != nil || frame.Type != "daemon:heartbeat_ack" {
+			return fmt.Errorf("ack = %s", got)
+		}
+		return nil
+	}
+
+	if err := beat(); err != nil {
+		t.Fatalf("first beat: %v", err)
+	}
+	rig.mu.Lock()
+	first := rig.upConn
+	rig.mu.Unlock()
+	if first == nil {
+		t.Fatal("upstream connection missing")
+	}
+	if err := first.Close(); err != nil {
+		t.Fatalf("close upstream: %v", err)
+	}
+
+	var lastErr error
+	for range 6 {
+		if lastErr = beat(); lastErr == nil {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if lastErr != nil {
+		t.Fatalf("no ack after the upstream drop: %v", lastErr)
+	}
+	rig.mu.Lock()
+	second := rig.upConn
+	rig.mu.Unlock()
+	if second == nil || second == first {
+		t.Fatal("upstream socket was not re-dialed")
 	}
 }

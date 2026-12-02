@@ -40,6 +40,10 @@ const wsFrameLimit = 1 << 20
 // loop or the relay's write lock for longer than this.
 const nudgeWriteTimeout = 2 * time.Second
 
+// dialRetryInterval keeps a lazy re-dial from running once per frame while the
+// upstream is down.
+const dialRetryInterval = 5 * time.Second
+
 var wsUpgrader = websocket.Upgrader{
 	ReadBufferSize:  32 << 10,
 	WriteBufferSize: 32 << 10,
@@ -73,6 +77,9 @@ type wsBridge struct {
 	upstreamMu sync.Mutex
 	upstreams  map[string]*websocket.Conn
 	dialWS     func(workspaceID string, runtimeIDs []string) (*websocket.Conn, error)
+	// dialFail remembers a failed lazy dial so a dead upstream is retried on a
+	// timer rather than once per frame. Guarded by upstreamMu.
+	dialFail map[string]time.Time
 	// runtimes is the set this connection releases task nudges for. Guarded by
 	// upstreamMu.
 	runtimes map[string]bool
@@ -142,6 +149,7 @@ func (s *Server) handleDaemonWS(w http.ResponseWriter, r *http.Request, cred dae
 			return s.dialDaemonWS(workspaceID, runtimeIDs, r.Header)
 		},
 		runtimes: servedRuntimes(byWorkspace),
+		dialFail: make(map[string]time.Time),
 		pending:  make(map[*websocket.Conn][]string),
 	}
 	s.addWSSink(bridge)
@@ -271,24 +279,42 @@ func (b *wsBridge) pumpClient(cred daemonauth.Credential, stop func()) {
 			b.s.log.Debug("daemon websocket frame unrouted", "daemon_id", cred.DaemonID, "type", frame.Type)
 			continue
 		}
-		conn := b.upstream(workspaceID, frame, cred, stop)
-		if conn == nil {
+		if !b.forward(workspaceID, frame, kind, raw, cred, stop) {
 			b.s.log.Debug("daemon websocket frame dropped: no upstream",
 				"daemon_id", cred.DaemonID, "type", frame.Type, "workspace_id", workspaceID)
 			continue
 		}
-		if frame.Type == "daemon:heartbeat" {
+	}
+}
+
+// forward writes one client frame upstream, re-dialing once when the socket
+// turns out to be dead. A dead upstream must not cost the frame: a dropped
+// heartbeat pushes that runtime back onto HTTP until the next beat.
+func (b *wsBridge) forward(workspaceID string, frame wsFrame, kind int, raw []byte, cred daemonauth.Credential, stop func()) bool {
+	for attempt := range 2 {
+		conn := b.upstream(workspaceID, frame, cred, stop)
+		if conn == nil {
+			return false
+		}
+		if attempt == 0 && frame.Type == "daemon:heartbeat" {
 			if runtimeID := frameRuntimeID(frame.Payload); runtimeID != "" {
 				b.pushPending(conn, runtimeID)
 			}
 		}
 		b.writeMu.Lock()
-		err = conn.WriteMessage(kind, raw)
+		err := conn.WriteMessage(kind, raw)
 		b.writeMu.Unlock()
-		if err != nil {
-			return
+		if err == nil {
+			return true
 		}
+		// The upstream socket went away (an idle proxy, a server restart).
+		// Forget it and re-dial instead of tearing down the daemon connection,
+		// which spans every workspace and would take the others with it.
+		b.s.log.Info("daemon websocket upstream write failed",
+			"daemon_id", cred.DaemonID, "workspace_id", workspaceID, "err", err)
+		b.dropUpstream(workspaceID, conn)
 	}
+	return false
 }
 
 // upstream returns the workspace's socket, dialing it when the handshake
@@ -302,6 +328,12 @@ func (b *wsBridge) upstream(workspaceID string, frame wsFrame, cred daemonauth.C
 	if conn != nil || b.dialWS == nil {
 		return conn
 	}
+	b.upstreamMu.Lock()
+	retry, failed := b.dialFail[workspaceID]
+	b.upstreamMu.Unlock()
+	if failed && time.Since(retry) < dialRetryInterval {
+		return nil
+	}
 	runtimeID := frameRuntimeID(frame.Payload)
 	if runtimeID == "" {
 		return nil
@@ -310,9 +342,13 @@ func (b *wsBridge) upstream(workspaceID string, frame wsFrame, cred daemonauth.C
 	if err != nil {
 		b.s.log.Debug("daemon websocket upstream unavailable",
 			"daemon_id", cred.DaemonID, "workspace_id", workspaceID, "err", err)
+		b.upstreamMu.Lock()
+		b.dialFail[workspaceID] = time.Now()
+		b.upstreamMu.Unlock()
 		return nil
 	}
 	b.upstreamMu.Lock()
+	delete(b.dialFail, workspaceID)
 	existing := b.upstreams[workspaceID]
 	if existing == nil {
 		b.upstreams[workspaceID] = dialed
@@ -325,6 +361,18 @@ func (b *wsBridge) upstream(workspaceID string, frame wsFrame, cred daemonauth.C
 	}
 	go b.pumpUpstream(workspaceID, dialed, cred, stop)
 	return dialed
+}
+
+// dropUpstream forgets a workspace's socket so the next frame dials a fresh
+// one. Closing the daemon connection instead would kill the workspaces that
+// are still healthy.
+func (b *wsBridge) dropUpstream(workspaceID string, conn *websocket.Conn) {
+	b.upstreamMu.Lock()
+	if b.upstreams[workspaceID] == conn {
+		delete(b.upstreams, workspaceID)
+	}
+	b.upstreamMu.Unlock()
+	_ = conn.Close()
 }
 
 // servedRuntimes flattens the handshake's per-workspace groups.
@@ -397,15 +445,16 @@ func (b *wsBridge) send(frame []byte) {
 }
 
 func (b *wsBridge) pumpUpstream(workspaceID string, conn *websocket.Conn, cred daemonauth.Credential, stop func()) {
-	defer stop()
 	for {
 		kind, raw, err := conn.ReadMessage()
 		if err != nil {
-			// One workspace socket failing tears the whole daemon connection
-			// down, so the reason must be visible: a silent return here left a
-			// reconnect loop on every daemon with nothing in the log.
+			// Log the reason (a silent return left a reconnect loop with
+			// nothing in the log) and forget this socket only: the daemon
+			// connection spans every workspace, so closing it here would take
+			// the healthy ones down too. The next frame re-dials.
 			b.s.log.Info("daemon websocket upstream closed",
 				"daemon_id", cred.DaemonID, "workspace_id", workspaceID, "err", err)
+			b.dropUpstream(workspaceID, conn)
 			return
 		}
 		var frame wsFrame
