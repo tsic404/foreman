@@ -19,6 +19,10 @@ const (
 	// EnvOrphanRuntimeTTL bounds how long a claimed task may wait for a runtime
 	// no daemon serves before Foreman drops its row. Zero disables the sweep.
 	EnvOrphanRuntimeTTL = "FOREMAN_ORPHAN_RUNTIME_TTL"
+	// EnvLeaseLapseTTL bounds how long a held task may keep a lease the server
+	// no longer renews (a run cancelled or settled elsewhere) before Foreman
+	// drops its row. Zero disables the sweep.
+	EnvLeaseLapseTTL = "FOREMAN_LEASE_LAPSE_TTL"
 )
 
 const defaultReconcileInterval = 30 * time.Second
@@ -35,6 +39,9 @@ type Config struct {
 	// once it has waited this long. It returns to the server's queue by lease
 	// expiry, so the row must not be kept as settled. Zero disables it.
 	OrphanRuntimeTTL time.Duration
+	// LeaseLapseTTL drops a held task whose lease the server stopped renewing
+	// once it has been held this long. Zero disables it.
+	LeaseLapseTTL time.Duration
 }
 
 // LoadConfig reads the dispatcher's timing bounds from env. A malformed value
@@ -60,6 +67,9 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		return Config{}, err
 	}
 	if cfg.OrphanRuntimeTTL, err = durationEnv(getenv, EnvOrphanRuntimeTTL, cfg.OrphanRuntimeTTL); err != nil {
+		return Config{}, err
+	}
+	if cfg.LeaseLapseTTL, err = durationEnv(getenv, EnvLeaseLapseTTL, cfg.LeaseLapseTTL); err != nil {
 		return Config{}, err
 	}
 	if cfg.ReconcileInterval <= 0 {

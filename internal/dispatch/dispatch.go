@@ -553,7 +553,19 @@ func (d *Dispatcher) Reconcile(ctx context.Context) error {
 			case err == nil && !ready:
 				// The server no longer considers it renewable; it either
 				// started or lapsed. The daemon's own reports are the
-				// authority, so only the log changes here.
+				// authority, so only the log changes here — unless the row
+				// has sat like this past the lapse bound. A run cancelled
+				// before delivery never reports, so nothing else would ever
+				// release it.
+				if d.cfg.LeaseLapseTTL > 0 && now.Sub(e.ClaimedAt) > d.cfg.LeaseLapseTTL {
+					if d.reg.Release(e.TaskID) {
+						d.log.Warn("task.lease_lapsed", "task_id", e.TaskID,
+							"workspace_id", e.WorkspaceID,
+							"held_for", now.Sub(e.ClaimedAt).String())
+						d.metrics.InflightJobs(d.reg.Inflight())
+					}
+					continue
+				}
 				d.log.Debug("lease.not_renewable", "task_id", e.TaskID)
 			case errors.Is(err, ErrTaskNotFound):
 				// The task vanished upstream while Foreman held it. Dropping

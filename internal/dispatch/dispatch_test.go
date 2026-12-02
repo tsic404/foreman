@@ -796,3 +796,24 @@ func TestClaimWorkspaceAliasIsTolerated(t *testing.T) {
 		t.Fatalf("task = %+v, want the payload's canonical workspace ws", e)
 	}
 }
+
+// A run cancelled before delivery never reports, so its held row must not stay
+// pending forever once the server stops renewing the lease.
+func TestLeaseLapsedTaskIsDroppedAfterTheTTL(t *testing.T) {
+	reg := registry.New()
+	reg.PutDaemon(registry.Daemon{ID: "a", WorkspaceID: "ws", Runtimes: []string{"rt-1"}, Online: true})
+	now := time.Now()
+	disp := New(Config{LeaseLapseTTL: time.Minute}, reg, &leaseStub{ready: false}, nil)
+	if err := reg.PutClaim(registry.TaskEntry{TaskID: "t-cancelled", WorkspaceID: "ws", RuntimeID: "rt-1", ClaimedAt: now.Add(-2 * time.Minute)}); err != nil {
+		t.Fatalf("PutClaim: %v", err)
+	}
+	if err := disp.Reconcile(context.Background()); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	if _, ok := reg.Get("t-cancelled"); ok {
+		t.Fatal("the lapsed row must be dropped")
+	}
+	if reg.IsDone("ws", "t-cancelled") {
+		t.Fatal("the dropped id must stay claimable, not settled")
+	}
+}
