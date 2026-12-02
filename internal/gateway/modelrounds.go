@@ -162,10 +162,11 @@ func (s *Server) startModelRound(cred daemonauth.Credential, workspaceID, runtim
 	})
 }
 
-// modelRoundResponse inspects one heartbeat answer. The daemon that receives
-// the server's pending request starts a round; every other backer gets the
-// round's id injected while it has not reported yet.
-func (s *Server) modelRoundResponse(cred daemonauth.Credential, workspaceID string, requestBody, responseBody []byte) []byte {
+// heartbeatAnswer inspects one heartbeat answer and folds in the two things a
+// shared runtime row needs beyond the server's per-request queue: the model
+// list question is fanned out to every backer, and a CLI update the server
+// popped for one daemon is replayed to the rest.
+func (s *Server) heartbeatAnswer(cred daemonauth.Credential, workspaceID string, requestBody, responseBody []byte) []byte {
 	if len(requestBody) == 0 || len(responseBody) == 0 {
 		return responseBody
 	}
@@ -182,39 +183,53 @@ func (s *Server) modelRoundResponse(cred daemonauth.Credential, workspaceID stri
 	if fields == nil {
 		fields = map[string]json.RawMessage{}
 	}
+	changed := false
 	if raw, ok := fields["pending_model_list"]; ok {
 		var pending struct {
 			ID string `json:"id"`
 		}
 		if json.Unmarshal(raw, &pending) == nil && pending.ID != "" {
 			s.startModelRound(cred, workspaceID, req.RuntimeID, pending.ID)
-			return responseBody
 		}
+	} else if inject := s.modelInjection(cred, workspaceID, req.RuntimeID); inject != "" {
+		fields["pending_model_list"] = mustJSON(map[string]string{"id": inject})
+		changed = true
 	}
-	s.modelMu.Lock()
-	round := s.modelRounds[modelRoundKey(workspaceID, req.RuntimeID)]
-	inject := ""
-	if round != nil {
-		daemonID := daemonKey(cred.DaemonID, workspaceID)
-		if _, reported := round.results[daemonID]; !reported {
-			now := s.now()
-			last, injected := round.injected[daemonID]
-			if !injected || now.Sub(last) >= modelInjectionRetry {
-				inject = round.requestID
-				round.injected[daemonID] = now
-			}
-		}
+	if raw, ok := fields["pending_update"]; ok && !isJSONNull(raw) {
+		s.startUpdateReplay(cred, workspaceID, req.RuntimeID, raw)
+	} else if payload := s.updateReplay(cred, workspaceID, req.RuntimeID); payload != nil {
+		fields["pending_update"] = payload
+		changed = true
 	}
-	s.modelMu.Unlock()
-	if inject == "" {
+	if !changed {
 		return responseBody
 	}
-	fields["pending_model_list"] = mustJSON(map[string]string{"id": inject})
 	encoded, err := json.Marshal(fields)
 	if err != nil {
 		return responseBody
 	}
 	return encoded
+}
+
+// modelInjection answers the round's request id when this daemon still owes a
+// report.
+func (s *Server) modelInjection(cred daemonauth.Credential, workspaceID, runtimeID string) string {
+	s.modelMu.Lock()
+	defer s.modelMu.Unlock()
+	round := s.modelRounds[modelRoundKey(workspaceID, runtimeID)]
+	if round == nil {
+		return ""
+	}
+	daemonID := daemonKey(cred.DaemonID, workspaceID)
+	if _, reported := round.results[daemonID]; reported {
+		return ""
+	}
+	now := s.now()
+	if last, injected := round.injected[daemonID]; injected && now.Sub(last) < modelInjectionRetry {
+		return ""
+	}
+	round.injected[daemonID] = now
+	return round.requestID
 }
 
 // finishModelRound merges the collected reports and posts exactly one result
@@ -314,6 +329,83 @@ type modelListWire struct {
 // (the provider-level capability is the same across one runtime row), a
 // fallback catalog anywhere makes the whole union non-authoritative, and a
 // completed report anywhere makes the answer completed.
+// updateReplayTTL bounds how long a popped CLI update keeps being replayed to
+// the row's other backers. A daemon that re-registers later starts from a
+// fresh version and does not need the stale instruction.
+const updateReplayTTL = 30 * time.Minute
+
+// updateRound is one server-issued CLI update for a shared runtime row.
+type updateRound struct {
+	payload json.RawMessage
+	expires time.Time
+	served  map[string]bool
+}
+
+// isJSONNull reports an absent instruction: the server omits the field or
+// writes null when there is nothing to do.
+func isJSONNull(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	return len(trimmed) == 0 || string(trimmed) == "null"
+}
+
+// startUpdateReplay records the update one daemon just popped so the rest of
+// the row's backers receive it on their next heartbeat.
+func (s *Server) startUpdateReplay(cred daemonauth.Credential, workspaceID, runtimeID string, payload json.RawMessage) {
+	s.updateMu.Lock()
+	defer s.updateMu.Unlock()
+	round := s.updateRounds[runtimeID]
+	if round == nil {
+		round = &updateRound{served: make(map[string]bool)}
+		s.updateRounds[runtimeID] = round
+	}
+	round.payload = append(round.payload[:0], payload...)
+	round.expires = s.now().Add(updateReplayTTL)
+	round.served[daemonKey(cred.DaemonID, workspaceID)] = true
+	s.pruneUpdateRoundsLocked()
+}
+
+// updateReplay answers the payload for a daemon that has not seen this round
+// yet, and drops the round once every online backer has.
+func (s *Server) updateReplay(cred daemonauth.Credential, workspaceID, runtimeID string) json.RawMessage {
+	s.updateMu.Lock()
+	defer s.updateMu.Unlock()
+	round := s.updateRounds[runtimeID]
+	if round == nil {
+		return nil
+	}
+	if s.now().After(round.expires) {
+		delete(s.updateRounds, runtimeID)
+		return nil
+	}
+	daemonID := daemonKey(cred.DaemonID, workspaceID)
+	if round.served[daemonID] {
+		return nil
+	}
+	round.served[daemonID] = true
+	if backers := s.reg.OnlineBackersOfRuntime(runtimeID); len(backers) > 0 {
+		done := true
+		for _, id := range backers {
+			if !round.served[id] {
+				done = false
+				break
+			}
+		}
+		if done {
+			delete(s.updateRounds, runtimeID)
+		}
+	}
+	return append(json.RawMessage(nil), round.payload...)
+}
+
+func (s *Server) pruneUpdateRoundsLocked() {
+	now := s.now()
+	for key, round := range s.updateRounds {
+		if now.After(round.expires) {
+			delete(s.updateRounds, key)
+		}
+	}
+}
+
 // modelID reads the identity field of one model entry; an entry without a
 // usable id is skipped by the merge.
 func modelID(raw json.RawMessage) string {

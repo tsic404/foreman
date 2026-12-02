@@ -24,8 +24,8 @@ piece of protocol: task distribution.
   query, body and headers unchanged, except for the identities that must not
   leak upstream (see [Identity rewriting](#identity-rewriting)). Responses
   stream back verbatim, except the register/heartbeat answers Foreman observes
-  and the heartbeat answer it extends with a pending model list. Foreman does
-  not inspect or re-encode task reports.
+  and the heartbeat answer it extends with a pending model list or a replayed
+  CLI update. Foreman does not inspect or re-encode task reports.
 - **Dispatch.** Foreman is the daemon that claims tasks upstream. It keeps a
   per-workspace queue, and when a resident daemon asks for work it hands over
   one task chosen by **(issue, agent) affinity**: tasks of the same issue and
@@ -192,6 +192,13 @@ reported or after 50s; a daemon that missed it is simply absent from that
 merge. A newer request for the same runtime supersedes the active round: the
 old round is answered with what it already has, then the new one starts.
 
+A CLI update request works the same way in reverse. The server pops
+`pending_update` on one heartbeat, so Foreman records the payload for the
+runtime and replays it into every other online backer's next answer; the round
+ends when every backer has seen it or after 30 minutes, so a host that
+re-registers later is not told to update again. The daemon that popped it is
+marked served immediately and is never replayed to.
+
 That matrix is what the ops view aggregates:
 
 ```text
@@ -342,9 +349,11 @@ affinity decides which one runs a task — but:
 - a daemon's deregistration is a local decrement; the shared row is taken
   offline upstream only when its last online backer leaves;
 - model discovery is fanned out to every online backer and answered with one
-  merged list; local-skill inventory and auto-update requests remain queued
-  per runtime row, so only one daemon answers each (Foreman does not fan those
-  out);
+  merged list;
+- an auto-update request (`pending_update`) is replayed to every online
+  backer: the server pops it per heartbeat, so only one daemon would otherwise
+  ever see it; local-skill inventory remains a single-consumer queue, so only
+  one daemon answers each;
 - registration pins `device_name` and the runtime display-name suffix to
   Foreman, so the last registering daemon cannot rename the shared row;
 - `recover-orphans` is answered locally with zeros, because the upstream
@@ -352,7 +361,7 @@ affinity decides which one runs a task — but:
   in-flight run.
 
 Give daemons distinct runtime profiles when the remaining single-consumer
-queues (local-skill inventory, auto-update) matter.
+queue (local-skill inventory) matters.
 
 ## Observability
 

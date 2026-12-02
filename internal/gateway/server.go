@@ -63,6 +63,12 @@ type Server struct {
 	modelRounds       map[string]*modelRound
 	modelDone         map[string]time.Time
 	modelRoundTimeout time.Duration
+
+	// updateMu guards the CLI update replay. The server pops a pending_update
+	// per heartbeat, so on a shared runtime row only the first backer to beat
+	// would ever see it; Foreman replays the payload to the rest.
+	updateMu     sync.Mutex
+	updateRounds map[string]*updateRound
 }
 
 // New builds the daemon face.
@@ -98,6 +104,7 @@ func New(opts Options) *Server {
 		modelRounds:       make(map[string]*modelRound),
 		modelDone:         make(map[string]time.Time),
 		modelRoundTimeout: defaultModelRoundTimeout,
+		updateRounds:      make(map[string]*updateRound),
 	}
 }
 
@@ -480,7 +487,7 @@ func (s *Server) handleForward(w http.ResponseWriter, r *http.Request, cred daem
 		}
 		out := raw
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-			out = s.modelRoundResponse(cred, workspaceID, inspected, raw)
+			out = s.heartbeatAnswer(cred, workspaceID, inspected, raw)
 		}
 		s.writeResponse(w, resp, out)
 		return

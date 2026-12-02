@@ -32,6 +32,7 @@ type fakeUpstream struct {
 	failPath         string
 	failStatus       int
 	heartbeatPending string
+	heartbeatUpdate  string
 }
 
 func (f *fakeUpstream) setFailure(path string, status int) {
@@ -44,6 +45,22 @@ func (f *fakeUpstream) setHeartbeatPending(id string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.heartbeatPending = id
+}
+
+// setHeartbeatUpdate makes the next heartbeat answer carry a CLI update the
+// way the server pops one: only the first caller sees it.
+func (f *fakeUpstream) setHeartbeatUpdate(payload string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.heartbeatUpdate = payload
+}
+
+func (f *fakeUpstream) takeHeartbeatUpdate() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := f.heartbeatUpdate
+	f.heartbeatUpdate = ""
+	return out
 }
 
 func (f *fakeUpstream) pendingHeartbeat() string {
@@ -177,6 +194,10 @@ func newGatewayRig(t *testing.T) *gatewayRig {
 			w.Header().Set("Content-Type", "application/json")
 			if pending := fake.pendingHeartbeat(); pending != "" {
 				_, _ = fmt.Fprintf(w, `{"status":"ok","pending_model_list":{"id":%q}}`, pending)
+				return
+			}
+			if update := fake.takeHeartbeatUpdate(); update != "" {
+				_, _ = fmt.Fprintf(w, `{"status":"ok","pending_update":%s}`, update)
 				return
 			}
 			_, _ = w.Write([]byte(`{"status":"ok"}`))
@@ -1411,5 +1432,32 @@ func TestRegisterWithUnknownContentLengthKeepsItsWorkspace(t *testing.T) {
 	d, ok := g.reg.Daemon(daemonKey("worker-m", "ws-2"))
 	if !ok || len(d.Runtimes) != 1 || d.Runtimes[0] != "rt-2" {
 		t.Fatalf("daemon row = %+v, want rt-2 under ws-2", d)
+	}
+}
+
+// The server pops a CLI update per heartbeat, so on a shared runtime row only
+// the first backer would see it. Foreman replays the payload to the rest and
+// stops once every backer has had it.
+func TestPendingUpdateIsReplayedToEveryBacker(t *testing.T) {
+	g := newGatewayRig(t)
+	header := http.Header{"Content-Type": {"application/json"}}
+	for _, token := range []string{"daemon-token", "daemon-token-b"} {
+		if rec := g.do(t, http.MethodPost, "/api/daemon/register", token, header, registerBody()); rec.Code != http.StatusOK {
+			t.Fatalf("register %s status = %d", token, rec.Code)
+		}
+	}
+	g.upstream.setHeartbeatUpdate(`{"version":"9.9.9","url":"https://example.test/cli"}`)
+
+	first := g.do(t, http.MethodPost, "/api/daemon/heartbeat", "daemon-token", header, `{"runtime_id":"rt-1"}`)
+	if !strings.Contains(first.Body.String(), "pending_update") {
+		t.Fatalf("first answer = %s, want the server's update", first.Body.String())
+	}
+	second := g.do(t, http.MethodPost, "/api/daemon/heartbeat", "daemon-token-b", header, `{"runtime_id":"rt-1"}`)
+	if !strings.Contains(second.Body.String(), "9.9.9") {
+		t.Fatalf("second answer = %s, want the replayed update", second.Body.String())
+	}
+	third := g.do(t, http.MethodPost, "/api/daemon/heartbeat", "daemon-token", header, `{"runtime_id":"rt-1"}`)
+	if strings.Contains(third.Body.String(), "pending_update") {
+		t.Fatalf("third answer = %s, a served daemon must not be replayed to", third.Body.String())
 	}
 }
