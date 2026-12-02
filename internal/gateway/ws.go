@@ -424,6 +424,11 @@ func (b *wsBridge) dropUpstream(workspaceID string, conn *websocket.Conn) {
 		delete(b.upstreams, workspaceID)
 	}
 	b.upstreamMu.Unlock()
+	// The in-flight queue belongs to that socket; a re-dial gets a new one, so
+	// leaving it behind would keep one entry per reconnect forever.
+	b.pendingMu.Lock()
+	delete(b.pending, conn)
+	b.pendingMu.Unlock()
 	_ = conn.Close()
 }
 
