@@ -717,6 +717,36 @@ func TestRecoverOrphansCountsReleasesAndIsIdempotent(t *testing.T) {
 // The register body carries the daemon identity Foreman rewrites. A body past
 // the inspection window cannot be rewritten, so it must be refused rather than
 // forwarded with the caller's own daemon_id.
+// A heartbeat naming a runtime another workspace owns must answer 404, the
+// only shape the pinned daemon re-registers from; 403 leaves it beating a row
+// it can never reclaim.
+func TestHeartbeatForAForeignRuntimeAnswersRuntimeNotFound(t *testing.T) {
+	g := newGatewayRig(t)
+	// ws-2 holds rt-2; the credential below is bound to ws-1 only.
+	g.reg.PutDaemon(registry.Daemon{ID: "other@ws-2", WorkspaceID: "ws-2", Runtimes: []string{"rt-2"}, Online: true})
+	rec := g.do(t, http.MethodPost, "/api/daemon/heartbeat", "daemon-token-b",
+		http.Header{"Content-Type": {"application/json"}},
+		`{"runtime_id":"rt-2"}`)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("heartbeat status = %d, want 404", rec.Code)
+	}
+	if got := rec.Body.String(); !strings.Contains(got, "runtime not found") {
+		t.Fatalf("heartbeat body = %q, want the runtime-gone shape", got)
+	}
+}
+
+// A claim body past the inspection limit is a size fault, not a syntax one.
+func TestOversizedClaimBodyIsRefusedWith413(t *testing.T) {
+	g := newGatewayRig(t)
+	pad := strings.Repeat("x", 1<<20)
+	rec := g.do(t, http.MethodPost, "/api/daemon/tasks/claim", "daemon-token",
+		http.Header{"Content-Type": {"application/json"}},
+		`{"max_tasks":1,"pad":"`+pad+`"}`)
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("claim status = %d, want 413", rec.Code)
+	}
+}
+
 // The WebSocket-only hint must not reach the union Foreman presents on its
 // own HTTP claim: the pinned daemon sends it only on the WS handshake.
 func TestWebSocketOnlyCapabilityDoesNotLeakIntoTheClaim(t *testing.T) {

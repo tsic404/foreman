@@ -270,10 +270,13 @@ const (
 	maxInspectBody = 1 << 20
 )
 
+// errBodyTooLarge reports a body past the caller's inspection limit.
+var errBodyTooLarge = errors.New("body exceeds the inspection limit")
+
 func readLimited(r io.Reader, max int64) ([]byte, error) {
 	raw, err := io.ReadAll(io.LimitReader(r, max+1))
 	if int64(len(raw)) > max {
-		return nil, fmt.Errorf("body exceeds %d bytes", max)
+		return nil, fmt.Errorf("%w (%d bytes)", errBodyTooLarge, max)
 	}
 	return raw, err
 }

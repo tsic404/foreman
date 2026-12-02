@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -814,6 +815,14 @@ func (f flushWriter) Write(p []byte) (int, error) {
 func (s *Server) readBody(w http.ResponseWriter, r *http.Request, max int64) ([]byte, bool) {
 	raw, err := readLimited(r.Body, max)
 	if err != nil {
+		// An unreadable body and one over the inspection limit are different
+		// faults: the first is a broken request, the second is a body Foreman
+		// refuses to buffer. Report the size one as 413 like the other bounded
+		// routes, so a caller can tell retrying will not help.
+		if errors.Is(err, errBodyTooLarge) {
+			writeError(w, http.StatusRequestEntityTooLarge, "body too large")
+			return nil, false
+		}
 		writeError(w, http.StatusBadRequest, "unreadable body")
 		return nil, false
 	}

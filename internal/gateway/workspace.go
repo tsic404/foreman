@@ -38,6 +38,18 @@ func (s *Server) workspaceForRuntime(cred daemonauth.Credential, runtimeID strin
 	return "", http.StatusNotFound
 }
 
+// heartbeatWorkspace turns a refusal into the 404 the daemon re-registers from.
+// A runtime id mapped to a workspace this credential may not serve is, from
+// the daemon's side, a runtime Foreman no longer knows: answering 403 leaves
+// it beating a row it can never reclaim, while 404 "runtime not found" makes
+// it register again and re-assert its own workspace.
+func heartbeatWorkspace(workspaceID string, status int) (string, int) {
+	if status == http.StatusForbidden {
+		return "", http.StatusNotFound
+	}
+	return workspaceID, status
+}
+
 // requestWorkspace picks the upstream identity for one daemon request. A
 // register names its workspace in the body, a heartbeat names a runtime, a
 // task report names a task, and the workspace repos/profiles routes carry the
@@ -71,10 +83,10 @@ func (s *Server) requestWorkspace(cred daemonauth.Credential, r *http.Request) (
 		// daemon's workspace would forward the beat upstream and leave the
 		// workspace unregistered until its periodic sync.
 		if runtimeID := runtimePath(r.URL.Path); runtimeID != "" {
-			return s.workspaceForRuntime(cred, runtimeID)
+			return heartbeatWorkspace(s.workspaceForRuntime(cred, runtimeID))
 		}
 		if head.RuntimeID != "" {
-			return s.workspaceForRuntime(cred, head.RuntimeID)
+			return heartbeatWorkspace(s.workspaceForRuntime(cred, head.RuntimeID))
 		}
 	}
 	if head.WorkspaceID != "" {
