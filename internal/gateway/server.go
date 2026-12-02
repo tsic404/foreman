@@ -343,53 +343,37 @@ func (s *Server) handleClaim(w http.ResponseWriter, r *http.Request, cred daemon
 	if len(order) == 0 {
 		order = []string{first}
 	}
-	tried := make(map[string]bool, len(cred.Workspaces))
+	// The claim is tried per workspace until one has a task. The workspaces
+	// named by the claim's runtime ids come first; then every workspace the
+	// credential serves, with only the runtime ids Foreman already knows. A
+	// workspace can be exposed under two ids — the claim resolves to the id its
+	// runtime row names while the queue holds tasks under the other — so the
+	// remaining workspaces must still be tried or the alias split starves a
+	// queue the daemon is allowed to serve. A raw id Foreman has never seen is
+	// never named: the dispatcher would record it under this workspace and a
+	// mistyped id would resolve here forever instead of being refused.
+	candidates := make([]claimCandidate, 0, len(cred.Workspaces))
+	named := make(map[string]bool, len(order))
 	for _, workspaceID := range order {
-		tried[workspaceID] = true
-		daemonID := daemonKey(cred.DaemonID, workspaceID)
-		if req.DaemonID != "" {
-			s.reg.SetDeclaredID(daemonID, req.DaemonID)
-		}
-		delivery, err := s.disp.Deliver(r.Context(), workspaceID, daemonID, groups[workspaceID], req.MaxTasks)
-		if err != nil {
-			s.log.Error("deliver failed", "daemon_id", daemonID,
-				"workspace_id", workspaceID, "err", err)
-			writeError(w, http.StatusInternalServerError, "deliver failed")
-			return
-		}
-		if !delivery.Delivered {
-			continue
-		}
-		if shape == "-" {
-			writeRaw(w, http.StatusOK, mustJSON(map[string]any{"tasks": delivery.Tasks}))
-			return
-		}
-		writeRaw(w, http.StatusOK, mustJSON(map[string]any{"task": delivery.Tasks[0]}))
-		return
+		named[workspaceID] = true
+		candidates = append(candidates, claimCandidate{workspaceID, groups[workspaceID]})
 	}
-	// A workspace can be exposed under two ids: the daemon's claim resolves to
-	// the id its runtime row names while the queue holds tasks under the other.
-	// Try the credential's remaining workspaces before answering empty, so the
-	// alias split cannot starve a queue the daemon is allowed to serve.
+	known := s.knownRuntimes(req.RuntimeIDs)
 	for _, workspaceID := range cred.Workspaces {
-		if tried[workspaceID] {
+		if named[workspaceID] {
 			continue
 		}
-		daemonID := daemonKey(cred.DaemonID, workspaceID)
+		candidates = append(candidates, claimCandidate{workspaceID, known})
+	}
+	for _, candidate := range candidates {
+		daemonID := daemonKey(cred.DaemonID, candidate.workspaceID)
 		if req.DaemonID != "" {
 			s.reg.SetDeclaredID(daemonID, req.DaemonID)
 		}
-		// Name only runtimes Foreman already knows. The raw claim may carry
-		// an id it has never seen, and handing that to the dispatcher would
-		// record it under this workspace: a mistyped id would then resolve
-		// here forever instead of being refused. Known ids are safe to name
-		// even when they belong to another workspace — the dispatcher refuses
-		// to move them — and they are what lets a queue filed under an alias
-		// id still be served.
-		delivery, err := s.disp.Deliver(r.Context(), workspaceID, daemonID, s.knownRuntimes(req.RuntimeIDs), req.MaxTasks)
+		delivery, err := s.disp.Deliver(r.Context(), candidate.workspaceID, daemonID, candidate.runtimeIDs, req.MaxTasks)
 		if err != nil {
 			s.log.Error("deliver failed", "daemon_id", daemonID,
-				"workspace_id", workspaceID, "err", err)
+				"workspace_id", candidate.workspaceID, "err", err)
 			writeError(w, http.StatusInternalServerError, "deliver failed")
 			return
 		}
@@ -409,6 +393,13 @@ func (s *Server) handleClaim(w http.ResponseWriter, r *http.Request, cred daemon
 		return
 	}
 	writeRaw(w, http.StatusOK, mustJSON(map[string]any{"task": nil}))
+}
+
+// claimCandidate is one workspace the claim may be served from, with the
+// runtime ids to name there.
+type claimCandidate struct {
+	workspaceID string
+	runtimeIDs  []string
 }
 
 // handleForward is the transparent path: the method, path, query, headers and

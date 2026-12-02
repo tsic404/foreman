@@ -314,6 +314,18 @@ type modelListWire struct {
 // (the provider-level capability is the same across one runtime row), a
 // fallback catalog anywhere makes the whole union non-authoritative, and a
 // completed report anywhere makes the answer completed.
+// modelID reads the identity field of one model entry; an entry without a
+// usable id is skipped by the merge.
+func modelID(raw json.RawMessage) string {
+	var meta struct {
+		ID string `json:"id"`
+	}
+	if json.Unmarshal(raw, &meta) != nil {
+		return ""
+	}
+	return meta.ID
+}
+
 func mergeModelResults(results []json.RawMessage) []byte {
 	models := make([]json.RawMessage, 0)
 	unavailable := make([]modelUnavailable, 0)
@@ -342,33 +354,19 @@ func mergeModelResults(results []json.RawMessage) []byte {
 			fallback = true
 		}
 		for _, model := range report.Models {
-			var meta struct {
-				ID string `json:"id"`
-			}
-			if json.Unmarshal(model, &meta) != nil || meta.ID == "" {
-				continue
-			}
 			// One runtime row has one provider, so the model id is the
 			// identity. Keeping the first report also keeps the merge
 			// deterministic (results are fed in sorted daemon order).
-			if seenModels[meta.ID] {
-				continue
+			if id := modelID(model); id != "" && !seenModels[id] {
+				seenModels[id] = true
+				models = append(models, model)
 			}
-			seenModels[meta.ID] = true
-			models = append(models, model)
 		}
 		for _, model := range report.Unavailable {
-			var meta struct {
-				ID string `json:"id"`
+			if id := modelID(model); id != "" && !seenUnavailable[id] {
+				seenUnavailable[id] = true
+				unavailable = append(unavailable, modelUnavailable{id: id, raw: model})
 			}
-			if json.Unmarshal(model, &meta) != nil || meta.ID == "" {
-				continue
-			}
-			if seenUnavailable[meta.ID] {
-				continue
-			}
-			seenUnavailable[meta.ID] = true
-			unavailable = append(unavailable, modelUnavailable{id: meta.ID, raw: model})
 		}
 	}
 	status := "failed"

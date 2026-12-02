@@ -2,6 +2,7 @@ package registry
 
 import (
 	"errors"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -107,7 +108,7 @@ func (r *Registry) PutDaemon(d Daemon) {
 	}
 	if d.Models != nil {
 		for runtimeID := range d.Models {
-			if !containsString(d.Runtimes, runtimeID) {
+			if !slices.Contains(d.Runtimes, runtimeID) {
 				delete(d.Models, runtimeID)
 			}
 		}
@@ -241,7 +242,7 @@ func (r *Registry) SetDaemonModels(daemonID, runtimeID string, models []Model, a
 		d.Models = map[string][]Model{}
 	}
 	d.Models[runtimeID] = append([]Model(nil), models...)
-	if !containsString(d.Runtimes, runtimeID) {
+	if !slices.Contains(d.Runtimes, runtimeID) {
 		d.Runtimes = append(d.Runtimes, runtimeID)
 		sort.Strings(d.Runtimes)
 	}
@@ -260,7 +261,7 @@ func (r *Registry) DaemonHoldsRuntime(daemonID, runtimeID string) bool {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	d, ok := r.daemons[daemonID]
-	return ok && containsString(d.Runtimes, runtimeID)
+	return ok && slices.Contains(d.Runtimes, runtimeID)
 }
 
 // SetDaemonModelsIfHeld updates a daemon's model list only when the daemon
@@ -274,7 +275,7 @@ func (r *Registry) SetDaemonModelsIfHeld(daemonID, runtimeID string, models []Mo
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	d, ok := r.daemons[daemonID]
-	if !ok || !containsString(d.Runtimes, runtimeID) {
+	if !ok || !slices.Contains(d.Runtimes, runtimeID) {
 		return false
 	}
 	if d.Models == nil {
@@ -356,10 +357,10 @@ func (r *Registry) RuntimeGroups(workspaceID string) []RuntimeGroup {
 	out := make([]RuntimeGroup, 0, len(groups))
 	for runtimeID, g := range groups {
 		sort.Strings(g.Daemons)
-		g.Daemons = dedupeSorted(g.Daemons)
+		g.Daemons = slices.Compact(g.Daemons)
 		for _, av := range models[runtimeID] {
 			sort.Strings(av.Daemons)
-			av.Daemons = dedupeSorted(av.Daemons)
+			av.Daemons = slices.Compact(av.Daemons)
 			g.Models = append(g.Models, *av)
 		}
 		sort.Slice(g.Models, func(i, j int) bool {
@@ -1115,28 +1116,6 @@ func copyModels(in map[string][]Model) map[string][]Model {
 	out := make(map[string][]Model, len(in))
 	for runtimeID, models := range in {
 		out[runtimeID] = append([]Model(nil), models...)
-	}
-	return out
-}
-
-func containsString(list []string, want string) bool {
-	for _, v := range list {
-		if v == want {
-			return true
-		}
-	}
-	return false
-}
-
-func dedupeSorted(list []string) []string {
-	if len(list) < 2 {
-		return list
-	}
-	out := list[:1]
-	for _, v := range list[1:] {
-		if v != out[len(out)-1] {
-			out = append(out, v)
-		}
 	}
 	return out
 }

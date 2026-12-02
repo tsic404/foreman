@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -255,7 +256,7 @@ func (d *Dispatcher) ClaimPlan(workspaceID string) (maxTasks int, runtimeIDs []s
 	for id := range serving {
 		runtimeIDs = append(runtimeIDs, id)
 	}
-	sortStrings(runtimeIDs)
+	slices.Sort(runtimeIDs)
 	return maxTasks, runtimeIDs
 }
 
@@ -302,7 +303,7 @@ func (d *Dispatcher) Deliver(_ context.Context, workspaceID, daemonID string, ru
 		if len(delivery.Tasks) >= maxTasks {
 			break
 		}
-		if task.RuntimeID != "" && !contains(candidates, task.RuntimeID) {
+		if task.RuntimeID != "" && !slices.Contains(candidates, task.RuntimeID) {
 			continue
 		}
 		key := registry.AffinityKeyFor(task.WorkspaceID, task.IssueID, task.ChatSessionID, task.AgentID)
@@ -648,23 +649,4 @@ func claimID(task json.RawMessage) string {
 		return probe.ID
 	}
 	return probe.TaskID
-}
-
-func contains(list []string, want string) bool {
-	for _, v := range list {
-		if v == want {
-			return true
-		}
-	}
-	return false
-}
-
-func sortStrings(list []string) {
-	// Small slices; insertion sort keeps the import surface and the call sites
-	// trivial.
-	for i := 1; i < len(list); i++ {
-		for j := i; j > 0 && strings.Compare(list[j], list[j-1]) < 0; j-- {
-			list[j], list[j-1] = list[j-1], list[j]
-		}
-	}
 }

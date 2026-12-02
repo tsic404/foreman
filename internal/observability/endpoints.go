@@ -195,9 +195,6 @@ func NewOpsHandler(metrics *Metrics, index TaskIndex, cfg OpsConfig) *OpsHandler
 			return
 		}
 		e, ok := index.GetInWorkspace(workspaceID, r.PathValue("taskID"))
-		if ok && !workspaceVisible(index, e.TaskID, workspaceID) {
-			ok = false
-		}
 		if !ok {
 			// A reclaimed entry's terminal record is still answerable, but the
 			// payload is not part of it: the record drops the body at the
@@ -335,20 +332,6 @@ func serveHealthz(w http.ResponseWriter, health *Health, startedAt time.Time) {
 		body["stopped_components"] = stopped
 	}
 	writeJSON(w, status, body)
-}
-
-// workspaceVisible applies the projection's workspace partition to the
-// task-addressed ops routes: an entry of another workspace is invisible (404),
-// exactly like a task that never existed.
-func workspaceVisible(index TaskIndex, taskID, workspaceID string) bool {
-	if workspaceID == "" {
-		return true
-	}
-	e, ok := index.GetInWorkspace(workspaceID, taskID)
-	if !ok {
-		e, ok = index.SettledInWorkspace(workspaceID, taskID)
-	}
-	return ok && e.WorkspaceID == workspaceID
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
