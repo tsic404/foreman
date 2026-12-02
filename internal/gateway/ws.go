@@ -35,6 +35,11 @@ import (
 
 const wsFrameLimit = 1 << 20
 
+// nudgeWriteTimeout bounds one task nudge's write. A nudge is advisory — the
+// daemon polls anyway — so a client that stops reading must not hold the claim
+// loop or the relay's write lock for longer than this.
+const nudgeWriteTimeout = 2 * time.Second
+
 var wsUpgrader = websocket.Upgrader{
 	ReadBufferSize:  32 << 10,
 	WriteBufferSize: 32 << 10,
@@ -320,6 +325,7 @@ func (b *wsBridge) upstream(workspaceID string, frame wsFrame, cred daemonauth.C
 	go b.pumpUpstream(workspaceID, dialed, cred, stop)
 	return dialed
 }
+
 // servedRuntimes flattens the handshake's per-workspace groups.
 func servedRuntimes(byWorkspace map[string][]string) map[string]bool {
 	out := make(map[string]bool, len(byWorkspace))
@@ -360,7 +366,7 @@ func (s *Server) NotifyTaskAvailable(runtimeID, taskID string) {
 		return
 	}
 	for _, sink := range sinks {
-		sink.send(frame)
+		go sink.send(frame)
 	}
 }
 
@@ -385,6 +391,7 @@ func (b *wsBridge) serves(runtimeID string) bool {
 func (b *wsBridge) send(frame []byte) {
 	b.writeMu.Lock()
 	defer b.writeMu.Unlock()
+	_ = b.client.SetWriteDeadline(time.Now().Add(nudgeWriteTimeout))
 	_ = b.client.WriteMessage(websocket.TextMessage, frame)
 }
 
@@ -458,6 +465,11 @@ func (b *wsBridge) rewriteHeartbeatAck(cred daemonauth.Credential, workspaceID s
 	runtimeID := probe.RuntimeID
 	if runtimeID == "" {
 		runtimeID = b.popPending(conn)
+	} else {
+		// The answer names its runtime, so the request it answers leaves the
+		// queue here. Without this drain the FIFO only ever grows: one entry
+		// per heartbeat for the life of the connection.
+		b.popPending(conn)
 	}
 	if runtimeID == "" || probe.RuntimeGone || probe.Status == "runtime_gone" {
 		return nil, false
