@@ -13,7 +13,15 @@ import (
 // (daemon credential, server mdt_/mul_). Log lines must never carry
 // a token in clear (§9.1); the redacting handler below makes that
 // structural instead of relying on call-site discipline.
-var tokenPattern = regexp.MustCompile(`(fmj|mdt|mul|mat)_[A-Za-z0-9_-]{8,}`)
+var tokenPattern = regexp.MustCompile(`(fmj|mdt|mul|mat)_[A-Za-z0-9_-]{8,}` +
+	// Vendor shapes that appear in agent environments rather than on
+	// Foreman's own wire: the ops payload preview must scrub them too.
+	`|gh[pousr]_[A-Za-z0-9]{20,}` +
+	`|github_pat_[A-Za-z0-9_]{20,}` +
+	`|sk-[A-Za-z0-9_-]{16,}` +
+	`|xox[abprs]-[A-Za-z0-9-]{10,}` +
+	`|AKIA[0-9A-Z]{16}` +
+	`|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}`)
 
 const redactedValue = "[redacted]"
 

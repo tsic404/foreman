@@ -55,5 +55,8 @@ func secretKey(key string) bool {
 			return true
 		}
 	}
-	return false
+	// Environment variables name their secrets with a trailing _KEY
+	// (OPENAI_KEY, SIGNING_KEY); the bare word would over-match (keyboard).
+	return key == "key" || strings.HasSuffix(key, "_key") ||
+		strings.HasSuffix(key, "-key") || strings.HasSuffix(key, ".key")
 }
