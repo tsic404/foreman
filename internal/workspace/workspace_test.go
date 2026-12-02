@@ -12,6 +12,35 @@ func envMap(values map[string]string) func(string) string {
 	return func(key string) string { return values[key] }
 }
 
+// An alias outside the manifest would widen the set back; the pair must refuse
+// startup rather than serve an id the manifest excluded.
+func TestAliasOutsideTheManifestRefusesStartup(t *testing.T) {
+	_, err := LoadDeployment(envMap(map[string]string{
+		EnvServerToken:        "mul_x",
+		EnvWorkspacesManifest: `["ws-a"]`,
+		EnvWorkspaceAliases:   "ws-b",
+	}))
+	if err == nil || !strings.Contains(err.Error(), EnvWorkspacesManifest) {
+		t.Fatalf("err = %v, want a manifest rejection", err)
+	}
+}
+
+// The aliases only exist in the discovery form; the identity list and the
+// explicit workspace id must refuse the key instead of silently ignoring it.
+func TestAliasWithAWorkspaceScopedFormRefusesStartup(t *testing.T) {
+	for name, env := range map[string]map[string]string{
+		"identity list": {EnvWorkspaces: `[{"workspace_id":"ws-a","token":"mul_x","daemon_id":"d"}]`, EnvWorkspaceAliases: "ws-b"},
+		"explicit id":   {EnvWorkspaceID: "ws-a", EnvServerToken: "mul_x", EnvWorkspaceAliases: "ws-b"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := LoadDeployment(envMap(env))
+			if err == nil || !strings.Contains(err.Error(), EnvWorkspaceAliases) {
+				t.Fatalf("err = %v, want an alias rejection", err)
+			}
+		})
+	}
+}
+
 func TestLoadDeploymentUserScope(t *testing.T) {
 	dep, err := LoadDeployment(envMap(map[string]string{
 		"MULTICA_TOKEN":     "mul_user",

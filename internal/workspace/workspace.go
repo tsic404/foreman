@@ -129,6 +129,17 @@ func LoadDeployment(getenv func(string) string) (Deployment, error) {
 	if err != nil {
 		return Deployment{}, err
 	}
+	if rawAliases := strings.TrimSpace(getenv(EnvWorkspaceAliases)); rawAliases != "" {
+		// The aliases only exist in the discovery form, which loads them below.
+		// Reading the key here lets the two workspace-scoped shapes refuse it
+		// instead of silently ignoring a setting the operator wrote.
+		rawWorkspaces := strings.TrimSpace(getenv(EnvWorkspaces))
+		explicitID := strings.TrimSpace(getenv(EnvWorkspaceID))
+		if rawWorkspaces != "" || strings.TrimSpace(getenv(EnvWorkspacesFile)) != "" || explicitID != "" {
+			return Deployment{}, fmt.Errorf("%s applies to the user-scoped discovery form only: name the id in %s (or use %s without a workspace id)",
+				EnvWorkspaceAliases, EnvWorkspaces, EnvWorkspaceAliases)
+		}
+	}
 	raw := strings.TrimSpace(getenv(EnvWorkspaces))
 	// listVar names the key the identity list actually came from: a message
 	// that always says FOREMAN_WORKSPACES sends the operator to the wrong
@@ -197,6 +208,20 @@ func loadSingleOrUserScope(getenv func(string) string, manifest []string, manife
 	aliases, err := loadAliases(getenv)
 	if err != nil {
 		return Deployment{}, err
+	}
+	if manifestSet {
+		allowed := make(map[string]struct{}, len(manifest))
+		for _, id := range manifest {
+			allowed[id] = struct{}{}
+		}
+		for _, alias := range aliases {
+			if _, ok := allowed[alias]; !ok {
+				// The manifest narrows what this deployment serves; an alias
+				// outside it would widen the set back, so the pair is a
+				// configuration error rather than a silent exception.
+				return Deployment{}, fmt.Errorf("%s: %q is not in %s", EnvWorkspaceAliases, alias, EnvWorkspacesManifest)
+			}
+		}
 	}
 	return Deployment{
 		Scope:        ScopeUser,
