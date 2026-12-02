@@ -117,6 +117,14 @@ spec:
             # far below v1's 300s pod window.
             - name: FOREMAN_ASSIGN_TIMEOUT
               value: "60s"
+            # --- daemon websocket ---
+            # Proxies GET /api/daemon/ws so a daemon stops retrying a dead
+            # endpoint. Claims and reports stay on HTTP: the bridge strips
+            # claim-poll-hints-v1/rpc-v1 from the upstream handshake, and the
+            # three shared-runtime fan-outs run on the websocket heartbeat ack
+            # exactly as they do on the HTTP one.
+            - name: FOREMAN_DAEMON_WS
+              value: "1"
             # --- observability ---
             - name: FOREMAN_LOG_LEVEL
               value: "info"

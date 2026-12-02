@@ -350,7 +350,7 @@ functionally equivalent at the cost of latency. The daemon protocol has no
 server-to-daemon cancel signal either: a task cancelled on the server keeps
 running on its daemon until the daemon reports its own terminal state.
 
-### Daemon websocket (experimental)
+### Daemon websocket
 
 `FOREMAN_DAEMON_WS=1` enables `GET /api/daemon/ws`. The daemon face accepts the
 upgrade, authenticates the bearer credential, and opens one upstream socket per
@@ -361,10 +361,10 @@ daemon connection.
 
 The bridge strips `claim-poll-hints-v1` and `rpc-v1` from the upstream
 handshake, so the server never moves a claim into a frame Foreman does not
-interpret; claims and reports stay on the HTTP paths described above. Two frame
-types are held back rather than relayed: `daemon:register` (its payload carries
-`daemon_id`/`device_name`, which the HTTP path rewrites) and
-`daemon:rpc_request`/`daemon:rpc_response`.
+interpret; claims and reports stay on the HTTP paths described above. The
+daemon registers over HTTP in every protocol version, so the WS carries no
+register frame; `daemon:register` and `daemon:rpc_request`/`daemon:rpc_response`
+are still held back as a safety net.
 
 A `daemon:heartbeat_ack` frame goes through the same three fan-outs as the HTTP
 answer (model list, local-skill inventory, CLI update replay): the daemon that
@@ -372,8 +372,8 @@ popped the server's pending work keeps it, every other backer of the row gets it
 on its next answer. The frame's payload is the same `DaemonHeartbeatAckPayload`,
 so the HTTP code path is reused verbatim; an ack without `runtime_id` is matched
 to the oldest heartbeat in flight on that socket. A `runtime_gone` ack is
-relayed untouched. Register rewriting is the remaining step before the flag can
-be enabled in the deployment.
+relayed untouched. `deploy/30-foreman.yaml` enables the bridge with
+`FOREMAN_DAEMON_WS=1`.
 
 ### Sharing one upstream runtime row
 
