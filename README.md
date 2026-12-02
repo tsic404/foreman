@@ -39,8 +39,9 @@ piece of protocol: task distribution.
 
 There is no Kubernetes API, no Job, no per-task credential, and no
 server-side reimplementation of register, heartbeat, leases, skill bundles, or
-workspace state. The two shared-runtime exceptions are the local deregister
-decrement and the model-list round described below.
+workspace state. The shared-runtime exceptions are the local deregister
+decrement, the model-list round and the local-skill inventory round described
+below.
 
 ## Task distribution
 
@@ -191,6 +192,17 @@ the single-daemon discovery path. A round ends when every expected daemon
 reported or after 50s; a daemon that missed it is simply absent from that
 merge. A newer request for the same runtime supersedes the active round: the
 old round is answered with what it already has, then the new one starts.
+
+The local-skill inventory follows the same fan-out. The server pops
+`pending_local_skills` on one heartbeat; Foreman asks every online backer,
+answers their
+`/api/daemon/runtimes/{runtime}/local-skills/{request}/result` reports locally,
+and posts one merged inventory upstream: skills deduplicated by `key`, MCP
+servers by `name`, `supported`/`mcp_supported` AND-ed so a mixed row never
+advertises what one member cannot provide. A report outside a round is
+forwarded verbatim, so a Foreman restart degrades to the single-daemon path.
+Imports (`pending_local_skill_import(s)`) stay single-consumer: an import
+installs a skill on the machine that answers.
 
 A CLI update request works the same way in reverse. The server pops
 `pending_update` on one heartbeat, so Foreman records the payload for the
@@ -352,8 +364,11 @@ affinity decides which one runs a task — but:
   merged list;
 - an auto-update request (`pending_update`) is replayed to every online
   backer: the server pops it per heartbeat, so only one daemon would otherwise
-  ever see it; local-skill inventory remains a single-consumer queue, so only
-  one daemon answers each;
+  ever see it;
+- the local-skill inventory is asked of every online backer and answered with
+  one merged union (`skills` by `key`, `mcp_servers` by `name`, capability
+  flags AND-ed); local-skill *imports* remain a single-consumer queue, because
+  an import installs on the machine that answers;
 - registration pins `device_name` and the runtime display-name suffix to
   Foreman, so the last registering daemon cannot rename the shared row;
 - `recover-orphans` is answered locally with zeros, because the upstream
@@ -361,7 +376,7 @@ affinity decides which one runs a task — but:
   in-flight run.
 
 Give daemons distinct runtime profiles when the remaining single-consumer
-queue (local-skill inventory) matters.
+queue (local-skill imports) matters.
 
 ## Observability
 

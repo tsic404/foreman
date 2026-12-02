@@ -69,6 +69,14 @@ type Server struct {
 	// would ever see it; Foreman replays the payload to the rest.
 	updateMu     sync.Mutex
 	updateRounds map[string]*updateRound
+
+	// skillMu guards the local-skill inventory fan-out, which follows the
+	// model-list round: the server asks one backer, Foreman asks them all and
+	// merges the union.
+	skillMu           sync.Mutex
+	skillRounds       map[string]*skillRound
+	skillDone         map[string]time.Time
+	skillRoundTimeout time.Duration
 }
 
 // New builds the daemon face.
@@ -105,6 +113,9 @@ func New(opts Options) *Server {
 		modelDone:         make(map[string]time.Time),
 		modelRoundTimeout: defaultModelRoundTimeout,
 		updateRounds:      make(map[string]*updateRound),
+		skillRounds:       make(map[string]*skillRound),
+		skillDone:         make(map[string]time.Time),
+		skillRoundTimeout: defaultSkillRoundTimeout,
 	}
 }
 
@@ -203,6 +214,10 @@ func (s *Server) handleDaemon(w http.ResponseWriter, r *http.Request, cred daemo
 	if r.Method == http.MethodPost {
 		if runtimeID, requestID := modelResultPath(r.URL.Path); runtimeID != "" {
 			s.handleModelResult(w, r, cred, workspaceID, runtimeID, requestID)
+			return
+		}
+		if runtimeID, requestID, ok := localSkillListPath(r.URL.Path); ok {
+			s.handleLocalSkillList(w, r, cred, workspaceID, runtimeID, requestID)
 			return
 		}
 	}

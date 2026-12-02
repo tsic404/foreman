@@ -195,6 +195,17 @@ func (s *Server) heartbeatAnswer(cred daemonauth.Credential, workspaceID string,
 		fields["pending_model_list"] = mustJSON(map[string]string{"id": inject})
 		changed = true
 	}
+	if raw, ok := fields["pending_local_skills"]; ok && !isJSONNull(raw) {
+		var pending struct {
+			ID string `json:"id"`
+		}
+		if json.Unmarshal(raw, &pending) == nil && pending.ID != "" {
+			s.startSkillRound(cred, workspaceID, req.RuntimeID, pending.ID)
+		}
+	} else if id := s.skillInjection(cred, workspaceID, req.RuntimeID); id != "" {
+		fields["pending_local_skills"] = mustJSON(map[string]string{"id": id})
+		changed = true
+	}
 	if raw, ok := fields["pending_update"]; ok && !isJSONNull(raw) {
 		s.startUpdateReplay(cred, workspaceID, req.RuntimeID, raw)
 	} else if payload := s.updateReplay(cred, workspaceID, req.RuntimeID); payload != nil {

@@ -26,13 +26,14 @@ type captured struct {
 }
 
 type fakeUpstream struct {
-	mu               sync.Mutex
-	calls            []captured
-	handler          func(w http.ResponseWriter, r *http.Request)
-	failPath         string
-	failStatus       int
-	heartbeatPending string
-	heartbeatUpdate  string
+	mu                   sync.Mutex
+	calls                []captured
+	handler              func(w http.ResponseWriter, r *http.Request)
+	failPath             string
+	failStatus           int
+	heartbeatPending     string
+	heartbeatUpdate      string
+	heartbeatLocalSkills string
 }
 
 func (f *fakeUpstream) setFailure(path string, status int) {
@@ -60,6 +61,22 @@ func (f *fakeUpstream) takeHeartbeatUpdate() string {
 	defer f.mu.Unlock()
 	out := f.heartbeatUpdate
 	f.heartbeatUpdate = ""
+	return out
+}
+
+// setHeartbeatLocalSkills makes the next heartbeat answer carry a local-skill
+// inventory request the way the server pops one: only the first caller sees it.
+func (f *fakeUpstream) setHeartbeatLocalSkills(id string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.heartbeatLocalSkills = id
+}
+
+func (f *fakeUpstream) takeHeartbeatLocalSkills() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := f.heartbeatLocalSkills
+	f.heartbeatLocalSkills = ""
 	return out
 }
 
@@ -198,6 +215,10 @@ func newGatewayRig(t *testing.T) *gatewayRig {
 			}
 			if update := fake.takeHeartbeatUpdate(); update != "" {
 				_, _ = fmt.Fprintf(w, `{"status":"ok","pending_update":%s}`, update)
+				return
+			}
+			if id := fake.takeHeartbeatLocalSkills(); id != "" {
+				_, _ = fmt.Fprintf(w, `{"status":"ok","pending_local_skills":{"id":%q}}`, id)
 				return
 			}
 			_, _ = w.Write([]byte(`{"status":"ok"}`))
@@ -1459,5 +1480,85 @@ func TestPendingUpdateIsReplayedToEveryBacker(t *testing.T) {
 	third := g.do(t, http.MethodPost, "/api/daemon/heartbeat", "daemon-token", header, `{"runtime_id":"rt-1"}`)
 	if strings.Contains(third.Body.String(), "pending_update") {
 		t.Fatalf("third answer = %s, a served daemon must not be replayed to", third.Body.String())
+	}
+}
+
+// The server pops one local-skill inventory request per heartbeat; Foreman
+// asks every backer of the shared runtime row and posts one merged union.
+func TestLocalSkillInventoryIsFannedOutAndMerged(t *testing.T) {
+	g := newGatewayRig(t)
+	header := http.Header{"Content-Type": {"application/json"}}
+	for _, token := range []string{"daemon-token", "daemon-token-b"} {
+		if rec := g.do(t, http.MethodPost, "/api/daemon/register", token, header, registerBody()); rec.Code != http.StatusOK {
+			t.Fatalf("register %s status = %d", token, rec.Code)
+		}
+	}
+	g.upstream.setHeartbeatLocalSkills("sk-1")
+
+	first := g.do(t, http.MethodPost, "/api/daemon/heartbeat", "daemon-token", header, `{"runtime_id":"rt-1"}`)
+	if !strings.Contains(first.Body.String(), "pending_local_skills") {
+		t.Fatalf("first answer = %s, want the server's request", first.Body.String())
+	}
+	second := g.do(t, http.MethodPost, "/api/daemon/heartbeat", "daemon-token-b", header, `{"runtime_id":"rt-1"}`)
+	if !strings.Contains(second.Body.String(), "sk-1") {
+		t.Fatalf("second answer = %s, want the injected request", second.Body.String())
+	}
+
+	reportA := `{"status":"completed","supported":true,"mcp_supported":true,` +
+		`"skills":[{"key":"k1","name":"one","source_path":"/a","provider":"omp","file_count":1}],` +
+		`"mcp_servers":[{"name":"m1","transport":"stdio","enabled":true}]}`
+	reportB := `{"status":"completed","supported":true,"mcp_supported":true,` +
+		`"skills":[{"key":"k1","name":"one","source_path":"/a","provider":"omp","file_count":1},` +
+		`{"key":"k2","name":"two","source_path":"/b","provider":"omp","file_count":2}],` +
+		`"mcp_servers":[{"name":"m2","transport":"http","enabled":false}]}`
+	for token, body := range map[string]string{"daemon-token": reportA, "daemon-token-b": reportB} {
+		rec := g.do(t, http.MethodPost, "/api/daemon/runtimes/rt-1/local-skills/sk-1/result", token, header, body)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("report %s status = %d", token, rec.Code)
+		}
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	var posts []captured
+	for {
+		posts = g.upstream.callsWithPath("/api/daemon/runtimes/rt-1/local-skills/sk-1/result")
+		if len(posts) > 0 || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if len(posts) != 1 {
+		t.Fatalf("merged posts = %d, want exactly one", len(posts))
+	}
+	var merged struct {
+		Status string `json:"status"`
+		Skills []struct {
+			Key string `json:"key"`
+		} `json:"skills"`
+		McpServers []struct {
+			Name string `json:"name"`
+		} `json:"mcp_servers"`
+		Supported    *bool `json:"supported"`
+		McpSupported *bool `json:"mcp_supported"`
+	}
+	if err := json.Unmarshal(posts[0].Body, &merged); err != nil {
+		t.Fatalf("merged body: %v (%s)", err, posts[0].Body)
+	}
+	if merged.Status != "completed" || len(merged.Skills) != 2 || len(merged.McpServers) != 2 {
+		t.Fatalf("merged = %+v, want 2 skills and 2 mcp servers", merged)
+	}
+	if merged.Skills[0].Key != "k1" || merged.Skills[1].Key != "k2" {
+		t.Fatalf("skills = %+v, want k1,k2 deduplicated", merged.Skills)
+	}
+	if merged.Supported == nil || !*merged.Supported || merged.McpSupported == nil || !*merged.McpSupported {
+		t.Fatalf("capability flags = %v/%v, want true/true", merged.Supported, merged.McpSupported)
+	}
+
+	// A late duplicate report must not post again.
+	if rec := g.do(t, http.MethodPost, "/api/daemon/runtimes/rt-1/local-skills/sk-1/result", "daemon-token", header, reportA); rec.Code != http.StatusOK {
+		t.Fatalf("duplicate report status = %d", rec.Code)
+	}
+	if got := len(g.upstream.callsWithPath("/api/daemon/runtimes/rt-1/local-skills/sk-1/result")); got != 1 {
+		t.Fatalf("posts after duplicate = %d, want 1", got)
 	}
 }
