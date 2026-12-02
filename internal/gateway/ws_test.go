@@ -513,3 +513,47 @@ func TestDaemonWebSocketStripsCapabilitiesFromEveryAck(t *testing.T) {
 		return
 	}
 }
+
+// The upstream socket is per workspace and carries every runtime's frames.
+// A frame that names a runtime this connection does not serve belongs to a
+// sibling daemon; relaying it here would let one daemon's answer land on
+// another's beat.
+func TestDaemonWebSocketDropsUpstreamFramesForAnotherRuntime(t *testing.T) {
+	rig := newWSRig(t)
+	conn := rig.dial(t)
+
+	rig.mu.Lock()
+	up := rig.upConn
+	rig.mu.Unlock()
+	if up == nil {
+		t.Fatal("upstream connection missing")
+	}
+	foreign, _ := json.Marshal(wsFrame{
+		Type:    "daemon:task_available",
+		Payload: json.RawMessage(`{"runtime_id":"rt-2","task_id":"t-foreign"}`),
+	})
+	mine, _ := json.Marshal(wsFrame{
+		Type:    "daemon:task_available",
+		Payload: json.RawMessage(`{"runtime_id":"rt-1","task_id":"t-mine"}`),
+	})
+	rig.upWriteMu.Lock()
+	_ = up.WriteMessage(websocket.TextMessage, foreign)
+	_ = up.WriteMessage(websocket.TextMessage, mine)
+	rig.upWriteMu.Unlock()
+
+	if err := conn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatalf("deadline: %v", err)
+	}
+	for {
+		_, raw, err := conn.ReadMessage()
+		if err != nil {
+			t.Fatalf("client read: %v", err)
+		}
+		if strings.Contains(string(raw), "t-foreign") {
+			t.Fatalf("a sibling runtime's frame reached the client: %s", raw)
+		}
+		if strings.Contains(string(raw), "t-mine") {
+			return
+		}
+	}
+}

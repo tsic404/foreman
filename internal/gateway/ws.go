@@ -528,6 +528,14 @@ func (b *wsBridge) pumpUpstream(workspaceID string, conn *websocket.Conn, cred d
 			if frame.Type == "daemon:rpc_request" || frame.Type == "daemon:rpc_response" {
 				continue
 			}
+			// The socket is per workspace, not per daemon: a frame that names a
+			// runtime this connection does not serve belongs to a sibling daemon.
+			// Relaying it here would put one daemon's answer on another's beat.
+			if rid := frameRuntimeID(frame.Payload); rid != "" && !b.serves(rid) {
+				b.s.log.Debug("daemon websocket upstream frame for another runtime",
+					"daemon_id", cred.DaemonID, "runtime_id", rid, "type", frame.Type)
+				continue
+			}
 			if frame.Type == "daemon:heartbeat_ack" {
 				if payload, changed := b.rewriteHeartbeatAck(cred, workspaceID, conn, frame.Payload); changed {
 					frame.Payload = payload
