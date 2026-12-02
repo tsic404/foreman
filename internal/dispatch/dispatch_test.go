@@ -61,6 +61,27 @@ func newRig(t *testing.T, cfg Config) *rig {
 	return &rig{disp: disp, reg: reg, lease: lease, now: &now}
 }
 
+// termRecorder records the terminal verdicts the dispatcher reports.
+type termRecorder struct{ terminals []string }
+
+func (m *termRecorder) TaskClaimed()               {}
+func (m *termRecorder) TaskTerminal(result string) { m.terminals = append(m.terminals, result) }
+func (m *termRecorder) InflightJobs(int)           {}
+func (m *termRecorder) DuplicateDispatch()         {}
+func (m *termRecorder) ClaimError(string)          {}
+func (m *termRecorder) DeliveryClaim(string)       {}
+func (m *termRecorder) DeliveryLatency(float64)    {}
+
+func newRigWithMetrics(t *testing.T, cfg Config) (*rig, *termRecorder) {
+	t.Helper()
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	reg := registry.New(registry.WithClock(func() time.Time { return now }))
+	lease := &leaseStub{ready: true}
+	rec := &termRecorder{}
+	disp := New(cfg, reg, lease, rec, WithClock(func() time.Time { return now }))
+	return &rig{disp: disp, reg: reg, lease: lease, now: &now}, rec
+}
+
 func (r *rig) daemon(id string, runtimes ...string) {
 	r.reg.PutDaemon(registry.Daemon{ID: id, WorkspaceID: "ws", Runtimes: runtimes})
 }
@@ -815,5 +836,33 @@ func TestLeaseLapsedTaskIsDroppedAfterTheTTL(t *testing.T) {
 	}
 	if reg.IsDone("ws", "t-cancelled") {
 		t.Fatal("the dropped id must stay claimable, not settled")
+	}
+}
+
+// A task whose daemon went silent is failed upstream, and that failure is a
+// terminal result: tasks_total is the success-rate source, so it must not stay
+// at zero while forward_total{fail} rises.
+func TestSilentDaemonFailureCountsAsTerminal(t *testing.T) {
+	r, rec := newRigWithMetrics(t, Config{HeartbeatTimeout: time.Minute, ReconcileInterval: time.Second})
+	r.daemon("a", "rt-1")
+	ctx := context.Background()
+	if err := r.disp.OnClaim(ctx, "ws", task("t1", "issue-1", "agent-1", "rt-1")); err != nil {
+		t.Fatalf("OnClaim: %v", err)
+	}
+	if d, _ := r.disp.Deliver(ctx, "ws", "a", []string{"rt-1"}, 1); !d.Delivered {
+		t.Fatal("delivery failed")
+	}
+	if _, ok := r.reg.MarkStarted("t1", "a", *r.now); !ok {
+		t.Fatal("MarkStarted failed")
+	}
+	*r.now = r.now.Add(2 * time.Minute)
+	if err := r.disp.Reconcile(ctx); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	if got := r.lease.failedTasks(); len(got) != 1 || got[0].TaskID != "t1" {
+		t.Fatalf("failed upstream = %+v, want t1", got)
+	}
+	if len(rec.terminals) != 1 || rec.terminals[0] != "failed" {
+		t.Fatalf("terminal results = %v, want [failed]", rec.terminals)
 	}
 }
