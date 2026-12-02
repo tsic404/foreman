@@ -595,11 +595,19 @@ func (b *wsBridge) rewriteHeartbeatAck(cred daemonauth.Credential, workspaceID s
 		// per heartbeat for the life of the connection.
 		b.popPending(conn)
 	}
+	// The strip runs before the early exits: a runtime the server has declared
+	// gone, or an answer that names no runtime and matches no queued beat, still
+	// reaches the daemon verbatim when this returns false. Relay those with
+	// rpc-v1 in place and the daemon moves claims onto a socket this bridge
+	// holds.
+	downstream, stripped := stripServerCapabilities(payload)
 	if runtimeID == "" || probe.RuntimeGone || probe.Status == "runtime_gone" {
+		if stripped {
+			return downstream, true
+		}
 		return nil, false
 	}
 	request := mustJSON(map[string]string{"runtime_id": runtimeID})
-	downstream, stripped := stripServerCapabilities(payload)
 	out := b.s.heartbeatAnswer(cred, workspaceID, request, downstream)
 	if !stripped && bytes.Equal(out, downstream) {
 		return nil, false

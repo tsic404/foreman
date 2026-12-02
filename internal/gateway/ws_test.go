@@ -450,3 +450,66 @@ func TestDaemonWebSocketRefusesAForeignWorkspace(t *testing.T) {
 		}
 	}
 }
+
+// A heartbeat answer carries rpc-v1 unconditionally, and a daemon takes it as
+// permission to move claims onto the socket the bridge will not serve. Every
+// answer must leave without it — including the ones that take the early exits
+// (a runtime the server has declared gone, or an answer that names no runtime).
+func TestDaemonWebSocketStripsCapabilitiesFromEveryAck(t *testing.T) {
+	rig := newWSRig(t)
+	conn := rig.dial(t)
+
+	// The scripted upstream answers each beat; the first answer is the ordinary
+	// shape, the early-exit ones are pushed by hand below.
+	beat, _ := json.Marshal(wsFrame{Type: "daemon:heartbeat", Payload: json.RawMessage(`{"runtime_id":"rt-1"}`)})
+	if err := conn.WriteMessage(websocket.TextMessage, beat); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if err := conn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatalf("deadline: %v", err)
+	}
+	if _, raw, err := conn.ReadMessage(); err != nil {
+		t.Fatalf("client read: %v", err)
+	} else if strings.Contains(string(raw), "rpc-v1") {
+		t.Fatalf("ordinary ack relayed rpc-v1: %s", raw)
+	}
+
+	rig.mu.Lock()
+	up := rig.upConn
+	rig.mu.Unlock()
+	if up == nil {
+		t.Fatal("upstream connection missing")
+	}
+	gone, _ := json.Marshal(wsFrame{
+		Type: "daemon:heartbeat_ack",
+		Payload: json.RawMessage(`{"runtime_id":"rt-1","status":"ok",` +
+			`"runtime_gone":true,"server_capabilities":["rpc-v1"]}`),
+	})
+	rig.upWriteMu.Lock()
+	err := up.WriteMessage(websocket.TextMessage, gone)
+	rig.upWriteMu.Unlock()
+	if err != nil {
+		t.Fatalf("upstream write: %v", err)
+	}
+
+	if err := conn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatalf("deadline: %v", err)
+	}
+	for {
+		_, raw, err := conn.ReadMessage()
+		if err != nil {
+			t.Fatalf("client read: %v", err)
+		}
+		var frame wsFrame
+		if json.Unmarshal(raw, &frame) != nil || frame.Type != "daemon:heartbeat_ack" {
+			continue
+		}
+		if !strings.Contains(string(frame.Payload), "runtime_gone") {
+			continue
+		}
+		if strings.Contains(string(frame.Payload), "rpc-v1") {
+			t.Fatalf("runtime_gone ack relayed rpc-v1: %s", frame.Payload)
+		}
+		return
+	}
+}
