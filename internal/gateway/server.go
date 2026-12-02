@@ -657,7 +657,7 @@ func (s *Server) observe(cred daemonauth.Credential, workspaceID string, r *http
 		case "start":
 			switch {
 			case code >= 200 && code < 300:
-				s.disp.OnStart(taskID)
+				s.disp.OnStart(taskID, daemonID)
 			case code == http.StatusConflict || code == http.StatusNotFound:
 				s.disp.OnStartRejected(taskID)
 			}

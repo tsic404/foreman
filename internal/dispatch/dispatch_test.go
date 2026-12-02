@@ -236,7 +236,7 @@ func TestDroppedStartedTaskIsFailedUpstream(t *testing.T) {
 	if d, _ := r.disp.Deliver(ctx, "ws", "a", []string{"rt-1"}, 1); !d.Delivered {
 		t.Fatal("a must receive t1")
 	}
-	r.disp.OnStart("t1")
+	r.disp.OnStart("t1", "a")
 	r.reg.SetDaemonOffline("a")
 	r.disp.DaemonOffline(ctx, "a")
 

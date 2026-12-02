@@ -378,10 +378,12 @@ func (d *Dispatcher) OnWaitLocalDir(taskID string) {
 
 // OnStart records an observed start report, moving the task out of the
 // assign-timeout window.
-func (d *Dispatcher) OnStart(taskID string) {
-	if _, ok := d.reg.MarkStarted(taskID, d.now()); ok {
-		d.log.Info("task.started", "task_id", taskID)
+func (d *Dispatcher) OnStart(taskID, daemonID string) {
+	entry, ok := d.reg.MarkStarted(taskID, daemonID, d.now())
+	if !ok {
+		return
 	}
+	d.log.Info("task.started", "task_id", taskID, "daemon_id", entry.DaemonID)
 }
 
 // OnTerminal records an observed terminal report and releases the daemon slot.

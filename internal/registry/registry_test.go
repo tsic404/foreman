@@ -36,7 +36,7 @@ func TestClaimAssignTerminalReleasesDaemon(t *testing.T) {
 	if idle := reg.DaemonsWithFreeSlots("ws"); len(idle) != 0 {
 		t.Fatalf("free-slot daemons = %v, want none", idle)
 	}
-	reg.MarkStarted("t1", *now)
+	reg.MarkStarted("t1", "a", *now)
 	if e, _ := reg.Get("t1"); e.State != StateRunning {
 		t.Fatalf("state = %s, want running", e.State)
 	}
@@ -54,6 +54,44 @@ func TestClaimAssignTerminalReleasesDaemon(t *testing.T) {
 	}
 	if _, ok := reg.SettledInWorkspace("ws", "t1"); !ok {
 		t.Fatal("SettledInWorkspace must answer inside retention")
+	}
+}
+
+// A start report that arrives after the assign timeout released the task must
+// bind the run again. Leaving DaemonID empty made a running row no daemon
+// owned: no lease renewal, no release, never delivered again.
+func TestLateStartRebindsTheRunToTheDaemonThatReportedIt(t *testing.T) {
+	reg := New()
+	now := time.Now()
+	reg.PutDaemon(Daemon{ID: "a", WorkspaceID: "ws", Runtimes: []string{"rt-1"}, Online: true})
+	reg.PutDaemon(Daemon{ID: "b", WorkspaceID: "ws", Runtimes: []string{"rt-1"}, Online: true})
+	if err := reg.PutClaim(TaskEntry{TaskID: "t1", WorkspaceID: "ws", RuntimeID: "rt-1"}); err != nil {
+		t.Fatalf("PutClaim: %v", err)
+	}
+	if _, ok := reg.Assign("t1", "a", now); !ok {
+		t.Fatal("Assign failed")
+	}
+	if !reg.ReleaseUnstarted("t1", now) {
+		t.Fatal("ReleaseUnstarted failed")
+	}
+
+	e, ok := reg.MarkStarted("t1", "a", now)
+	if !ok {
+		t.Fatal("MarkStarted must accept the late report")
+	}
+	if e.DaemonID != "a" || e.State != StateRunning {
+		t.Fatalf("entry = %+v, want running on a", e)
+	}
+	if free := reg.FreeSlots("a"); free != 0 {
+		t.Fatalf("FreeSlots(a) = %d, the rebound run must consume the only slot", free)
+	}
+
+	// A start from the daemon that no longer holds the task must not steal it.
+	if _, ok := reg.MarkStarted("t1", "b", now); ok {
+		t.Fatal("a late start from another daemon must not take the row")
+	}
+	if e, _ := reg.Get("t1"); e.DaemonID != "a" {
+		t.Fatalf("owner = %q, want a", e.DaemonID)
 	}
 }
 
@@ -116,7 +154,7 @@ func TestOfflineTasksReququesUnstartedDropsRunning(t *testing.T) {
 			t.Fatalf("Assign %s failed", id)
 		}
 	}
-	reg.MarkStarted("t-running", *now)
+	reg.MarkStarted("t-running", "a", *now)
 
 	requeued, dropped := reg.OfflineTasks("a")
 	if len(requeued) != 1 || requeued[0] != "t-assigned" {

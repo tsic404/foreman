@@ -821,12 +821,25 @@ func (r *Registry) MarkWaitingLocalDir(taskID string) bool {
 }
 
 // MarkStarted records an observed start report.
-func (r *Registry) MarkStarted(taskID string, at time.Time) (TaskEntry, bool) {
+func (r *Registry) MarkStarted(taskID, daemonID string, at time.Time) (TaskEntry, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	e, ok := r.tasks[taskID]
 	if !ok || e.IsTerminal() {
 		return TaskEntry{}, false
+	}
+	if e.DaemonID != "" && daemonID != "" && e.DaemonID != daemonID {
+		// Another daemon holds the task now: a late start from the daemon that
+		// lost it must not steal the row.
+		return TaskEntry{}, false
+	}
+	if e.DaemonID == "" && daemonID != "" {
+		// The assignment timed out and the task returned to the queue before
+		// the start report arrived. The run is real, so bind it again instead
+		// of leaving a running row no daemon owns — that row is never leased,
+		// never released and never delivered again.
+		e.DaemonID = daemonID
+		e.AssignedAt = at
 	}
 	e.State = StateRunning
 	if e.StartedAt.IsZero() {
