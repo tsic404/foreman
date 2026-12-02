@@ -18,15 +18,16 @@ import (
 
 // wsRig wires a Foreman server to a scripted upstream websocket.
 type wsRig struct {
-	server   *httptest.Server
-	upstream *httptest.Server
-	mu       sync.Mutex
-	headers  http.Header
-	query    string
-	frames   []wsFrame
-	upConn   *websocket.Conn
-	beats    int
-	disp     *dispatch.Dispatcher
+	server    *httptest.Server
+	upstream  *httptest.Server
+	mu        sync.Mutex
+	headers   http.Header
+	query     string
+	frames    []wsFrame
+	upConn    *websocket.Conn
+	beats     int
+	disp      *dispatch.Dispatcher
+	upWriteMu sync.Mutex
 }
 
 func newWSRig(t *testing.T) *wsRig {
@@ -69,7 +70,9 @@ func newWSRig(t *testing.T) *wsRig {
 					`"pending_local_skills":{"id":"sk-1"}}`
 			}
 			ack, _ := json.Marshal(wsFrame{Type: "daemon:heartbeat_ack", Payload: json.RawMessage(payload)})
+			rig.upWriteMu.Lock()
 			_ = conn.WriteMessage(websocket.TextMessage, ack)
+			rig.upWriteMu.Unlock()
 		}
 	}))
 	t.Cleanup(rig.upstream.Close)
@@ -178,7 +181,10 @@ func TestDaemonWebSocketRelaysFramesAndStripsWSCapabilities(t *testing.T) {
 	if up == nil {
 		t.Fatal("upstream connection missing")
 	}
-	if err := up.WriteMessage(websocket.TextMessage, rawPush); err != nil {
+	rig.upWriteMu.Lock()
+	err := up.WriteMessage(websocket.TextMessage, rawPush)
+	rig.upWriteMu.Unlock()
+	if err != nil {
 		t.Fatalf("upstream write: %v", err)
 	}
 	if err := conn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
