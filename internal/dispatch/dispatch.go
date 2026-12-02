@@ -514,6 +514,11 @@ func (d *Dispatcher) failDropped(ctx context.Context, dropped []string) {
 				"workspace_id", entry.WorkspaceID, "err", err)
 			continue
 		}
+		// The task reached a terminal state even though no daemon reported it;
+		// without this the "success rate source" counter never sees a task
+		// killed by a daemon that went silent.
+		d.metrics.TaskTerminal(string(registry.ResultFailed))
+		d.metrics.InflightJobs(d.reg.Inflight())
 		d.log.Info("task.failed_upstream", "task_id", taskID,
 			"workspace_id", entry.WorkspaceID, "reason", "daemon went silent")
 	}
