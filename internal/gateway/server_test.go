@@ -717,6 +717,27 @@ func TestRecoverOrphansCountsReleasesAndIsIdempotent(t *testing.T) {
 // The register body carries the daemon identity Foreman rewrites. A body past
 // the inspection window cannot be rewritten, so it must be refused rather than
 // forwarded with the caller's own daemon_id.
+// A task-addressed report filed under a workspace the credential cannot serve
+// must not reach the task: the path is checked before the report moves state.
+func TestReportFromAnUnauthorisedWorkspaceIsRefused(t *testing.T) {
+	g := newGatewayRig(t)
+	if err := g.reg.PutClaim(registry.TaskEntry{
+		TaskID: "t-1", WorkspaceID: "ws-2", AgentID: "a-1", RuntimeID: "rt-2",
+	}); err != nil {
+		t.Fatalf("PutClaim: %v", err)
+	}
+	// worker-a is bound to ws-1 only; the task lives in ws-2.
+	rec := g.do(t, http.MethodPost, "/api/daemon/tasks/t-1/start", "daemon-token",
+		http.Header{"Content-Type": {"application/json"}}, `{}`)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403", rec.Code)
+	}
+	e, _ := g.reg.Get("t-1")
+	if e.State != registry.StatePending || e.DaemonID != "" {
+		t.Fatalf("entry = %+v, the refused report must not move it", e)
+	}
+}
+
 // A heartbeat naming a runtime another workspace owns must answer 404, the
 // only shape the pinned daemon re-registers from; 403 leaves it beating a row
 // it can never reclaim.
