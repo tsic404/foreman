@@ -349,6 +349,11 @@ func (b *wsBridge) forward(workspaceID string, frame wsFrame, kind int, raw []by
 			}
 		}
 		b.writeMu.Lock()
+		// Bound the write: a dead upstream blocks WriteMessage for the whole TCP
+		// retransmit window, and that stalls this pump, which is also the only
+		// reader of the daemon connection — the daemon's own writes then time
+		// out and it drops the connection.
+		_ = conn.SetWriteDeadline(time.Now().Add(nudgeWriteTimeout))
 		err := conn.WriteMessage(kind, raw)
 		b.writeMu.Unlock()
 		if err == nil {
@@ -519,9 +524,12 @@ func (b *wsBridge) pumpUpstream(workspaceID string, conn *websocket.Conn, cred d
 			}
 		}
 		b.writeMu.Lock()
+		_ = b.client.SetWriteDeadline(time.Now().Add(nudgeWriteTimeout))
 		err = b.client.WriteMessage(kind, raw)
 		b.writeMu.Unlock()
 		if err != nil {
+			b.s.log.Info("daemon websocket client write failed",
+				"daemon_id", cred.DaemonID, "workspace_id", workspaceID, "err", err)
 			return
 		}
 	}
