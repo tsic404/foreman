@@ -44,6 +44,10 @@ const nudgeWriteTimeout = 2 * time.Second
 // upstream is down.
 const dialRetryInterval = 5 * time.Second
 
+// bridgePingInterval is well inside the daemon's 60s read deadline and the
+// upstream hub's ping period, so either side sees traffic on a quiet link.
+const bridgePingInterval = 20 * time.Second
+
 var wsUpgrader = websocket.Upgrader{
 	ReadBufferSize:  32 << 10,
 	WriteBufferSize: 32 << 10,
@@ -249,8 +253,51 @@ func (b *wsBridge) run(cred daemonauth.Credential) {
 		go b.pumpUpstream(workspaceID, conn, cred, stop)
 	}
 	go b.pumpClient(cred, stop)
+	go b.keepalive(done)
 	<-done
 	b.close()
+}
+
+// keepalive pings both legs. The daemon's read deadline is extended by any
+// frame including a ping, and it is what the official server's ping ticker
+// provides: without it a quiet upstream makes every daemon drop the connection
+// at the same 60s boundary. The upstream ping doubles as a liveness probe, so a
+// socket the proxy dropped silently is replaced within one interval instead of
+// starving the daemons of answers.
+func (b *wsBridge) keepalive(done <-chan struct{}) {
+	ticker := time.NewTicker(bridgePingInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-done:
+			return
+		case <-ticker.C:
+			b.writeMu.Lock()
+			err := b.client.WriteControl(websocket.PingMessage, nil, time.Now().Add(nudgeWriteTimeout))
+			b.writeMu.Unlock()
+			if err != nil {
+				b.s.log.Info("daemon websocket client ping failed", "err", err)
+				return
+			}
+			b.upstreamMu.Lock()
+			conns := make(map[string]*websocket.Conn, len(b.upstreams))
+			for workspaceID, conn := range b.upstreams {
+				conns[workspaceID] = conn
+			}
+			b.upstreamMu.Unlock()
+			for workspaceID, conn := range conns {
+				b.writeMu.Lock()
+				err := conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(nudgeWriteTimeout))
+				b.writeMu.Unlock()
+				if err == nil {
+					continue
+				}
+				b.s.log.Info("daemon websocket upstream ping failed",
+					"workspace_id", workspaceID, "err", err)
+				b.dropUpstream(workspaceID, conn)
+			}
+		}
+	}
 }
 
 func (b *wsBridge) pumpClient(cred daemonauth.Credential, stop func()) {
