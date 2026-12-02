@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	mathrand "math/rand/v2"
+	"strconv"
 	"time"
 
 	"github.com/tsic404/foreman/internal/dispatch"
@@ -26,13 +27,22 @@ type ClaimLoop struct {
 	Identity    Identity
 	Upstream    *Upstream
 	Claimer     *dispatch.Dispatcher
-	cfg         Config
+	// Metrics records every failed claim cycle by status code (or "transport");
+	// nil disables the series.
+	Metrics ClaimErrorRecorder
+	cfg     Config
 
 	log          *slog.Logger
 	backoff      *backoff
 	lastRenew    time.Time
 	lastIdleNote time.Time
 	idleRounds   int
+}
+
+// ClaimErrorRecorder receives a failed claim cycle's reason: an HTTP status
+// code or "transport".
+type ClaimErrorRecorder interface {
+	ClaimError(reason string)
 }
 
 // NewClaimLoop builds one workspace's claim loop.
@@ -48,6 +58,21 @@ func NewClaimLoop(cfg Config, workspaceID string, identity Identity, upstream *U
 	}
 }
 
+// recordClaimError reports the cycle's status to the metric set. The help text
+// promises a status code or "transport"; without this the series stayed zero
+// while the loop failed every few seconds.
+func (l *ClaimLoop) recordClaimError(err error) {
+	if l.Metrics == nil {
+		return
+	}
+	var status *StatusError
+	if errors.As(err, &status) {
+		l.Metrics.ClaimError(strconv.Itoa(status.Code))
+		return
+	}
+	l.Metrics.ClaimError("transport")
+}
+
 // Run polls until ctx ends.
 func (l *ClaimLoop) Run(ctx context.Context) error {
 	for {
@@ -60,6 +85,7 @@ func (l *ClaimLoop) Run(ctx context.Context) error {
 				if ctx.Err() != nil {
 					return nil
 				}
+				l.recordClaimError(err)
 				wait := l.backoff.next()
 				l.log.Error("claim failed", "err", err, "retry_in", wait)
 				if !sleepOrDone(ctx, wait) {

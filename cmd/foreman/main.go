@@ -119,6 +119,7 @@ func run() error {
 	// daemon identity.
 	for _, workspaceID := range workspaceIDs {
 		loop := gateway.NewClaimLoop(gwCfg, workspaceID, identities[workspaceID], upstream, disp)
+		loop.Metrics = metrics
 		name := fmt.Sprintf("claim-%s", workspaceID)
 		supervisor.Run(ctx, name, loop.Run)
 	}
