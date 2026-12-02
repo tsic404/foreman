@@ -364,8 +364,16 @@ handshake, so the server never moves a claim into a frame Foreman does not
 interpret; claims and reports stay on the HTTP paths described above. Two frame
 types are held back rather than relayed: `daemon:register` (its payload carries
 `daemon_id`/`device_name`, which the HTTP path rewrites) and
-`daemon:rpc_request`/`daemon:rpc_response`. Heartbeat fan-out over the websocket
-is the next step; until then the flag stays off in the deployment.
+`daemon:rpc_request`/`daemon:rpc_response`.
+
+A `daemon:heartbeat_ack` frame goes through the same three fan-outs as the HTTP
+answer (model list, local-skill inventory, CLI update replay): the daemon that
+popped the server's pending work keeps it, every other backer of the row gets it
+on its next answer. The frame's payload is the same `DaemonHeartbeatAckPayload`,
+so the HTTP code path is reused verbatim; an ack without `runtime_id` is matched
+to the oldest heartbeat in flight on that socket. A `runtime_gone` ack is
+relayed untouched. Register rewriting is the remaining step before the flag can
+be enabled in the deployment.
 
 ### Sharing one upstream runtime row
 

@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -63,6 +64,11 @@ type wsBridge struct {
 	upstreams map[string]*websocket.Conn
 	writeMu   sync.Mutex
 	closeOnce sync.Once
+
+	// A heartbeat's ack may omit runtime_id; remember the requests in flight
+	// per upstream socket so the ack still resolves to the right runtime.
+	pendingMu sync.Mutex
+	pending   map[*websocket.Conn][]string
 }
 
 func (s *Server) handleDaemonWS(w http.ResponseWriter, r *http.Request, cred daemonauth.Credential) {
@@ -113,7 +119,7 @@ func (s *Server) handleDaemonWS(w http.ResponseWriter, r *http.Request, cred dae
 		return
 	}
 
-	bridge := &wsBridge{s: s, client: client, upstreams: upstreams}
+	bridge := &wsBridge{s: s, client: client, upstreams: upstreams, pending: make(map[*websocket.Conn][]string)}
 	bridge.run(cred)
 }
 
@@ -199,8 +205,8 @@ func (b *wsBridge) run(cred daemonauth.Credential) {
 	done := make(chan struct{})
 	var stopOnce sync.Once
 	stop := func() { stopOnce.Do(func() { close(done) }) }
-	for _, conn := range b.upstreams {
-		go b.pumpUpstream(conn, stop)
+	for workspaceID, conn := range b.upstreams {
+		go b.pumpUpstream(workspaceID, conn, cred, stop)
 	}
 	go b.pumpClient(cred, stop)
 	<-done
@@ -236,6 +242,11 @@ func (b *wsBridge) pumpClient(cred daemonauth.Credential, stop func()) {
 		if conn == nil {
 			continue
 		}
+		if frame.Type == "daemon:heartbeat" {
+			if runtimeID := frameRuntimeID(frame.Payload); runtimeID != "" {
+				b.pushPending(conn, runtimeID)
+			}
+		}
 		b.writeMu.Lock()
 		err = conn.WriteMessage(kind, raw)
 		b.writeMu.Unlock()
@@ -245,7 +256,7 @@ func (b *wsBridge) pumpClient(cred daemonauth.Credential, stop func()) {
 	}
 }
 
-func (b *wsBridge) pumpUpstream(conn *websocket.Conn, stop func()) {
+func (b *wsBridge) pumpUpstream(workspaceID string, conn *websocket.Conn, cred daemonauth.Credential, stop func()) {
 	defer stop()
 	for {
 		kind, raw, err := conn.ReadMessage()
@@ -256,6 +267,14 @@ func (b *wsBridge) pumpUpstream(conn *websocket.Conn, stop func()) {
 		if json.Unmarshal(raw, &frame) == nil {
 			if frame.Type == "daemon:rpc_request" || frame.Type == "daemon:rpc_response" {
 				continue
+			}
+			if frame.Type == "daemon:heartbeat_ack" {
+				if payload, changed := b.rewriteHeartbeatAck(cred, workspaceID, conn, frame.Payload); changed {
+					frame.Payload = payload
+					if encoded, err := json.Marshal(frame); err == nil {
+						raw = encoded
+					}
+				}
 			}
 		}
 		b.writeMu.Lock()
@@ -287,6 +306,64 @@ func (b *wsBridge) frameWorkspace(frame wsFrame) (string, bool) {
 		return "", false
 	}
 	return b.s.reg.RuntimeWorkspace(probe.RuntimeID)
+}
+
+// rewriteHeartbeatAck folds the three shared-runtime fan-outs into a websocket
+// heartbeat answer, exactly as the HTTP path does: the server's pending work is
+// recorded for the row and every other backer receives it on its next answer.
+func (b *wsBridge) rewriteHeartbeatAck(cred daemonauth.Credential, workspaceID string, conn *websocket.Conn, payload json.RawMessage) (json.RawMessage, bool) {
+	if len(payload) == 0 {
+		return nil, false
+	}
+	var probe struct {
+		RuntimeID   string `json:"runtime_id"`
+		RuntimeGone bool   `json:"runtime_gone"`
+		Status      string `json:"status"`
+	}
+	if json.Unmarshal(payload, &probe) != nil {
+		return nil, false
+	}
+	runtimeID := probe.RuntimeID
+	if runtimeID == "" {
+		runtimeID = b.popPending(conn)
+	}
+	if runtimeID == "" || probe.RuntimeGone || probe.Status == "runtime_gone" {
+		return nil, false
+	}
+	request := mustJSON(map[string]string{"runtime_id": runtimeID})
+	out := b.s.heartbeatAnswer(cred, workspaceID, request, payload)
+	if bytes.Equal(out, payload) {
+		return nil, false
+	}
+	return out, true
+}
+
+func frameRuntimeID(payload json.RawMessage) string {
+	var probe struct {
+		RuntimeID string `json:"runtime_id"`
+	}
+	if json.Unmarshal(payload, &probe) != nil {
+		return ""
+	}
+	return probe.RuntimeID
+}
+
+func (b *wsBridge) pushPending(conn *websocket.Conn, runtimeID string) {
+	b.pendingMu.Lock()
+	defer b.pendingMu.Unlock()
+	b.pending[conn] = append(b.pending[conn], runtimeID)
+}
+
+func (b *wsBridge) popPending(conn *websocket.Conn) string {
+	b.pendingMu.Lock()
+	defer b.pendingMu.Unlock()
+	queue := b.pending[conn]
+	if len(queue) == 0 {
+		return ""
+	}
+	head := queue[0]
+	b.pending[conn] = queue[1:]
+	return head
 }
 
 func (b *wsBridge) close() {

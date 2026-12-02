@@ -24,6 +24,7 @@ type wsRig struct {
 	query    string
 	frames   []wsFrame
 	upConn   *websocket.Conn
+	beats    int
 }
 
 func newWSRig(t *testing.T) *wsRig {
@@ -51,7 +52,22 @@ func newWSRig(t *testing.T) *wsRig {
 			_ = json.Unmarshal(raw, &frame)
 			rig.mu.Lock()
 			rig.frames = append(rig.frames, frame)
+			rig.beats++
+			first := rig.beats == 1
 			rig.mu.Unlock()
+			if frame.Type != "daemon:heartbeat" {
+				continue
+			}
+			// The server pops pending work on the first heartbeat only.
+			payload := `{"runtime_id":"rt-1","status":"ok"}`
+			if first {
+				payload = `{"runtime_id":"rt-1","status":"ok",` +
+					`"pending_update":{"version":"9.9.9"},` +
+					`"pending_model_list":{"id":"m-1"},` +
+					`"pending_local_skills":{"id":"sk-1"}}`
+			}
+			ack, _ := json.Marshal(wsFrame{Type: "daemon:heartbeat_ack", Payload: json.RawMessage(payload)})
+			_ = conn.WriteMessage(websocket.TextMessage, ack)
 		}
 	}))
 	t.Cleanup(rig.upstream.Close)
@@ -59,9 +75,9 @@ func newWSRig(t *testing.T) *wsRig {
 	creds, err := daemonauth.Load(func(key string) string {
 		switch key {
 		case daemonauth.EnvDaemonTokens:
-			return "worker-a=daemon-token"
+			return "worker-a=daemon-token,worker-b=daemon-token-b"
 		case daemonauth.EnvDaemonTokenWorkspaces:
-			return "worker-a=ws-1"
+			return "worker-a=ws-1,worker-b=ws-1"
 		default:
 			return ""
 		}
@@ -71,6 +87,7 @@ func newWSRig(t *testing.T) *wsRig {
 	}
 	reg := registry.New()
 	reg.PutDaemon(registry.Daemon{ID: "worker-a@ws-1", WorkspaceID: "ws-1", Runtimes: []string{"rt-1"}, Online: true})
+	reg.PutDaemon(registry.Daemon{ID: "worker-b@ws-1", WorkspaceID: "ws-1", Runtimes: []string{"rt-1"}, Online: true})
 	disp := dispatch.New(dispatch.Config{}, reg, nopLease{}, nil)
 	server := New(Options{
 		Credentials: creds,
@@ -89,9 +106,14 @@ func newWSRig(t *testing.T) *wsRig {
 
 func (r *wsRig) dial(t *testing.T) *websocket.Conn {
 	t.Helper()
+	return r.dialAs(t, "daemon-token")
+}
+
+func (r *wsRig) dialAs(t *testing.T, token string) *websocket.Conn {
+	t.Helper()
 	url := "ws" + strings.TrimPrefix(r.server.URL, "http") + "/api/daemon/ws?runtime_ids=rt-1"
 	header := http.Header{}
-	header.Set("Authorization", "Bearer daemon-token")
+	header.Set("Authorization", "Bearer "+token)
 	header.Set("X-Client-Capabilities", "claim-poll-hints-v1,rpc-v1,skill-bundles-v1")
 	header.Set("X-Client-Version", "9.9.9")
 	conn, _, err := websocket.DefaultDialer.Dial(url, header)
@@ -158,13 +180,17 @@ func TestDaemonWebSocketRelaysFramesAndStripsWSCapabilities(t *testing.T) {
 	if err := conn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
 		t.Fatalf("deadline: %v", err)
 	}
-	_, got, err := conn.ReadMessage()
-	if err != nil {
-		t.Fatalf("client read: %v", err)
-	}
-	var frame wsFrame
-	if json.Unmarshal(got, &frame) != nil || frame.Type != "daemon:task_available" {
-		t.Fatalf("client frame = %s", got)
+	// The scripted upstream also answers the heartbeat; skip those frames and
+	// wait for the push.
+	for {
+		_, got, err := conn.ReadMessage()
+		if err != nil {
+			t.Fatalf("client read: %v", err)
+		}
+		var frame wsFrame
+		if json.Unmarshal(got, &frame) == nil && frame.Type == "daemon:task_available" {
+			return
+		}
 	}
 }
 
@@ -236,5 +262,46 @@ func TestDaemonWebSocketIsRefusedWhenDisabled(t *testing.T) {
 		t.Fatal("dial must be refused while the flag is off")
 	} else if resp == nil || resp.StatusCode != http.StatusNotFound {
 		t.Fatalf("status = %v, want 404", resp)
+	}
+}
+
+// A websocket heartbeat answer goes through the same three fan-outs as the HTTP
+// one: the daemon that popped the server's request keeps it, and every other
+// backer of the row receives it on its next answer.
+func TestDaemonWebSocketHeartbeatReusesTheFanOuts(t *testing.T) {
+	rig := newWSRig(t)
+	a := rig.dialAs(t, "daemon-token")
+	writeBeat := func(conn *websocket.Conn) wsFrame {
+		raw, _ := json.Marshal(wsFrame{Type: "daemon:heartbeat", Payload: json.RawMessage(`{"runtime_id":"rt-1"}`)})
+		if err := conn.WriteMessage(websocket.TextMessage, raw); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+		if err := conn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+			t.Fatalf("deadline: %v", err)
+		}
+		_, got, err := conn.ReadMessage()
+		if err != nil {
+			t.Fatalf("read: %v", err)
+		}
+		var frame wsFrame
+		if json.Unmarshal(got, &frame) != nil || frame.Type != "daemon:heartbeat_ack" {
+			t.Fatalf("ack = %s", got)
+		}
+		return frame
+	}
+
+	first := writeBeat(a)
+	for _, want := range []string{"pending_update", "pending_model_list", "pending_local_skills", "9.9.9", "m-1", "sk-1"} {
+		if !strings.Contains(string(first.Payload), want) {
+			t.Fatalf("first ack = %s, missing %s", first.Payload, want)
+		}
+	}
+
+	b := rig.dialAs(t, "daemon-token-b")
+	second := writeBeat(b)
+	for _, want := range []string{"pending_update", "pending_model_list", "pending_local_skills", "9.9.9", "m-1", "sk-1"} {
+		if !strings.Contains(string(second.Payload), want) {
+			t.Fatalf("second ack = %s, missing the replayed %s", second.Payload, want)
+		}
 	}
 }
