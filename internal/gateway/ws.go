@@ -59,9 +59,16 @@ type wsFrame struct {
 
 // wsBridge relays one daemon connection to its per-workspace upstream sockets.
 type wsBridge struct {
-	s         *Server
-	client    *websocket.Conn
-	upstreams map[string]*websocket.Conn
+	s      *Server
+	client *websocket.Conn
+
+	// upstreamMu guards upstreams: the client pump dials a workspace's socket
+	// after the handshake when a frame names a runtime the registry had not
+	// mapped to a workspace yet, instead of dropping the frame silently.
+	upstreamMu sync.Mutex
+	upstreams  map[string]*websocket.Conn
+	dialWS     func(workspaceID string, runtimeIDs []string) (*websocket.Conn, error)
+
 	writeMu   sync.Mutex
 	closeOnce sync.Once
 
@@ -96,7 +103,7 @@ func (s *Server) handleDaemonWS(w http.ResponseWriter, r *http.Request, cred dae
 	// error, not a dropped daemon connection.
 	upstreams := make(map[string]*websocket.Conn, len(byWorkspace))
 	for workspaceID, runtimeIDs := range byWorkspace {
-		conn, err := s.dialDaemonWS(r, workspaceID, runtimeIDs)
+		conn, err := s.dialDaemonWS(workspaceID, runtimeIDs, r.Header)
 		if err != nil {
 			for _, c := range upstreams {
 				_ = c.Close()
@@ -119,13 +126,21 @@ func (s *Server) handleDaemonWS(w http.ResponseWriter, r *http.Request, cred dae
 		return
 	}
 
-	bridge := &wsBridge{s: s, client: client, upstreams: upstreams, pending: make(map[*websocket.Conn][]string)}
+	bridge := &wsBridge{
+		s:         s,
+		client:    client,
+		upstreams: upstreams,
+		dialWS: func(workspaceID string, runtimeIDs []string) (*websocket.Conn, error) {
+			return s.dialDaemonWS(workspaceID, runtimeIDs, r.Header)
+		},
+		pending: make(map[*websocket.Conn][]string),
+	}
 	bridge.run(cred)
 }
 
 // dialDaemonWS opens one workspace's upstream socket under that workspace's
 // Foreman identity.
-func (s *Server) dialDaemonWS(r *http.Request, workspaceID string, runtimeIDs []string) (*websocket.Conn, error) {
+func (s *Server) dialDaemonWS(workspaceID string, runtimeIDs []string, clientHeader http.Header) (*websocket.Conn, error) {
 	identity, ok := s.identities[workspaceID]
 	if !ok {
 		return nil, fmt.Errorf("workspace %s is not served", workspaceID)
@@ -145,13 +160,13 @@ func (s *Server) dialDaemonWS(r *http.Request, workspaceID string, runtimeIDs []
 	header := http.Header{}
 	header.Set("Authorization", "Bearer "+identity.Token)
 	header.Set("X-Daemon-Id", identity.DaemonID)
-	if v := r.Header.Get("X-Client-Version"); v != "" {
+	if v := clientHeader.Get("X-Client-Version"); v != "" {
 		header.Set("X-Client-Version", v)
 	}
-	if v := r.Header.Get("X-Client-OS"); v != "" {
+	if v := clientHeader.Get("X-Client-OS"); v != "" {
 		header.Set("X-Client-OS", v)
 	}
-	if caps := wsUpstreamCapabilities(r.Header.Get("X-Client-Capabilities")); caps != "" {
+	if caps := wsUpstreamCapabilities(clientHeader.Get("X-Client-Capabilities")); caps != "" {
 		header.Set("X-Client-Capabilities", caps)
 	}
 
@@ -205,7 +220,13 @@ func (b *wsBridge) run(cred daemonauth.Credential) {
 	done := make(chan struct{})
 	var stopOnce sync.Once
 	stop := func() { stopOnce.Do(func() { close(done) }) }
+	b.upstreamMu.Lock()
+	initial := make(map[string]*websocket.Conn, len(b.upstreams))
 	for workspaceID, conn := range b.upstreams {
+		initial[workspaceID] = conn
+	}
+	b.upstreamMu.Unlock()
+	for workspaceID, conn := range initial {
 		go b.pumpUpstream(workspaceID, conn, cred, stop)
 	}
 	go b.pumpClient(cred, stop)
@@ -238,8 +259,10 @@ func (b *wsBridge) pumpClient(cred daemonauth.Credential, stop func()) {
 			b.s.log.Debug("daemon websocket frame unrouted", "daemon_id", cred.DaemonID, "type", frame.Type)
 			continue
 		}
-		conn := b.upstreams[workspaceID]
+		conn := b.upstream(workspaceID, frame, cred, stop)
 		if conn == nil {
+			b.s.log.Debug("daemon websocket frame dropped: no upstream",
+				"daemon_id", cred.DaemonID, "type", frame.Type, "workspace_id", workspaceID)
 			continue
 		}
 		if frame.Type == "daemon:heartbeat" {
@@ -254,6 +277,41 @@ func (b *wsBridge) pumpClient(cred daemonauth.Credential, stop func()) {
 			return
 		}
 	}
+}
+
+// upstream returns the workspace's socket, dialing it when the handshake
+// did not open one. A daemon may name a runtime Foreman mapped to a workspace
+// after the connection started; dropping those frames would leave that
+// runtime's heartbeat unanswered and push it back onto HTTP.
+func (b *wsBridge) upstream(workspaceID string, frame wsFrame, cred daemonauth.Credential, stop func()) *websocket.Conn {
+	b.upstreamMu.Lock()
+	conn := b.upstreams[workspaceID]
+	b.upstreamMu.Unlock()
+	if conn != nil || b.dialWS == nil {
+		return conn
+	}
+	runtimeID := frameRuntimeID(frame.Payload)
+	if runtimeID == "" {
+		return nil
+	}
+	dialed, err := b.dialWS(workspaceID, []string{runtimeID})
+	if err != nil {
+		b.s.log.Debug("daemon websocket upstream unavailable",
+			"daemon_id", cred.DaemonID, "workspace_id", workspaceID, "err", err)
+		return nil
+	}
+	b.upstreamMu.Lock()
+	existing := b.upstreams[workspaceID]
+	if existing == nil {
+		b.upstreams[workspaceID] = dialed
+	}
+	b.upstreamMu.Unlock()
+	if existing != nil {
+		_ = dialed.Close()
+		return existing
+	}
+	go b.pumpUpstream(workspaceID, dialed, cred, stop)
+	return dialed
 }
 
 func (b *wsBridge) pumpUpstream(workspaceID string, conn *websocket.Conn, cred daemonauth.Credential, stop func()) {
@@ -331,11 +389,48 @@ func (b *wsBridge) rewriteHeartbeatAck(cred daemonauth.Credential, workspaceID s
 		return nil, false
 	}
 	request := mustJSON(map[string]string{"runtime_id": runtimeID})
-	out := b.s.heartbeatAnswer(cred, workspaceID, request, payload)
-	if bytes.Equal(out, payload) {
+	downstream, stripped := stripServerCapabilities(payload)
+	out := b.s.heartbeatAnswer(cred, workspaceID, request, downstream)
+	if !stripped && bytes.Equal(out, downstream) {
 		return nil, false
 	}
 	return out, true
+}
+
+// stripServerCapabilities removes the values Foreman must not relay in a
+// heartbeat answer. A daemon takes an ack's rpc-v1 as permission to move claims
+// onto the socket, and this bridge holds those request frames, so every claim
+// cycle would spend its full budget waiting for an answer that never comes
+// before falling back to HTTP.
+func stripServerCapabilities(payload []byte) ([]byte, bool) {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(payload, &fields) != nil || fields == nil {
+		return payload, false
+	}
+	raw, ok := fields["server_capabilities"]
+	if !ok {
+		return payload, false
+	}
+	var caps []string
+	if json.Unmarshal(raw, &caps) != nil {
+		return payload, false
+	}
+	kept := make([]string, 0, len(caps))
+	for _, capability := range caps {
+		if wsStrippedCapabilities[capability] {
+			continue
+		}
+		kept = append(kept, capability)
+	}
+	if len(kept) == len(caps) {
+		return payload, false
+	}
+	fields["server_capabilities"] = mustJSON(kept)
+	encoded, err := json.Marshal(fields)
+	if err != nil {
+		return payload, false
+	}
+	return encoded, true
 }
 
 func frameRuntimeID(payload json.RawMessage) string {
@@ -369,8 +464,10 @@ func (b *wsBridge) popPending(conn *websocket.Conn) string {
 func (b *wsBridge) close() {
 	b.closeOnce.Do(func() {
 		_ = b.client.Close()
+		b.upstreamMu.Lock()
 		for _, conn := range b.upstreams {
 			_ = conn.Close()
 		}
+		b.upstreamMu.Unlock()
 	})
 }

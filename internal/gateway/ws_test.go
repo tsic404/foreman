@@ -59,9 +59,9 @@ func newWSRig(t *testing.T) *wsRig {
 				continue
 			}
 			// The server pops pending work on the first heartbeat only.
-			payload := `{"runtime_id":"rt-1","status":"ok"}`
+			payload := `{"runtime_id":"rt-1","status":"ok","server_capabilities":["rpc-v1"]}`
 			if first {
-				payload = `{"runtime_id":"rt-1","status":"ok",` +
+				payload = `{"runtime_id":"rt-1","status":"ok","server_capabilities":["rpc-v1"],` +
 					`"pending_update":{"version":"9.9.9"},` +
 					`"pending_model_list":{"id":"m-1"},` +
 					`"pending_local_skills":{"id":"sk-1"}}`
@@ -302,6 +302,11 @@ func TestDaemonWebSocketHeartbeatReusesTheFanOuts(t *testing.T) {
 	for _, want := range []string{"pending_update", "pending_model_list", "pending_local_skills", "9.9.9", "m-1", "sk-1"} {
 		if !strings.Contains(string(second.Payload), want) {
 			t.Fatalf("second ack = %s, missing the replayed %s", second.Payload, want)
+		}
+	}
+	for _, ack := range []wsFrame{first, second} {
+		if strings.Contains(string(ack.Payload), "rpc-v1") {
+			t.Fatalf("ack relays rpc-v1: %s", ack.Payload)
 		}
 	}
 }
