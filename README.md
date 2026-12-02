@@ -372,8 +372,15 @@ popped the server's pending work keeps it, every other backer of the row gets it
 on its next answer. The frame's payload is the same `DaemonHeartbeatAckPayload`,
 so the HTTP code path is reused verbatim; an ack without `runtime_id` is matched
 to the oldest heartbeat in flight on that socket. A `runtime_gone` ack is
-relayed untouched. `deploy/30-foreman.yaml` enables the bridge with
-`FOREMAN_DAEMON_WS=1`.
+relayed untouched. The bridge also strips `rpc-v1` from the ack: a daemon takes
+it as permission to claim over the socket, and those request frames are held.
+
+After a claim lands in the local queue the bridge nudges the socket with a
+`daemon:task_available` frame. The server emits its own wakeup when the task is
+created, which is before Foreman has claimed it, so a daemon that wakes on that
+frame alone finds an empty queue and sleeps a whole poll interval; the nudge
+closes that gap without changing the daemon protocol. `deploy/30-foreman.yaml`
+enables the bridge with `FOREMAN_DAEMON_WS=1`.
 
 ### Sharing one upstream runtime row
 

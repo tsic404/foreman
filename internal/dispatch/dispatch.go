@@ -79,6 +79,10 @@ type Dispatcher struct {
 	// polling at once could both see "no pin" and bind different tasks of the
 	// same (issue, agent) pair to themselves.
 	mu sync.Mutex
+
+	// wakeup nudges the websocket daemons serving a task's runtime once the
+	// claim has landed in the local queue. Nil when no daemon is on the socket.
+	wakeup func(runtimeID, taskID string)
 }
 
 // Option customizes a Dispatcher.
@@ -92,6 +96,13 @@ func WithLogger(l *slog.Logger) Option {
 // WithClock overrides the clock (tests).
 func WithClock(now func() time.Time) Option {
 	return func(d *Dispatcher) { d.now = now }
+}
+
+// SetWakeup installs the task nudge. It is a setter rather than an Option
+// because the notifier lives on the websocket face, which is built after the
+// dispatcher it delivers through.
+func (d *Dispatcher) SetWakeup(fn func(runtimeID, taskID string)) {
+	d.wakeup = fn
 }
 
 // New builds a dispatcher.
@@ -184,6 +195,9 @@ func (d *Dispatcher) OnClaim(_ context.Context, workspaceID string, task json.Ra
 		return err
 	}
 	d.metrics.TaskClaimed()
+	if d.wakeup != nil && head.RuntimeID != "" {
+		d.wakeup(head.RuntimeID, head.ID)
+	}
 	d.metrics.InflightJobs(d.reg.Inflight())
 	d.log.Info("task.claimed",
 		"task_id", head.ID, "workspace_id", head.WorkspaceID,

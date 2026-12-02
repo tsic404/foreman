@@ -79,6 +79,13 @@ type Server struct {
 	skillRounds       map[string]*skillRound
 	skillDone         map[string]time.Time
 	skillRoundTimeout time.Duration
+
+	// wsSinkMu guards the websocket clients that can receive a task nudge. A
+	// claim reaches the local queue after the server's own task_available has
+	// already been relayed to the daemon, so without this nudge the daemon
+	// wakes up, finds nothing here, and sleeps a whole poll interval.
+	wsSinkMu sync.Mutex
+	wsSinks  map[*wsBridge]struct{}
 }
 
 // New builds the daemon face.
@@ -119,6 +126,7 @@ func New(opts Options) *Server {
 		skillRounds:       make(map[string]*skillRound),
 		skillDone:         make(map[string]time.Time),
 		skillRoundTimeout: defaultSkillRoundTimeout,
+		wsSinks:           make(map[*wsBridge]struct{}),
 	}
 }
 

@@ -110,6 +110,9 @@ func run() error {
 		Metrics:        metrics,
 		Logger:         baseLog,
 	})
+	// A claim lands here seconds after the server's own task_available reached
+	// the daemon; the nudge tells the socket the task is now claimable.
+	disp.SetWakeup(server.NotifyTaskAvailable)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

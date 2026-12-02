@@ -68,6 +68,9 @@ type wsBridge struct {
 	upstreamMu sync.Mutex
 	upstreams  map[string]*websocket.Conn
 	dialWS     func(workspaceID string, runtimeIDs []string) (*websocket.Conn, error)
+	// runtimes is the set this connection releases task nudges for. Guarded by
+	// upstreamMu.
+	runtimes map[string]bool
 
 	writeMu   sync.Mutex
 	closeOnce sync.Once
@@ -133,8 +136,11 @@ func (s *Server) handleDaemonWS(w http.ResponseWriter, r *http.Request, cred dae
 		dialWS: func(workspaceID string, runtimeIDs []string) (*websocket.Conn, error) {
 			return s.dialDaemonWS(workspaceID, runtimeIDs, r.Header)
 		},
-		pending: make(map[*websocket.Conn][]string),
+		runtimes: servedRuntimes(byWorkspace),
+		pending:  make(map[*websocket.Conn][]string),
 	}
+	s.addWSSink(bridge)
+	defer s.removeWSSink(bridge)
 	bridge.run(cred)
 }
 
@@ -304,6 +310,7 @@ func (b *wsBridge) upstream(workspaceID string, frame wsFrame, cred daemonauth.C
 	existing := b.upstreams[workspaceID]
 	if existing == nil {
 		b.upstreams[workspaceID] = dialed
+		b.runtimes[runtimeID] = true
 	}
 	b.upstreamMu.Unlock()
 	if existing != nil {
@@ -312,6 +319,73 @@ func (b *wsBridge) upstream(workspaceID string, frame wsFrame, cred daemonauth.C
 	}
 	go b.pumpUpstream(workspaceID, dialed, cred, stop)
 	return dialed
+}
+// servedRuntimes flattens the handshake's per-workspace groups.
+func servedRuntimes(byWorkspace map[string][]string) map[string]bool {
+	out := make(map[string]bool, len(byWorkspace))
+	for _, runtimeIDs := range byWorkspace {
+		for _, runtimeID := range runtimeIDs {
+			out[runtimeID] = true
+		}
+	}
+	return out
+}
+
+// NotifyTaskAvailable nudges the websocket daemons that serve runtimeID. The
+// server's own task_available fires when the task is created, which is before
+// this Foreman has claimed it: a daemon that woke on that frame finds an empty
+// queue here and sleeps until its next poll. A nudge after the claim keeps the
+// wakeup path honest without touching the daemon's protocol.
+func (s *Server) NotifyTaskAvailable(runtimeID, taskID string) {
+	if runtimeID == "" || taskID == "" || !s.daemonWS {
+		return
+	}
+	s.wsSinkMu.Lock()
+	sinks := make([]*wsBridge, 0, len(s.wsSinks))
+	for sink := range s.wsSinks {
+		if sink.serves(runtimeID) {
+			sinks = append(sinks, sink)
+		}
+	}
+	s.wsSinkMu.Unlock()
+	if len(sinks) == 0 {
+		return
+	}
+	payload, err := json.Marshal(map[string]string{"runtime_id": runtimeID, "task_id": taskID})
+	if err != nil {
+		return
+	}
+	frame, err := json.Marshal(wsFrame{Type: "daemon:task_available", Payload: payload})
+	if err != nil {
+		return
+	}
+	for _, sink := range sinks {
+		sink.send(frame)
+	}
+}
+
+func (s *Server) addWSSink(b *wsBridge) {
+	s.wsSinkMu.Lock()
+	s.wsSinks[b] = struct{}{}
+	s.wsSinkMu.Unlock()
+}
+
+func (s *Server) removeWSSink(b *wsBridge) {
+	s.wsSinkMu.Lock()
+	delete(s.wsSinks, b)
+	s.wsSinkMu.Unlock()
+}
+
+func (b *wsBridge) serves(runtimeID string) bool {
+	b.upstreamMu.Lock()
+	defer b.upstreamMu.Unlock()
+	return b.runtimes[runtimeID]
+}
+
+func (b *wsBridge) send(frame []byte) {
+	b.writeMu.Lock()
+	defer b.writeMu.Unlock()
+	_ = b.client.WriteMessage(websocket.TextMessage, frame)
 }
 
 func (b *wsBridge) pumpUpstream(workspaceID string, conn *websocket.Conn, cred daemonauth.Credential, stop func()) {

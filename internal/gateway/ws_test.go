@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -25,6 +26,7 @@ type wsRig struct {
 	frames   []wsFrame
 	upConn   *websocket.Conn
 	beats    int
+	disp     *dispatch.Dispatcher
 }
 
 func newWSRig(t *testing.T) *wsRig {
@@ -100,6 +102,8 @@ func newWSRig(t *testing.T) *wsRig {
 		DaemonWS:   true,
 	})
 	rig.server = httptest.NewServer(server)
+	disp.SetWakeup(server.NotifyTaskAvailable)
+	rig.disp = disp
 	t.Cleanup(rig.server.Close)
 	return rig
 }
@@ -307,6 +311,35 @@ func TestDaemonWebSocketHeartbeatReusesTheFanOuts(t *testing.T) {
 	for _, ack := range []wsFrame{first, second} {
 		if strings.Contains(string(ack.Payload), "rpc-v1") {
 			t.Fatalf("ack relays rpc-v1: %s", ack.Payload)
+		}
+	}
+}
+
+// A task is nudged to the socket after the claim lands locally: the server's
+// own task_available fires before Foreman has the task, so a daemon woken by
+// that frame alone finds an empty queue and sleeps a whole poll interval.
+func TestDaemonWebSocketNudgesAClaimedTask(t *testing.T) {
+	rig := newWSRig(t)
+	conn := rig.dialAs(t, "daemon-token")
+	claimed := json.RawMessage(`{"id":"task-9","workspace_id":"ws-1","runtime_id":"rt-1",` +
+		`"agent":{"name":"worker","model":"m-1"}}`)
+	if err := rig.disp.OnClaim(context.Background(), "ws-1", claimed); err != nil {
+		t.Fatalf("OnClaim: %v", err)
+	}
+	if err := conn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatalf("deadline: %v", err)
+	}
+	_, raw, err := conn.ReadMessage()
+	if err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	var frame wsFrame
+	if json.Unmarshal(raw, &frame) != nil || frame.Type != "daemon:task_available" {
+		t.Fatalf("frame = %s", raw)
+	}
+	for _, want := range []string{`"runtime_id":"rt-1"`, `"task_id":"task-9"`} {
+		if !strings.Contains(string(frame.Payload), want) {
+			t.Fatalf("payload = %s, missing %s", frame.Payload, want)
 		}
 	}
 }
