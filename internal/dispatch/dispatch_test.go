@@ -73,6 +73,39 @@ func task(id, issue, agent, runtimeID string) json.RawMessage {
 	return raw
 }
 
+// A claimed task whose runtime no daemon serves must not sit in the queue
+// forever: after the TTL the row is dropped so the server's lease can
+// re-dispatch it, and the id stays claimable in case the runtime returns.
+func TestOrphanRuntimeTaskIsDroppedAfterTheTTL(t *testing.T) {
+	reg := registry.New()
+	reg.PutDaemon(registry.Daemon{ID: "a", WorkspaceID: "ws", Runtimes: []string{"rt-1"}, Online: true})
+	now := time.Now()
+	disp := New(Config{OrphanRuntimeTTL: time.Minute}, reg, &leaseStub{}, nil)
+	if err := reg.PutClaim(registry.TaskEntry{TaskID: "t-ghost", WorkspaceID: "ws", RuntimeID: "rt-unknown", ClaimedAt: now.Add(-2 * time.Minute)}); err != nil {
+		t.Fatalf("PutClaim: %v", err)
+	}
+	if err := disp.Reconcile(context.Background()); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	if _, ok := reg.Get("t-ghost"); ok {
+		t.Fatal("the undeliverable row must be dropped")
+	}
+	if reg.IsDone("ws", "t-ghost") {
+		t.Fatal("the dropped id must stay claimable, not settled")
+	}
+
+	// A task whose runtime a daemon still serves is untouched.
+	if err := reg.PutClaim(registry.TaskEntry{TaskID: "t-live", WorkspaceID: "ws", RuntimeID: "rt-1", ClaimedAt: now.Add(-2 * time.Minute)}); err != nil {
+		t.Fatalf("PutClaim: %v", err)
+	}
+	if err := disp.Reconcile(context.Background()); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	if _, ok := reg.Get("t-live"); !ok {
+		t.Fatal("a servable task must stay queued")
+	}
+}
+
 func TestClaimPlanCountsIdleDaemonsAndTheirRuntimes(t *testing.T) {
 	r := newRig(t, Config{})
 	r.daemon("a", "rt-1", "rt-2")

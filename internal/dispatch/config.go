@@ -16,6 +16,9 @@ const (
 	EnvHeartbeatTimeout = "FOREMAN_HEARTBEAT_TIMEOUT"
 	// EnvReconcileInterval is the convergence round's cadence.
 	EnvReconcileInterval = "FOREMAN_RECONCILE_INTERVAL"
+	// EnvOrphanRuntimeTTL bounds how long a claimed task may wait for a runtime
+	// no daemon serves before Foreman drops its row. Zero disables the sweep.
+	EnvOrphanRuntimeTTL = "FOREMAN_ORPHAN_RUNTIME_TTL"
 )
 
 const defaultReconcileInterval = 30 * time.Second
@@ -28,6 +31,10 @@ type Config struct {
 	HeartbeatTimeout time.Duration
 	// ReconcileInterval is the convergence cadence.
 	ReconcileInterval time.Duration
+	// OrphanRuntimeTTL drops a held task whose runtime no online daemon serves
+	// once it has waited this long. It returns to the server's queue by lease
+	// expiry, so the row must not be kept as settled. Zero disables it.
+	OrphanRuntimeTTL time.Duration
 }
 
 // LoadConfig reads the dispatcher's timing bounds from env. A malformed value
@@ -40,6 +47,7 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		AssignTimeout:     time.Minute,
 		HeartbeatTimeout:  time.Minute,
 		ReconcileInterval: defaultReconcileInterval,
+		OrphanRuntimeTTL:  10 * time.Minute,
 	}
 	var err error
 	if cfg.AssignTimeout, err = durationEnv(getenv, EnvAssignTimeout, cfg.AssignTimeout); err != nil {
@@ -49,6 +57,9 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		return Config{}, err
 	}
 	if cfg.ReconcileInterval, err = durationEnv(getenv, EnvReconcileInterval, cfg.ReconcileInterval); err != nil {
+		return Config{}, err
+	}
+	if cfg.OrphanRuntimeTTL, err = durationEnv(getenv, EnvOrphanRuntimeTTL, cfg.OrphanRuntimeTTL); err != nil {
 		return Config{}, err
 	}
 	if cfg.ReconcileInterval <= 0 {

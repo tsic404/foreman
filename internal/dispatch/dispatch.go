@@ -528,6 +528,21 @@ func (d *Dispatcher) Reconcile(ctx context.Context) error {
 			}
 			continue
 		}
+		if e.State == registry.StatePending && e.RuntimeID != "" &&
+			d.cfg.OrphanRuntimeTTL > 0 && now.Sub(e.ClaimedAt) > d.cfg.OrphanRuntimeTTL &&
+			len(d.reg.OnlineBackersOfRuntime(e.RuntimeID)) == 0 {
+			// A claimed task whose runtime no daemon serves can never be
+			// delivered. It holds no slot, but the row (and its payload) would
+			// sit here forever; drop it so the server's lease can re-dispatch
+			// it, and leave the id claimable in case the runtime returns.
+			if d.reg.Release(e.TaskID) {
+				d.log.Warn("task.orphaned_runtime", "task_id", e.TaskID,
+					"workspace_id", e.WorkspaceID, "runtime_id", e.RuntimeID,
+					"held_for", now.Sub(e.ClaimedAt).String())
+				d.metrics.InflightJobs(d.reg.Inflight())
+			}
+			continue
+		}
 		if e.StartedAt.IsZero() && e.RuntimeID != "" &&
 			(e.State == registry.StatePending || e.State == registry.StateAssigned) {
 			ready, err := d.server.PrepareLease(ctx, e.WorkspaceID, e.RuntimeID, e.TaskID)
