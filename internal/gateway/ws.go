@@ -250,6 +250,7 @@ func (b *wsBridge) pumpClient(cred daemonauth.Credential, stop func()) {
 	for {
 		kind, raw, err := b.client.ReadMessage()
 		if err != nil {
+			b.s.log.Info("daemon websocket client closed", "daemon_id", cred.DaemonID, "err", err)
 			return
 		}
 		var frame wsFrame
@@ -400,6 +401,11 @@ func (b *wsBridge) pumpUpstream(workspaceID string, conn *websocket.Conn, cred d
 	for {
 		kind, raw, err := conn.ReadMessage()
 		if err != nil {
+			// One workspace socket failing tears the whole daemon connection
+			// down, so the reason must be visible: a silent return here left a
+			// reconnect loop on every daemon with nothing in the log.
+			b.s.log.Info("daemon websocket upstream closed",
+				"daemon_id", cred.DaemonID, "workspace_id", workspaceID, "err", err)
 			return
 		}
 		var frame wsFrame
