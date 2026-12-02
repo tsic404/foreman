@@ -374,6 +374,15 @@ func (b *wsBridge) forward(workspaceID string, frame wsFrame, kind int, raw []by
 // after the connection started; dropping those frames would leave that
 // runtime's heartbeat unanswered and push it back onto HTTP.
 func (b *wsBridge) upstream(workspaceID string, frame wsFrame, cred daemonauth.Credential, stop func()) *websocket.Conn {
+	// The grant is the boundary, not the registry: a frame may name any
+	// workspace in its payload. Dialing (or reusing) another workspace's socket
+	// under Foreman's identity for it would let one daemon's credential borrow
+	// another workspace's upstream token.
+	if !cred.Allows(workspaceID) {
+		b.s.log.Debug("daemon websocket frame outside the credential",
+			"daemon_id", cred.DaemonID, "workspace_id", workspaceID, "type", frame.Type)
+		return nil
+	}
 	b.upstreamMu.Lock()
 	conn := b.upstreams[workspaceID]
 	b.upstreamMu.Unlock()

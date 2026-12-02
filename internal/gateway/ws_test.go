@@ -27,6 +27,7 @@ type wsRig struct {
 	frames    []wsFrame
 	upConn    *websocket.Conn
 	beats     int
+	dials     int
 	disp      *dispatch.Dispatcher
 	upWriteMu sync.Mutex
 }
@@ -46,6 +47,7 @@ func newWSRig(t *testing.T) *wsRig {
 		}
 		rig.mu.Lock()
 		rig.upConn = conn
+		rig.dials++
 		rig.mu.Unlock()
 		for {
 			_, raw, err := conn.ReadMessage()
@@ -100,6 +102,9 @@ func newWSRig(t *testing.T) *wsRig {
 		Upstream:    NewUpstream(rig.upstream.URL, "test"),
 		Identities: map[string]Identity{
 			"ws-1": {WorkspaceID: "ws-1", Token: "mul_upstream", DaemonID: "foreman-ws-1"},
+			// A second served workspace the rig's credential is NOT bound to:
+			// it makes a cross-workspace dial possible if the bridge ever tries.
+			"ws-2": {WorkspaceID: "ws-2", Token: "mul_upstream_2", DaemonID: "foreman-ws-2"},
 		},
 		Registry:   reg,
 		Dispatcher: disp,
@@ -406,5 +411,42 @@ func TestDaemonWebSocketRedialsAfterAnUpstreamDrop(t *testing.T) {
 	rig.mu.Unlock()
 	if second == nil || second == first {
 		t.Fatal("upstream socket was not re-dialed")
+	}
+}
+
+// A daemon credential is bound to a workspace set. A frame that names another
+// workspace must not make the bridge dial that workspace's upstream socket
+// under Foreman's identity for it: that would let one daemon's token borrow
+// another workspace's upstream credential.
+func TestDaemonWebSocketRefusesAForeignWorkspace(t *testing.T) {
+	rig := newWSRig(t)
+	conn := rig.dialAs(t, "daemon-token")
+	rig.mu.Lock()
+	before := rig.dials
+	rig.mu.Unlock()
+	if before != 1 {
+		t.Fatalf("upstream dials after handshake = %d, want 1", before)
+	}
+
+	foreign, _ := json.Marshal(wsFrame{
+		Type:    "daemon:heartbeat",
+		Payload: json.RawMessage(`{"workspace_id":"ws-2","runtime_id":"rt-2"}`),
+	})
+	if err := conn.WriteMessage(websocket.TextMessage, foreign); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	time.Sleep(200 * time.Millisecond)
+
+	rig.mu.Lock()
+	after := rig.dials
+	frames := append([]wsFrame(nil), rig.frames...)
+	rig.mu.Unlock()
+	if after != before {
+		t.Fatalf("upstream dials = %d, want %d (no dial for a workspace this credential cannot reach)", after, before)
+	}
+	for _, f := range frames {
+		if strings.Contains(string(f.Payload), "rt-2") {
+			t.Fatalf("foreign frame reached upstream: %s", f.Payload)
+		}
 	}
 }
