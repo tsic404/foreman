@@ -104,6 +104,7 @@ func run() error {
 		Identities:     identities,
 		WorkspaceNames: workspaceNames,
 		DeviceName:     deployment.BaseDaemonID,
+		DaemonWS:       gwCfg.DaemonWS,
 		Registry:       reg,
 		Dispatcher:     disp,
 		Metrics:        metrics,

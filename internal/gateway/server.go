@@ -37,6 +37,7 @@ type Options struct {
 	Identities     map[string]Identity
 	WorkspaceNames map[string]string
 	DeviceName     string
+	DaemonWS       bool
 	Registry       *registry.Registry
 	Dispatcher     *dispatch.Dispatcher
 	Metrics        Metrics
@@ -50,6 +51,7 @@ type Server struct {
 	identities     map[string]Identity
 	workspaceNames map[string]string
 	deviceName     string
+	daemonWS       bool
 	reg            *registry.Registry
 	disp           *dispatch.Dispatcher
 	metrics        Metrics
@@ -103,6 +105,7 @@ func New(opts Options) *Server {
 		identities:     identities,
 		workspaceNames: names,
 		deviceName:     opts.DeviceName,
+		daemonWS:       opts.DaemonWS,
 		reg:            opts.Registry,
 		disp:           opts.Dispatcher,
 		metrics:        metrics,
@@ -139,6 +142,22 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// daemon WS would bypass the local dispatcher, and the agent WS has no
 	// part in dispatch. A daemon falls back to HTTP.
 	if r.URL.Path == "/api/daemon/ws" || strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+		if r.URL.Path == "/api/daemon/ws" && s.daemonWS {
+			token, ok := bearerToken(r)
+			if !ok {
+				s.metrics.AuthFailure("missing")
+				writeError(w, http.StatusUnauthorized, "authorization required")
+				return
+			}
+			cred, err := s.creds.Verify(token)
+			if err != nil {
+				s.metrics.AuthFailure("invalid")
+				writeError(w, http.StatusUnauthorized, "invalid token")
+				return
+			}
+			s.handleDaemonWS(w, r, cred)
+			return
+		}
 		writeError(w, http.StatusNotFound, "not found")
 		return
 	}

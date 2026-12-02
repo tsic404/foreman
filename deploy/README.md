@@ -81,6 +81,7 @@ Tokens are compared by SHA-256 digest in constant time and are never logged.
 | `FOREMAN_DAEMON_ID` | `foreman` | the daemon identity Foreman registers under |
 | `FOREMAN_CLAIM_INTERVAL` | `5s` | claim cadence |
 | `FOREMAN_CLAIM_INTERVAL_IDLE` | `30s` | claim cadence when no daemon is idle |
+| `FOREMAN_DAEMON_WS` | `false` | proxy the daemon websocket (`GET /api/daemon/ws`). Off by default: the HTTP path carries every scheduling decision. When on, the bridge relays frames under each workspace's upstream identity and strips `claim-poll-hints-v1`/`rpc-v1` from the handshake, so claims stay on HTTP; `daemon:register` and `daemon:rpc_*` frames are held back until identity rewriting and RPC interception are wired |
 | `FOREMAN_RECONCILE_INTERVAL` | `30s` | convergence round cadence. `0` is refused: it would disable both the assign bound and the offline sweep |
 | `FOREMAN_HEARTBEAT_TIMEOUT` | `60s` | how long a daemon may stay silent before the sweep marks it offline. `0` disables the sweep |
 | `FOREMAN_ASSIGN_TIMEOUT` | `60s` | assigned → start bound: a task handed to a daemon that never starts returns to the queue. `0` disables the bound |

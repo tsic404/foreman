@@ -1,0 +1,240 @@
+package gateway
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/gorilla/websocket"
+	"github.com/tsic404/foreman/internal/daemonauth"
+	"github.com/tsic404/foreman/internal/dispatch"
+	"github.com/tsic404/foreman/internal/registry"
+)
+
+// wsRig wires a Foreman server to a scripted upstream websocket.
+type wsRig struct {
+	server   *httptest.Server
+	upstream *httptest.Server
+	mu       sync.Mutex
+	headers  http.Header
+	query    string
+	frames   []wsFrame
+	upConn   *websocket.Conn
+}
+
+func newWSRig(t *testing.T) *wsRig {
+	t.Helper()
+	rig := &wsRig{}
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	rig.upstream = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rig.mu.Lock()
+		rig.headers = r.Header.Clone()
+		rig.query = r.URL.RawQuery
+		rig.mu.Unlock()
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		rig.mu.Lock()
+		rig.upConn = conn
+		rig.mu.Unlock()
+		for {
+			_, raw, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			var frame wsFrame
+			_ = json.Unmarshal(raw, &frame)
+			rig.mu.Lock()
+			rig.frames = append(rig.frames, frame)
+			rig.mu.Unlock()
+		}
+	}))
+	t.Cleanup(rig.upstream.Close)
+
+	creds, err := daemonauth.Load(func(key string) string {
+		switch key {
+		case daemonauth.EnvDaemonTokens:
+			return "worker-a=daemon-token"
+		case daemonauth.EnvDaemonTokenWorkspaces:
+			return "worker-a=ws-1"
+		default:
+			return ""
+		}
+	})
+	if err != nil {
+		t.Fatalf("daemonauth.Load: %v", err)
+	}
+	reg := registry.New()
+	reg.PutDaemon(registry.Daemon{ID: "worker-a@ws-1", WorkspaceID: "ws-1", Runtimes: []string{"rt-1"}, Online: true})
+	disp := dispatch.New(dispatch.Config{}, reg, nopLease{}, nil)
+	server := New(Options{
+		Credentials: creds,
+		Upstream:    NewUpstream(rig.upstream.URL, "test"),
+		Identities: map[string]Identity{
+			"ws-1": {WorkspaceID: "ws-1", Token: "mul_upstream", DaemonID: "foreman-ws-1"},
+		},
+		Registry:   reg,
+		Dispatcher: disp,
+		DaemonWS:   true,
+	})
+	rig.server = httptest.NewServer(server)
+	t.Cleanup(rig.server.Close)
+	return rig
+}
+
+func (r *wsRig) dial(t *testing.T) *websocket.Conn {
+	t.Helper()
+	url := "ws" + strings.TrimPrefix(r.server.URL, "http") + "/api/daemon/ws?runtime_ids=rt-1"
+	header := http.Header{}
+	header.Set("Authorization", "Bearer daemon-token")
+	header.Set("X-Client-Capabilities", "claim-poll-hints-v1,rpc-v1,skill-bundles-v1")
+	header.Set("X-Client-Version", "9.9.9")
+	conn, _, err := websocket.DefaultDialer.Dial(url, header)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	return conn
+}
+
+func TestDaemonWebSocketRelaysFramesAndStripsWSCapabilities(t *testing.T) {
+	rig := newWSRig(t)
+	conn := rig.dial(t)
+
+	// The client's heartbeat is relayed under Foreman's identity.
+	beat := wsFrame{Type: "daemon:heartbeat", Payload: json.RawMessage(`{"runtime_id":"rt-1"}`)}
+	raw, _ := json.Marshal(beat)
+	if err := conn.WriteMessage(websocket.TextMessage, raw); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		rig.mu.Lock()
+		n := len(rig.frames)
+		rig.mu.Unlock()
+		if n > 0 || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	rig.mu.Lock()
+	if len(rig.frames) != 1 || rig.frames[0].Type != "daemon:heartbeat" {
+		t.Fatalf("upstream frames = %+v, want the heartbeat", rig.frames)
+	}
+	headers, query := rig.headers, rig.query
+	rig.mu.Unlock()
+
+	if got := headers.Get("X-Client-Capabilities"); got != "skill-bundles-v1" {
+		t.Fatalf("upstream capabilities = %q, want only the HTTP capability", got)
+	}
+	if got := headers.Get("Authorization"); got != "Bearer mul_upstream" {
+		t.Fatalf("upstream authorization = %q", got)
+	}
+	if got := headers.Get("X-Daemon-Id"); got != "foreman-ws-1" {
+		t.Fatalf("upstream daemon id = %q", got)
+	}
+	if !strings.Contains(query, "runtime_ids=rt-1") {
+		t.Fatalf("upstream query = %q", query)
+	}
+
+	// A server push reaches the daemon.
+	push := wsFrame{Type: "daemon:task_available", Payload: json.RawMessage(`{"runtime_id":"rt-1","task_id":"t-1"}`)}
+	rawPush, _ := json.Marshal(push)
+	rig.mu.Lock()
+	up := rig.upConn
+	rig.mu.Unlock()
+	if up == nil {
+		t.Fatal("upstream connection missing")
+	}
+	if err := up.WriteMessage(websocket.TextMessage, rawPush); err != nil {
+		t.Fatalf("upstream write: %v", err)
+	}
+	if err := conn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatalf("deadline: %v", err)
+	}
+	_, got, err := conn.ReadMessage()
+	if err != nil {
+		t.Fatalf("client read: %v", err)
+	}
+	var frame wsFrame
+	if json.Unmarshal(got, &frame) != nil || frame.Type != "daemon:task_available" {
+		t.Fatalf("client frame = %s", got)
+	}
+}
+
+func TestDaemonWebSocketHoldsRegisterAndRPCFrames(t *testing.T) {
+	rig := newWSRig(t)
+	conn := rig.dial(t)
+
+	for _, frame := range []wsFrame{
+		{Type: "daemon:register", Payload: json.RawMessage(`{"workspace_id":"ws-1","daemon_id":"leaky"}`)},
+		{Type: "daemon:rpc_request", Payload: json.RawMessage(`{"runtime_id":"rt-1","method":"claim"}`)},
+	} {
+		raw, _ := json.Marshal(frame)
+		if err := conn.WriteMessage(websocket.TextMessage, raw); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+	}
+	time.Sleep(150 * time.Millisecond)
+	rig.mu.Lock()
+	defer rig.mu.Unlock()
+	if len(rig.frames) != 0 {
+		t.Fatalf("upstream frames = %+v, register/rpc must be held back", rig.frames)
+	}
+}
+
+func TestDaemonWebSocketRequiresARuntimeForemanServes(t *testing.T) {
+	rig := newWSRig(t)
+	url := "ws" + strings.TrimPrefix(rig.server.URL, "http") + "/api/daemon/ws?runtime_ids=rt-unknown"
+	header := http.Header{}
+	header.Set("Authorization", "Bearer daemon-token")
+	if _, resp, err := websocket.DefaultDialer.Dial(url, header); err == nil {
+		t.Fatal("dial must be refused for an unknown runtime")
+	} else if resp == nil || resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("status = %v, want 403", resp)
+	}
+}
+
+func TestDaemonWebSocketIsRefusedWhenDisabled(t *testing.T) {
+	rig := newWSRig(t)
+	rig.server.Close()
+	// Rebuild the same server with the flag off.
+	creds, err := daemonauth.Load(func(key string) string {
+		switch key {
+		case daemonauth.EnvDaemonTokens:
+			return "worker-a=daemon-token"
+		case daemonauth.EnvDaemonTokenWorkspaces:
+			return "worker-a=ws-1"
+		default:
+			return ""
+		}
+	})
+	if err != nil {
+		t.Fatalf("daemonauth.Load: %v", err)
+	}
+	reg := registry.New()
+	reg.PutDaemon(registry.Daemon{ID: "worker-a@ws-1", WorkspaceID: "ws-1", Runtimes: []string{"rt-1"}, Online: true})
+	off := httptest.NewServer(New(Options{
+		Credentials: creds,
+		Upstream:    NewUpstream(rig.upstream.URL, "test"),
+		Identities:  map[string]Identity{"ws-1": {WorkspaceID: "ws-1", Token: "mul_upstream", DaemonID: "foreman-ws-1"}},
+		Registry:    reg,
+		Dispatcher:  dispatch.New(dispatch.Config{}, reg, nopLease{}, nil),
+	}))
+	t.Cleanup(off.Close)
+
+	url := "ws" + strings.TrimPrefix(off.URL, "http") + "/api/daemon/ws?runtime_ids=rt-1"
+	header := http.Header{}
+	header.Set("Authorization", "Bearer daemon-token")
+	if _, resp, err := websocket.DefaultDialer.Dial(url, header); err == nil {
+		t.Fatal("dial must be refused while the flag is off")
+	} else if resp == nil || resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("status = %v, want 404", resp)
+	}
+}

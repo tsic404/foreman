@@ -1,0 +1,299 @@
+package gateway
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/gorilla/websocket"
+	"github.com/tsic404/foreman/internal/daemonauth"
+)
+
+// The daemon websocket is a push channel: the server wakes a daemon with
+// daemon:task_available and answers heartbeats there instead of on the HTTP
+// round trip. Foreman proxies it so a daemon stops retrying a dead endpoint,
+// but the scheduling state stays local: this skeleton relays frames and keeps
+// the claim out of the WS by stripping the WS-only capabilities from the
+// upstream handshake.
+//
+// One daemon connection can span several workspaces, and each workspace has its
+// own upstream identity, so the bridge opens one upstream socket per workspace
+// and routes a client frame by its runtime id.
+//
+// Not wired yet (the frame is dropped and logged):
+//   - daemon:register: its payload carries daemon_id/device_name, which the
+//     HTTP path rewrites; forwarding it verbatim would leak the daemon's own
+//     identity upstream.
+//   - daemon:rpc_request/response: rpc-v1 is stripped from the handshake, so
+//     the server should not use it; forwarding it would let a claim bypass the
+//     local dispatcher.
+
+const wsFrameLimit = 1 << 20
+
+var wsUpgrader = websocket.Upgrader{
+	ReadBufferSize:  32 << 10,
+	WriteBufferSize: 32 << 10,
+	// The daemon face authenticates by bearer token, not by Origin; a daemon
+	// CLI sends no Origin header at all.
+	CheckOrigin: func(*http.Request) bool { return true },
+}
+
+// wsStrippedCapabilities are never presented on Foreman's upstream handshake:
+// the HTTP dispatcher cannot drive the WS scheduler, and rpc-v1 would move
+// claims into frames this bridge does not interpret.
+var wsStrippedCapabilities = map[string]bool{
+	"claim-poll-hints-v1": true,
+	"rpc-v1":              true,
+}
+
+// wsFrame is the envelope every daemon websocket frame uses.
+type wsFrame struct {
+	Type    string          `json:"type"`
+	Payload json.RawMessage `json:"payload,omitempty"`
+}
+
+// wsBridge relays one daemon connection to its per-workspace upstream sockets.
+type wsBridge struct {
+	s         *Server
+	client    *websocket.Conn
+	upstreams map[string]*websocket.Conn
+	writeMu   sync.Mutex
+	closeOnce sync.Once
+}
+
+func (s *Server) handleDaemonWS(w http.ResponseWriter, r *http.Request, cred daemonauth.Credential) {
+	ids := wsRuntimeIDs(r)
+	if len(ids) == 0 {
+		writeError(w, http.StatusBadRequest, "runtime_ids is required")
+		return
+	}
+	byWorkspace := make(map[string][]string, len(cred.Workspaces))
+	for _, runtimeID := range ids {
+		workspaceID, known := s.reg.RuntimeWorkspace(runtimeID)
+		if !known || !cred.Allows(workspaceID) {
+			// A runtime Foreman has not observed yet is not proof of anything;
+			// the daemon re-registers and reconnects.
+			continue
+		}
+		byWorkspace[workspaceID] = append(byWorkspace[workspaceID], runtimeID)
+	}
+	if len(byWorkspace) == 0 {
+		writeError(w, http.StatusForbidden, "no runtime served")
+		return
+	}
+
+	// Dial upstream before upgrading: a dial failure is then a clean HTTP
+	// error, not a dropped daemon connection.
+	upstreams := make(map[string]*websocket.Conn, len(byWorkspace))
+	for workspaceID, runtimeIDs := range byWorkspace {
+		conn, err := s.dialDaemonWS(r, workspaceID, runtimeIDs)
+		if err != nil {
+			for _, c := range upstreams {
+				_ = c.Close()
+			}
+			s.log.Warn("daemon websocket upstream unavailable",
+				"workspace_id", workspaceID, "err", err)
+			writeError(w, http.StatusBadGateway, "upstream websocket unavailable")
+			return
+		}
+		upstreams[workspaceID] = conn
+	}
+
+	client, err := wsUpgrader.Upgrade(w, r, nil)
+	if err != nil {
+		for _, c := range upstreams {
+			_ = c.Close()
+		}
+		// Upgrade already wrote the HTTP error.
+		s.log.Warn("daemon websocket upgrade failed", "daemon_id", cred.DaemonID, "err", err)
+		return
+	}
+
+	bridge := &wsBridge{s: s, client: client, upstreams: upstreams}
+	bridge.run(cred)
+}
+
+// dialDaemonWS opens one workspace's upstream socket under that workspace's
+// Foreman identity.
+func (s *Server) dialDaemonWS(r *http.Request, workspaceID string, runtimeIDs []string) (*websocket.Conn, error) {
+	identity, ok := s.identities[workspaceID]
+	if !ok {
+		return nil, fmt.Errorf("workspace %s is not served", workspaceID)
+	}
+	base, err := url.Parse(s.upstream.base)
+	if err != nil {
+		return nil, fmt.Errorf("upstream base: %w", err)
+	}
+	scheme := "ws"
+	if base.Scheme == "https" {
+		scheme = "wss"
+	}
+	query := url.Values{}
+	query.Set("runtime_ids", strings.Join(runtimeIDs, ","))
+	target := scheme + "://" + base.Host + "/api/daemon/ws?" + query.Encode()
+
+	header := http.Header{}
+	header.Set("Authorization", "Bearer "+identity.Token)
+	header.Set("X-Daemon-Id", identity.DaemonID)
+	if v := r.Header.Get("X-Client-Version"); v != "" {
+		header.Set("X-Client-Version", v)
+	}
+	if v := r.Header.Get("X-Client-OS"); v != "" {
+		header.Set("X-Client-OS", v)
+	}
+	if caps := wsUpstreamCapabilities(r.Header.Get("X-Client-Capabilities")); caps != "" {
+		header.Set("X-Client-Capabilities", caps)
+	}
+
+	dialer := websocket.Dialer{HandshakeTimeout: 10 * time.Second}
+	conn, _, err := dialer.Dial(target, header)
+	if err != nil {
+		return nil, err
+	}
+	conn.SetReadLimit(wsFrameLimit)
+	return conn, nil
+}
+
+// wsUpstreamCapabilities drops the WS-only values from the daemon's advertised
+// set.
+func wsUpstreamCapabilities(raw string) string {
+	parts := strings.Split(raw, ",")
+	out := parts[:0]
+	for _, part := range parts {
+		part = strings.TrimSpace(part)
+		if part == "" || wsStrippedCapabilities[part] {
+			continue
+		}
+		out = append(out, part)
+	}
+	return strings.Join(out, ",")
+}
+
+// wsRuntimeIDs reads the runtime set from the handshake query, accepting both
+// the repeated and the comma-separated form.
+func wsRuntimeIDs(r *http.Request) []string {
+	seen := make(map[string]bool)
+	var out []string
+	add := func(id string) {
+		id = strings.TrimSpace(id)
+		if id == "" || seen[id] {
+			return
+		}
+		seen[id] = true
+		out = append(out, id)
+	}
+	for _, raw := range r.URL.Query()["runtime_ids"] {
+		for _, id := range strings.Split(raw, ",") {
+			add(id)
+		}
+	}
+	return out
+}
+
+// run pumps frames until either side closes.
+func (b *wsBridge) run(cred daemonauth.Credential) {
+	done := make(chan struct{})
+	var stopOnce sync.Once
+	stop := func() { stopOnce.Do(func() { close(done) }) }
+	for _, conn := range b.upstreams {
+		go b.pumpUpstream(conn, stop)
+	}
+	go b.pumpClient(cred, stop)
+	<-done
+	b.close()
+}
+
+func (b *wsBridge) pumpClient(cred daemonauth.Credential, stop func()) {
+	defer stop()
+	for {
+		kind, raw, err := b.client.ReadMessage()
+		if err != nil {
+			return
+		}
+		var frame wsFrame
+		if json.Unmarshal(raw, &frame) != nil {
+			b.s.log.Debug("daemon websocket frame unreadable", "daemon_id", cred.DaemonID)
+			continue
+		}
+		switch frame.Type {
+		case "daemon:register", "daemon:rpc_request", "daemon:rpc_response":
+			// Identity rewriting and RPC interception are the next step; a
+			// verbatim forward would leak the daemon's own id or move claims
+			// past the dispatcher.
+			b.s.log.Debug("daemon websocket frame held", "daemon_id", cred.DaemonID, "type", frame.Type)
+			continue
+		}
+		workspaceID, ok := b.frameWorkspace(frame)
+		if !ok {
+			b.s.log.Debug("daemon websocket frame unrouted", "daemon_id", cred.DaemonID, "type", frame.Type)
+			continue
+		}
+		conn := b.upstreams[workspaceID]
+		if conn == nil {
+			continue
+		}
+		b.writeMu.Lock()
+		err = conn.WriteMessage(kind, raw)
+		b.writeMu.Unlock()
+		if err != nil {
+			return
+		}
+	}
+}
+
+func (b *wsBridge) pumpUpstream(conn *websocket.Conn, stop func()) {
+	defer stop()
+	for {
+		kind, raw, err := conn.ReadMessage()
+		if err != nil {
+			return
+		}
+		var frame wsFrame
+		if json.Unmarshal(raw, &frame) == nil {
+			if frame.Type == "daemon:rpc_request" || frame.Type == "daemon:rpc_response" {
+				continue
+			}
+		}
+		b.writeMu.Lock()
+		err = b.client.WriteMessage(kind, raw)
+		b.writeMu.Unlock()
+		if err != nil {
+			return
+		}
+	}
+}
+
+// frameWorkspace resolves the workspace a client frame belongs to from its
+// payload: a heartbeat names its runtime, a register names its workspace.
+func (b *wsBridge) frameWorkspace(frame wsFrame) (string, bool) {
+	if len(frame.Payload) == 0 {
+		return "", false
+	}
+	var probe struct {
+		RuntimeID   string `json:"runtime_id"`
+		WorkspaceID string `json:"workspace_id"`
+	}
+	if json.Unmarshal(frame.Payload, &probe) != nil {
+		return "", false
+	}
+	if probe.WorkspaceID != "" {
+		return probe.WorkspaceID, true
+	}
+	if probe.RuntimeID == "" {
+		return "", false
+	}
+	return b.s.reg.RuntimeWorkspace(probe.RuntimeID)
+}
+
+func (b *wsBridge) close() {
+	b.closeOnce.Do(func() {
+		_ = b.client.Close()
+		for _, conn := range b.upstreams {
+			_ = conn.Close()
+		}
+	})
+}

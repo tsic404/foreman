@@ -350,6 +350,23 @@ functionally equivalent at the cost of latency. The daemon protocol has no
 server-to-daemon cancel signal either: a task cancelled on the server keeps
 running on its daemon until the daemon reports its own terminal state.
 
+### Daemon websocket (experimental)
+
+`FOREMAN_DAEMON_WS=1` enables `GET /api/daemon/ws`. The daemon face accepts the
+upgrade, authenticates the bearer credential, and opens one upstream socket per
+served workspace (a daemon connection spans workspaces, but each workspace has
+its own upstream identity). Client frames are routed by `runtime_id` (or
+`workspace_id` for a register), server frames are relayed back on the single
+daemon connection.
+
+The bridge strips `claim-poll-hints-v1` and `rpc-v1` from the upstream
+handshake, so the server never moves a claim into a frame Foreman does not
+interpret; claims and reports stay on the HTTP paths described above. Two frame
+types are held back rather than relayed: `daemon:register` (its payload carries
+`daemon_id`/`device_name`, which the HTTP path rewrites) and
+`daemon:rpc_request`/`daemon:rpc_response`. Heartbeat fan-out over the websocket
+is the next step; until then the flag stays off in the deployment.
+
 ### Sharing one upstream runtime row
 
 Registration is forwarded under Foreman's daemon identity, and the server keys

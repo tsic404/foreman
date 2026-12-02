@@ -19,6 +19,7 @@ package gateway
 import (
 	"fmt"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -28,6 +29,8 @@ const (
 	EnvServerURL         = "MULTICA_SERVER_URL"
 	EnvClaimInterval     = "FOREMAN_CLAIM_INTERVAL"
 	EnvClaimIntervalIdle = "FOREMAN_CLAIM_INTERVAL_IDLE"
+	// EnvDaemonWS turns the daemon websocket proxy on.
+	EnvDaemonWS = "FOREMAN_DAEMON_WS"
 )
 
 // Defaults of the gateway configuration.
@@ -50,7 +53,11 @@ const (
 
 // Config is the gateway's upstream and claim-loop configuration.
 type Config struct {
-	ServerURL         string
+	ServerURL string
+	// DaemonWS enables the daemon websocket proxy. Off by default: the HTTP
+	// path carries every scheduling decision, and the WS skeleton is not yet
+	// wired for register/heartbeat interception.
+	DaemonWS          bool
 	ClaimInterval     time.Duration
 	ClaimIntervalIdle time.Duration
 	Version           string
@@ -65,6 +72,13 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		ClaimInterval:     DefaultClaimInterval,
 		ClaimIntervalIdle: DefaultClaimIntervalIdle,
 		Version:           "dev",
+	}
+	if raw := strings.TrimSpace(getenv(EnvDaemonWS)); raw != "" {
+		enabled, err := strconv.ParseBool(raw)
+		if err != nil {
+			return Config{}, fmt.Errorf("%s must be a boolean: %q", EnvDaemonWS, raw)
+		}
+		cfg.DaemonWS = enabled
 	}
 	cfg.ServerURL = strings.TrimRight(strings.TrimSpace(getenv(EnvServerURL)), "/")
 	if cfg.ServerURL == "" {
