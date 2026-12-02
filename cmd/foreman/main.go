@@ -395,6 +395,16 @@ func (c leaseClient) FailTask(ctx context.Context, workspaceID, taskID, reason s
 	return c.upstream.FailTask(ctx, identity, taskID, reason)
 }
 
+// ConfirmCleanup clears the cleanup debt under the workspace's identity, the
+// way the daemon's own cancel-ack would have.
+func (c leaseClient) ConfirmCleanup(ctx context.Context, workspaceID, taskID string) error {
+	identity, ok := c.identities[workspaceID]
+	if !ok {
+		return fmt.Errorf("no upstream identity for workspace %s", workspaceID)
+	}
+	return c.upstream.ConfirmCleanup(ctx, identity, taskID)
+}
+
 func (c leaseClient) PrepareLease(ctx context.Context, workspaceID, runtimeID, taskID string) (bool, error) {
 	identity, ok := c.identities[workspaceID]
 	if !ok {

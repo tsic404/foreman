@@ -41,6 +41,9 @@ type Server interface {
 	// the server would otherwise keep it dispatched forever, blocking the
 	// chat session or issue it belongs to.
 	FailTask(ctx context.Context, workspaceID, taskID, reason string) error
+	// ConfirmCleanup clears the server's process-cleanup debt for a task whose
+	// daemon vanished before it could confirm the cleanup itself.
+	ConfirmCleanup(ctx context.Context, workspaceID, taskID string) error
 }
 
 // Metrics is the dispatcher's observability seam.
@@ -480,6 +483,16 @@ func (d *Dispatcher) failDropped(ctx context.Context, dropped []string) {
 		}
 		reportCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		err := d.server.FailTask(reportCtx, entry.WorkspaceID, taskID, "daemon went silent")
+		if err == nil {
+			// The daemon that would confirm the cleanup is gone; without this
+			// the debt blocks the agent's next start claim with a 409.
+			err = d.server.ConfirmCleanup(reportCtx, entry.WorkspaceID, taskID)
+			if err != nil {
+				d.log.Warn("task.cleanup_confirm_failed", "task_id", taskID,
+					"workspace_id", entry.WorkspaceID, "err", err)
+				err = nil
+			}
+		}
 		cancel()
 		if err != nil {
 			d.log.Warn("task.fail_report_failed", "task_id", taskID,

@@ -107,10 +107,13 @@ func (nopLease) PrepareLease(context.Context, string, string, string) (bool, err
 
 func (nopLease) FailTask(context.Context, string, string, string) error { return nil }
 
+func (nopLease) ConfirmCleanup(context.Context, string, string) error { return nil }
+
 // recordingLease is nopLease plus the upstream verdicts the dispatcher owes.
 type recordingLease struct {
-	mu     sync.Mutex
-	failed []string
+	mu        sync.Mutex
+	failed    []string
+	confirmed []string
 }
 
 func (l *recordingLease) PrepareLease(context.Context, string, string, string) (bool, error) {
@@ -122,6 +125,19 @@ func (l *recordingLease) FailTask(_ context.Context, _, taskID, _ string) error 
 	defer l.mu.Unlock()
 	l.failed = append(l.failed, taskID)
 	return nil
+}
+
+func (l *recordingLease) ConfirmCleanup(_ context.Context, _, taskID string) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.confirmed = append(l.confirmed, taskID)
+	return nil
+}
+
+func (l *recordingLease) confirmedTasks() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]string(nil), l.confirmed...)
 }
 
 func (l *recordingLease) failedTasks() []string {
@@ -604,6 +620,11 @@ func TestRestartedDaemonSettlesItsOwnStrandedTask(t *testing.T) {
 	}
 	if failed := g.lease.failedTasks(); len(failed) != 1 || failed[0] != "t1" {
 		t.Fatalf("fail reports = %v, want [t1]", failed)
+	}
+	// The daemon that would confirm the cleanup is gone; the debt must be
+	// cleared here or the agent's next start claim answers 409 forever.
+	if confirmed := g.lease.confirmedTasks(); len(confirmed) != 1 || confirmed[0] != "t1" {
+		t.Fatalf("cleanup confirmations = %v, want [t1]", confirmed)
 	}
 	if got := g.upstream.count(); got != before {
 		t.Fatalf("recover-orphans reached upstream (%d extra calls)", got-before)

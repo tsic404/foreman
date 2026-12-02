@@ -187,6 +187,27 @@ func (u *Upstream) FailTask(ctx context.Context, id Identity, taskID, reason str
 	return nil
 }
 
+// ConfirmCleanup clears the server's process-cleanup debt for a task Foreman
+// settled on a vanished daemon's behalf. The daemon that would send this is
+// gone, so the debt stays on the agent's next start claim as a 409
+// "blocked by unconfirmed process cleanup". The body is the daemon's own C11
+// confirmation, byte for byte.
+func (u *Upstream) ConfirmCleanup(ctx context.Context, id Identity, taskID string) error {
+	path := "/api/daemon/tasks/" + url.PathEscape(taskID) + "/cancel-ack"
+	code, raw, err := u.doOnce(ctx, id, http.MethodPost, path, []byte(`{"process_cleanup_confirmed":true}`))
+	if err != nil {
+		return fmt.Errorf("confirm cleanup: %w", err)
+	}
+	if code < 200 || code >= 300 {
+		if code == http.StatusNotFound || code == http.StatusConflict {
+			// No debt left: the daemon or an operator already cleared it.
+			return nil
+		}
+		return fmt.Errorf("confirm cleanup: %w", &StatusError{Code: code, Body: raw})
+	}
+	return nil
+}
+
 // GetWorkspace answers whether workspaceID exists upstream and, when it does,
 // its display name. The list endpoint can report an id the detail endpoint
 // does not know (the server answers its list from one instance and its data

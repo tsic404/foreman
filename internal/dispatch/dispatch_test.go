@@ -19,6 +19,8 @@ type leaseStub struct {
 	failed []failedTask
 }
 
+func (l *leaseStub) ConfirmCleanup(context.Context, string, string) error { return nil }
+
 type failedTask struct {
 	WorkspaceID string
 	TaskID      string
