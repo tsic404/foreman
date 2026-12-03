@@ -369,10 +369,23 @@ func (s *Scheduler) SweepStaleProbes(ctx context.Context) error {
 	return firstErr
 }
 
-// staleProbeGrace is the probe remnant grace: one catalog budget plus a
-// reconciliation round on each side, measured from creationTimestamp.
+// staleProbeGrace is the probe remnant grace, measured from
+// creationTimestamp: the window the probe was created with plus a
+// reconciliation round on each side.
+//
+// The window is the lower bound, not the catalog budget. Every probe Job is
+// created with StartupProbeTimeout as its budget — the startup probe and the
+// registration-discovery probe that refreshes the S-3 replay alike — so a
+// grace derived from the catalog budget deletes a probe that is still inside
+// its own window. That sweep wins the race whenever a probe takes longer than
+// the budget to boot (a cold image pull dominates), and the refresh then always
+// reports "job not found" while the replay stays at the startup snapshot.
 func (s *Scheduler) staleProbeGrace() time.Duration {
-	return s.cfg.ModelCatalogTimeout + 2*s.cfg.ReconcileInterval
+	window := s.cfg.StartupProbeTimeout
+	if s.cfg.ModelCatalogTimeout > window {
+		window = s.cfg.ModelCatalogTimeout
+	}
+	return window + 2*s.cfg.ReconcileInterval
 }
 
 // isProbeObject is the probe domain predicate: the role label present and the
