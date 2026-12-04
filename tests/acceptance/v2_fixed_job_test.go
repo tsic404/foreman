@@ -21,10 +21,10 @@ import (
 	"github.com/tsic404/foreman/internal/release"
 )
 
-// TestV2FixedJobColdStartPreparesExactlyTwoCLIs covers V2-AC03/TC03 and
+// TestFixedJobColdStart__PreparesExactlyTwoCLIs covers V2-AC03/TC03 and
 // JOB-08: the cache already has the Multica CLI, so only the selected Codex
 // CLI is fetched; no Claude or omp artifact is requested.
-func TestV2FixedJobColdStartPreparesExactlyTwoCLIs(t *testing.T) {
+func TestFixedJobColdStart__PreparesExactlyTwoCLIs(t *testing.T) {
 	binding := v2FixedBinding()
 	cache := &v2Cache{
 		present:   map[string]bool{attempt.KindMultica: true},
@@ -62,10 +62,10 @@ func TestV2FixedJobColdStartPreparesExactlyTwoCLIs(t *testing.T) {
 	}
 }
 
-// TestV2FixedJobPrepareFailureIsZeroExecution covers V2-AC03/TC03: a cache
+// TestFixedJobPrepareFailure__ZeroExecution covers V2-AC03/TC03: a cache
 // that cannot supply the selected Agent CLI refuses before rsbx, registration
 // or any business command, and releases the reservation with no remote side.
-func TestV2FixedJobPrepareFailureIsZeroExecution(t *testing.T) {
+func TestFixedJobPrepareFailure__ZeroExecution(t *testing.T) {
 	binding := v2FixedBinding()
 	cache := &v2Cache{artifacts: v2Artifacts(binding)}
 	delete(cache.artifacts, attempt.KindAgent)
@@ -88,11 +88,11 @@ func TestV2FixedJobPrepareFailureIsZeroExecution(t *testing.T) {
 	}
 }
 
-// TestV2FixedJobStartedCommitFailureIsZeroExecution pins the dispatch fence:
+// TestFixedJobStartedCommitFailure__ZeroExecution pins the dispatch fence:
 // the shared "started" commit is what lets the server hand the payload over.
 // A commit that fails refuses the attempt before the runner, so no business
 // command runs even though registration succeeded.
-func TestV2FixedJobStartedCommitFailureIsZeroExecution(t *testing.T) {
+func TestFixedJobStartedCommitFailure__ZeroExecution(t *testing.T) {
 	binding := v2FixedBinding()
 	cache := &v2Cache{artifacts: v2Artifacts(binding)}
 	// The reference adapter cannot confirm the remote close through the
@@ -119,10 +119,10 @@ func TestV2FixedJobStartedCommitFailureIsZeroExecution(t *testing.T) {
 	}
 }
 
-// TestV2FixedJobReadyUnknownIsolatesWithoutFallback covers V2-AC03/TC03 and
+// TestFixedJobReadyUnknown__IsolatesWithoutFallback covers V2-AC03/TC03 and
 // 04-architecture §6 ②: a lost ready answer may still have created a session,
 // so the slot is isolated, never released, and no Pod-local execution starts.
-func TestV2FixedJobReadyUnknownIsolatesWithoutFallback(t *testing.T) {
+func TestFixedJobReadyUnknown__IsolatesWithoutFallback(t *testing.T) {
 	binding := v2FixedBinding()
 	cache := &v2Cache{artifacts: v2Artifacts(binding)}
 	remote := &v2Remote{readyErr: errors.New("ready response lost after the session was created")}
@@ -159,9 +159,9 @@ func TestV2FixedJobReadyUnknownIsolatesWithoutFallback(t *testing.T) {
 	}
 }
 
-// TestV2FixedJobReadyNotCreatedReleasesReservation covers the one ready
+// TestFixedJobReadyNotCreated__ReleasesReservation covers the one ready
 // failure that proves no remote session exists: capacity returns immediately.
-func TestV2FixedJobReadyNotCreatedReleasesReservation(t *testing.T) {
+func TestFixedJobReadyNotCreated__ReleasesReservation(t *testing.T) {
 	binding := v2FixedBinding()
 	cache := &v2Cache{artifacts: v2Artifacts(binding)}
 	remote := &v2Remote{readyErr: fmt.Errorf("%w: the helper refused before creating", attempt.ErrSessionNotCreated)}
@@ -183,10 +183,10 @@ func TestV2FixedJobReadyNotCreatedReleasesReservation(t *testing.T) {
 	assertZeroBusinessExecution(t, remote, registrar, runner)
 }
 
-// TestV2FixedJobRegistrationMismatchIsZeroExecution covers 04-architecture
+// TestFixedJobRegistrationMismatch__ZeroExecution covers 04-architecture
 // §6 ②: a daemon that registers another identity/runtime never receives the
 // task; the opened session is closed instead.
-func TestV2FixedJobRegistrationMismatchIsZeroExecution(t *testing.T) {
+func TestFixedJobRegistrationMismatch__ZeroExecution(t *testing.T) {
 	binding := v2FixedBinding()
 	cache := &v2Cache{artifacts: v2Artifacts(binding)}
 	remote := &v2Remote{session: v2ReadySession(binding), close: attempt.CloseEvidence{Confirmed: true}}
@@ -210,11 +210,11 @@ func TestV2FixedJobRegistrationMismatchIsZeroExecution(t *testing.T) {
 	}
 }
 
-// TestV2FixedJobInterruptionNeverReplaysOrSwitchesEndpoint covers V2-AC09/TC09:
+// TestFixedJobInterruption__NeverReplaysOrSwitchesEndpoint covers V2-AC09/TC09:
 // an interrupted dispatch is recorded as started; a restarted Job returns
 // interrupted without a second run, and a binding with another endpoint is
 // refused instead of moving the session.
-func TestV2FixedJobInterruptionNeverReplaysOrSwitchesEndpoint(t *testing.T) {
+func TestFixedJobInterruption__NeverReplaysOrSwitchesEndpoint(t *testing.T) {
 	storePath := v2StorePath(t)
 	binding := v2FixedBinding()
 	cache := &v2Cache{artifacts: v2Artifacts(binding)}
@@ -269,10 +269,10 @@ func TestV2FixedJobInterruptionNeverReplaysOrSwitchesEndpoint(t *testing.T) {
 	}
 }
 
-// TestV2FixedJobUnconfirmedCloseStaysIsolatedAcrossRestart covers V2-AC09/TC09
+// TestFixedJobUnconfirmedClose__StaysIsolatedAcrossRestart covers V2-AC09/TC09
 // and V2-C03: only a proven remote close releases the slot; otherwise the
 // durable attempt and the ledger stay isolated, and a restart does not rerun.
-func TestV2FixedJobUnconfirmedCloseStaysIsolatedAcrossRestart(t *testing.T) {
+func TestFixedJobUnconfirmedClose__StaysIsolatedAcrossRestart(t *testing.T) {
 	storePath := v2StorePath(t)
 	binding := v2FixedBinding()
 	cache := &v2Cache{artifacts: v2Artifacts(binding)}
@@ -311,11 +311,11 @@ func TestV2FixedJobUnconfirmedCloseStaysIsolatedAcrossRestart(t *testing.T) {
 	}
 }
 
-// TestV2FixedJobIsolatedRegistrationFailureRecoversBeforePrepare covers
+// TestFixedJobIsolatedRegistrationFailure__RecoversBeforePrepare covers
 // V2-C03: a registration failure whose close was not confirmed leaves an
 // isolated record even before dispatch. A restart must process that session
 // first, not prepare again, open another session, or release the slot.
-func TestV2FixedJobIsolatedRegistrationFailureRecoversBeforePrepare(t *testing.T) {
+func TestFixedJobIsolatedRegistrationFailure__RecoversBeforePrepare(t *testing.T) {
 	storePath := v2StorePath(t)
 	binding := v2FixedBinding()
 	cache := &v2Cache{artifacts: v2Artifacts(binding)}
@@ -363,11 +363,11 @@ func TestV2FixedJobIsolatedRegistrationFailureRecoversBeforePrepare(t *testing.T
 	}
 }
 
-// TestV2FixedJobSharedLedgerGatesRebuiltPods covers the cross-Pod boundary:
+// TestFixedJobSharedLedger__GatesRebuiltPods covers the cross-Pod boundary:
 // the local record may disappear with the Pod, but the shared reservation still
 // carries Started/isolated and the original session, so a rebuilt Job never
 // re-dispatches or opens a second session.
-func TestV2FixedJobSharedLedgerGatesRebuiltPods(t *testing.T) {
+func TestFixedJobSharedLedger__GatesRebuiltPods(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
 		delivered    bool
@@ -442,11 +442,11 @@ func TestV2FixedJobSharedLedgerGatesRebuiltPods(t *testing.T) {
 	}
 }
 
-// TestV2FixedJobReadyIdentityMustMatchFrozenFacts covers V2-C03: a ready
+// TestFixedJobReadyIdentity__MustMatchFrozenFacts covers V2-C03: a ready
 // response missing the generation or endpoint, naming another tree/endpoint,
 // or naming a different session than the frozen one never reaches business
 // execution.
-func TestV2FixedJobReadyIdentityMustMatchFrozenFacts(t *testing.T) {
+func TestFixedJobReadyIdentity__MustMatchFrozenFacts(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		mutate  func(*attempt.Session)
@@ -500,11 +500,11 @@ func TestV2FixedJobReadyIdentityMustMatchFrozenFacts(t *testing.T) {
 	}
 }
 
-// TestV2FixedJobBindingRefusesUnfrozenCarrierAndProxyInputs covers V2-AC19:
+// TestFixedJobBinding__RefusesUnfrozenCarrierAndProxyInputs covers V2-AC19:
 // a binding without the digest-pinned rsbx carrier, a matching client
 // platform, or a proxy-only download address never reaches preparation,
 // rsbx, registration or a business command.
-func TestV2FixedJobBindingRefusesUnfrozenCarrierAndProxyInputs(t *testing.T) {
+func TestFixedJobBinding__RefusesUnfrozenCarrierAndProxyInputs(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		mutate func(*attempt.Binding)
@@ -538,11 +538,11 @@ func TestV2FixedJobBindingRefusesUnfrozenCarrierAndProxyInputs(t *testing.T) {
 	}
 }
 
-// TestV2FixedJobDownloadFailureNamesTheArtifactAndNeverFallsBack covers
+// TestFixedJobDownloadFailure__NamesTheArtifactAndNeverFallsBack covers
 // V2-AC19 and V2-C11: a proxy refusal or budget exhaustion stops the attempt
 // before rsbx, registration and business execution; the cache is asked for
 // exactly the frozen two artifacts.
-func TestV2FixedJobDownloadFailureNamesTheArtifactAndNeverFallsBack(t *testing.T) {
+func TestFixedJobDownloadFailure__NamesTheArtifactAndNeverFallsBack(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		stage string
@@ -587,11 +587,11 @@ func TestV2FixedJobDownloadFailureNamesTheArtifactAndNeverFallsBack(t *testing.T
 	}
 }
 
-// TestV2FixedJobUnauthorizedCLIRequestIsRefusedBeforeReady covers V2-AC19 and
+// TestFixedJobUnauthorizedCLIRequest__RefusedBeforeReady covers V2-AC19 and
 // V2-C09/C11: the download face authorizes the attempt's exact frozen tuple,
 // so a published neighbour version is refused before any bytes are read and
 // the Job never opens a session or registers.
-func TestV2FixedJobUnauthorizedCLIRequestIsRefusedBeforeReady(t *testing.T) {
+func TestFixedJobUnauthorizedCLIRequest__RefusedBeforeReady(t *testing.T) {
 	frozenMultica := "sha256:" + strings.Repeat("2", 64)
 	frozenAgent := "sha256:" + strings.Repeat("3", 64)
 	newerMultica := "sha256:" + strings.Repeat("4", 64)

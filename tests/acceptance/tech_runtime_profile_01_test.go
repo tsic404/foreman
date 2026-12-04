@@ -492,11 +492,11 @@ func TestTechRuntimeProfile01RefreshDeregistersEveryDroppedEntry(t *testing.T) {
 	}
 }
 
-// TestTechRuntimeProfile01RefreshKeepsStateWhenC18Fails pins the first step of
+// TestRuntimeProfileRefresh__KeepsStateWhenDiscoveryFails pins the first step of
 // the §1.6 sequence: a C-18 that fails on the event path ends the sequence
 // before the candidate exists, so neither the S-3 replay source nor the
 // declaration moves.
-func TestTechRuntimeProfile01RefreshKeepsStateWhenC18Fails(t *testing.T) {
+func TestRuntimeProfileRefresh__KeepsStateWhenDiscoveryFails(t *testing.T) {
 	h := newHarness(t, false)
 	h.upstream.setRuntimeID("omp", "", "rid-omp")
 	h.upstream.setRuntimeID("omp", "prof-a", "rid-prof-a")

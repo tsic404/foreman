@@ -535,10 +535,10 @@ func TestOnReportAttributionGateReadError(t *testing.T) {
 	}
 }
 
-// TestOnReportAttributionGateC13Settled: the server already holds a verdict,
+// TestOnReportAttributionGate__SettledVerdictForwardsDaemonBody: the server already holds a verdict,
 // so the platform fact does not rewrite it — the daemon body is forwarded
 // verbatim.
-func TestOnReportAttributionGateC13Settled(t *testing.T) {
+func TestOnReportAttributionGate__SettledVerdictForwardsDaemonBody(t *testing.T) {
 	g := newGateFixture(t)
 	e := g.runningTask(t, "task-1", "completed")
 	g.jobs.existingJobs[e.JobName] = deadlineJob(e.JobName, e.JobCreatedAt)
@@ -560,11 +560,11 @@ func TestOnReportAttributionGateC13Settled(t *testing.T) {
 	}
 }
 
-// TestOnReportAttributionGateC13SpendsTheRemainingBudget pins §10's gate-path
+// TestOnReportAttributionGate__SharesOneBudgetAcrossWaitAndVerdict pins §10's gate-path
 // bound (ADR-031): the wait and the C13 re-check share one attributionWait
 // budget, so a control plane that never answers cannot push the S14 round
 // past it — the gate lands on its undecidable branch instead.
-func TestOnReportAttributionGateC13SpendsTheRemainingBudget(t *testing.T) {
+func TestOnReportAttributionGate__SharesOneBudgetAcrossWaitAndVerdict(t *testing.T) {
 	g := newGateFixture(t)
 	e := g.runningTask(t, "task-1", "running")
 	g.sched.attributionWait = 700 * time.Millisecond
@@ -614,13 +614,13 @@ func TestOnReportAttributionGateC13SpendsTheRemainingBudget(t *testing.T) {
 	}
 }
 
-// TestOnReportAttributionGateSkipsC13WhenTheBudgetIsSpent: an evidence read
+// TestOnReportAttributionGate__SkipsVerdictReadWhenBudgetIsSpent: an evidence read
 // the budget cuts off leaves nothing for C13 — the gate makes no call rather
 // than opening a fresh control-plane timeout behind the read (§10, ADR-031).
 // The fake read blocks until its context ends, so a read that went out on the
 // request context instead of the gate's would outlive the budget and fail the
 // elapsed assertion.
-func TestOnReportAttributionGateSkipsC13WhenTheBudgetIsSpent(t *testing.T) {
+func TestOnReportAttributionGate__SkipsVerdictReadWhenBudgetIsSpent(t *testing.T) {
 	g := newGateFixture(t)
 	e := g.runningTask(t, "task-1", "running")
 	g.sched.attributionWait = 200 * time.Millisecond

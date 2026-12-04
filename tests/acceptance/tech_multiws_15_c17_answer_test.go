@@ -24,7 +24,7 @@ import (
 	"github.com/tsic404/foreman/internal/workspace"
 )
 
-func TestTechMultiWS15C17AnswerCompleteness(t *testing.T) {
+func TestWorkspaceAnswerCompleteness__StartupRefusesAndNamesTheWorkspace(t *testing.T) {
 	t.Run("user-scoped discovery refuses and names the workspace", func(t *testing.T) {
 		stub := newDiscoveryStub(t, []workspace.Ref{{ID: "ws-a", Name: "A"}, {ID: "ws-b"}})
 		discoveryClient := proxy.NewClient(proxy.Config{ServerURL: stub.server.URL, Version: "0.1.0"}, "mul_user")
@@ -114,13 +114,13 @@ users:
 	return path
 }
 
-// TestTechMultiWS15C17AnswerRefusesProcess drives the refusal through the real
+// TestWorkspaceAnswerWithoutDisplayName__ProcessExitsNonZero drives the refusal through the real
 // binary: both credential forms read a C-17 answer whose only display-name
 // value is empty or whitespace-only, and the process must exit non-zero with
 // the failure event naming the offending workspace. The service face never
 // opens — no registration, no heartbeat, no claim — and the startup never
 // continues to the "authority not answered" degradation.
-func TestTechMultiWS15C17AnswerRefusesProcess(t *testing.T) {
+func TestWorkspaceAnswerWithoutDisplayName__ProcessExitsNonZero(t *testing.T) {
 	bin := buildForemanBinary(t)
 	kubeconfig := writeStubKubeconfig(t)
 

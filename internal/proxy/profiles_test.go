@@ -282,12 +282,12 @@ func TestSelectRuntimesTieBreakPrefersOnlineNamedCandidate(t *testing.T) {
 	}
 }
 
-// TestRefreshKeepsTheDeclarationUntilC1Succeeds pins the §1.6 commit point: the
+// TestRefreshRuntimeProfiles__KeepsPreviousDeclarationUntilRegisterSucceeds pins the §1.6 commit point: the
 // candidate becomes the S-3 replay source before the probe, but the declaration
 // itself moves only once the server accepted the new C-1 — while that request is
 // in flight the previous set is still the live one (heartbeats, subscriptions
 // and the claim list read it).
-func TestRefreshKeepsTheDeclarationUntilC1Succeeds(t *testing.T) {
+func TestRefreshRuntimeProfiles__KeepsPreviousDeclarationUntilRegisterSucceeds(t *testing.T) {
 	srv, stub := newStubUpstream(t)
 	stub.on("POST", "/api/daemon/register", func(w http.ResponseWriter, _ *http.Request, _ []byte) {
 		writeJSONStub(w, 200, map[string]any{

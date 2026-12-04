@@ -152,10 +152,10 @@ func v2LedgerRules(t *testing.T, environments *environment.Service) *rules.Servi
 	return service
 }
 
-// TestV2ResumeBindingKeepsTheRemoteSessionEmpty drives the real resolver and
+// TestResumeBinding__KeepsTheRemoteSessionEmpty drives the real resolver and
 // reservation ledger with a non-empty Multica resume path. The first Run must
 // execute all three stages; the prior path never becomes an rsbx session.
-func TestV2ResumeBindingKeepsTheRemoteSessionEmpty(t *testing.T) {
+func TestResumeBinding__KeepsTheRemoteSessionEmpty(t *testing.T) {
 	ctx := t.Context()
 	environments := v2LedgerEnvironment(t)
 	rulesService := v2LedgerRules(t, environments)
@@ -325,11 +325,11 @@ func newV2LedgerInstance(t *testing.T, binding attempt.Binding, ledger attempt.S
 	return &v2LedgerInstance{cache: cache, remote: remote, registrar: registrar, runner: runner, racing: racing, sup: sup}
 }
 
-// TestV2ConcurrentExecutionsRaceForOneClaim starts two Supervisors of the same
+// TestConcurrentExecutions__ExactlyOneClaimsAndDispatches starts two Supervisors of the same
 // attempt against one real ledger. Both read idle before either Begin; exactly
 // one wins, prepares, binds, starts and releases. The loser never dispatches
 // and cannot release the winner's started slot.
-func TestV2ConcurrentExecutionsRaceForOneClaim(t *testing.T) {
+func TestConcurrentExecutions__ExactlyOneClaimsAndDispatches(t *testing.T) {
 	ctx := t.Context()
 	environments := v2LedgerEnvironment(t)
 	binding := v2FixedBinding()

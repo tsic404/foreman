@@ -14,7 +14,10 @@ import (
 	"github.com/tsic404/foreman/internal/remotemaint"
 )
 
-func TestV2RemoteMaintenanceRechecksBeforeDelete(t *testing.T) {
+// TestRemoteMaintenance__RechecksBeforeDelete pins the reclamation race of
+// C-7/AC-11: a stale candidate is re-read under the domain lock, and any
+// re-appearing reference, owner mismatch or unreadable fact skips the delete.
+func TestRemoteMaintenance__RechecksBeforeDelete(t *testing.T) {
 	now := time.Date(2026, 11, 22, 10, 0, 0, 0, time.UTC)
 	old := now.Add(-2 * time.Hour)
 	cases := []struct {
@@ -171,7 +174,10 @@ func TestV2RemoteMaintenanceRechecksBeforeDelete(t *testing.T) {
 	}
 }
 
-func TestV2RemoteMaintenanceConfirmsIsolatedSlotOnlyAfterClose(t *testing.T) {
+// TestRemoteMaintenance__ConfirmsIsolatedSlotOnlyAfterClose pins AC-09's
+// isolated slot: it returns to the pool only after the remote close is proven,
+// and stays isolated while the close is unconfirmed.
+func TestRemoteMaintenance__ConfirmsIsolatedSlotOnlyAfterClose(t *testing.T) {
 	now := time.Date(2026, 11, 22, 10, 0, 0, 0, time.UTC)
 	fixture := newV2MaintenanceFixture(now, now.Add(-48*time.Hour))
 	fixture.ledger.slots = []environment.SlotView{{

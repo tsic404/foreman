@@ -4152,12 +4152,12 @@ func (h *harness) startAssemblyControlPlane(t *testing.T, gate func() bool, publ
 	return stop
 }
 
-// TestUpstreamStubC17AnswerVerbatim pins the C-17 fixture's programming
+// TestUpstreamStub__WorkspaceAnswerIsDeliveredVerbatim pins the C-17 fixture's programming
 // contract: an answer set by setWorkspacesAnswer reaches the caller byte for
 // byte, and only an unset one falls back to the default entry. A zero-length
 // answer is a programmed answer — a fallback there would let a scenario assert
 // against an answer it never programmed and still pass.
-func TestUpstreamStubC17AnswerVerbatim(t *testing.T) {
+func TestUpstreamStub__WorkspaceAnswerIsDeliveredVerbatim(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		program func(*upstreamStub)

@@ -169,7 +169,7 @@ func TestDiscardTaskKeepsTerminalEntry(t *testing.T) {
 
 // The deletion re-reads C13 under the task lock: a stale "pre-delivery"
 // round snapshot must not delete a Job whose task the server now holds.
-func TestDiscardTaskAdoptsWhenC13IsPostDelivery(t *testing.T) {
+func TestDiscardTask__AdoptsWhenServerSaysPostDelivery(t *testing.T) {
 	f := newFixture(t)
 	f.rebuiltEntry(t, "task-1")
 	f.server.status = "running"
@@ -189,7 +189,7 @@ func TestDiscardTaskAdoptsWhenC13IsPostDelivery(t *testing.T) {
 
 // C13 terminal at the deletion surface settles the entry instead of
 // discarding it: the verdict is the server's, and the drain owns the objects.
-func TestDiscardTaskSettlesWhenC13IsTerminal(t *testing.T) {
+func TestDiscardTask__SettlesWhenServerVerdictIsTerminal(t *testing.T) {
 	f := newFixture(t)
 	f.rebuiltEntry(t, "task-1")
 	f.server.status = "completed"
@@ -211,7 +211,7 @@ func TestDiscardTaskSettlesWhenC13IsTerminal(t *testing.T) {
 
 // C13 gone at the deletion surface: the task will not be re-run, so it
 // settles with an empty result instead of being discarded.
-func TestDiscardTaskSettlesWhenC13SaysGone(t *testing.T) {
+func TestDiscardTask__SettlesWhenTaskIsGone(t *testing.T) {
 	f := newFixture(t)
 	f.rebuiltEntry(t, "task-1")
 	f.server.statusErr = ErrTaskNotFound
@@ -229,7 +229,7 @@ func TestDiscardTaskSettlesWhenC13SaysGone(t *testing.T) {
 }
 
 // A failed C13 re-read is not a verdict: the entry stays as the retry handle.
-func TestDiscardTaskKeepsEntryWhenC13Fails(t *testing.T) {
+func TestDiscardTask__KeepsEntryWhenVerdictReadFails(t *testing.T) {
 	f := newFixture(t)
 	f.rebuiltEntry(t, "task-1")
 	f.server.statusErr = errors.New("status lookup unavailable")

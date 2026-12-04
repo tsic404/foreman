@@ -347,12 +347,12 @@ func TestIsolateWorkspaceLoopSharedCredential(t *testing.T) {
 	}
 }
 
-// TestC17AnswerWithoutDisplayNameAbortsStartup pins the C-17 completeness rule
+// TestWorkspaceAnswerWithoutDisplayName__StartupAborts pins the C-17 completeness rule
 // at the startup seam: a 200 answer carrying a workspace without a display
 // name is a malformed answer, not a transient failure — the process refuses to
 // start (both credential forms) instead of booting with the name authority
 // unseeded and every absent partition key degraded to a warning.
-func TestC17AnswerWithoutDisplayNameAbortsStartup(t *testing.T) {
+func TestWorkspaceAnswerWithoutDisplayName__StartupAborts(t *testing.T) {
 	t.Run("workspace-scoped self-check aborts and names the workspace", func(t *testing.T) {
 		stub := newStartupStub(t)
 		stub.setC17(http.StatusOK, `[{"id":"ws-a","name":""}]`)

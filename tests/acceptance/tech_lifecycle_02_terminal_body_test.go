@@ -138,7 +138,10 @@ func lifecycle02TerminalBodies(h *harness, taskID string) [][]byte {
 	return bodies
 }
 
-func TestLifecycle02DeliveryBodyCarriesAC07Assertions(t *testing.T) {
+// TestDeliveredBody__PreservesPayloadKeysAndRewritesRuntimeIdentity pins the
+// delivery face of AC-07: the payload's key set and JSON types survive, while
+// runtime_id carries the registered Job runtime identity, not the claim's.
+func TestDeliveredBody__PreservesPayloadKeysAndRewritesRuntimeIdentity(t *testing.T) {
 	h := newDeliveryHarness(t)
 	if err := h.sched.OnClaim(t.Context(), json.RawMessage(lifecycle02Payload)); err != nil {
 		t.Fatalf("OnClaim: %v", err)
