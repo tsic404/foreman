@@ -32,7 +32,7 @@ data:
     # issue-identifier / autopilot-run-id / chat-session-id）由 A1.2 先清 `foreman.tsic.top/*` 域再按字段增删 ⇒ CM 写不写都不影响产物，
     # 故基线（= CM 字面）不含；归一化时从实际对象删除，形状由 TC-tech-job-01（issue 触发分支）与 TC-tech-job-04（**首跑**分支）单独断言。
     # **软亲和项在渲染面上的取舍（取值 → 恰一项 / 不满足条件 → 删项并上收空结构）由 TC-tech-job-01 步骤 3b 与 TC-tech-cache-05/06 断言（ADR-015）。**
-    # `prepare` 的 chown 目标含 `/state/workspaces`（ADR-011 / AC-13 的属主面；由 tests/acceptance/tech_security_01_permission_boundary_test.go 的字面断言锁定）。
+    # `prepare` 的 chown 目标含 `/state/workspaces`（ADR-011 / AC-13 的属主面；由 tests/acceptance/tc_job_11_permission_boundary_test.go 的字面断言锁定）。
     # **daemon profile 归每个 Job 独占**（ADR-059）：profile 目录建在该 Job 的凭据卷里，节点 home 面不出现 profile 目录与令牌；
     # profile 相对状态不跨任务续用。该事实的固定声明同时出现在部署说明（deploy/README.md）与本模板 prepare 的启动输出（每个任务 Job 的启动日志）里，两处逐字相同。
     # prepare 仍自愈节点面的两个目录位（`.multica` 与其 `profiles` 挂载点父目录）：它们不在凭据卷内，被普通文件占用时 agent 容器的挂载建不起来；

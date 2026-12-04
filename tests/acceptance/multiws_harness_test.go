@@ -1,6 +1,6 @@
 // Multi-workspace acceptance harness (ADR-047 / ADR-049): two or more
 // workspace identities, one fake client per identity, one shared scheduler and
-// one Job-facing fake server. It is the fixture the TC-tech-multiws-* scenarios
+// one Job-facing fake server. It is the fixture the TC08 scenarios
 // drive; it deliberately mirrors cmd/foreman's wiring (one client per
 // (credential, daemon identity) pair, one claim budget per workspace, a
 // workspace-routed server seam). newUserScopedWS builds the discovery form on
@@ -597,7 +597,7 @@ func (m *multiWS) startClaimLoopDetachedFor(workspaceID string, clock *claimRoun
 	return cancel, wait
 }
 
-// multiWSExcessClaimStaysQueued judges the queue half of TC-tech-multiws-05:
+// multiWSExcessClaimStaysQueued judges the queue half of TC06:
 // with A and B at their own caps the global budget is exhausted, so a third
 // workspace's claim is never issued — its task stays on the server's queue,
 // outside the local registry and outside the in-flight count — and only a later

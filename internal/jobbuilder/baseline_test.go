@@ -22,7 +22,7 @@ import (
 // statement that carries the authority (docs/03-acceptance.md AC-20, a design PR
 // in the same change); the design's requirements (ADR-011's ownership targets,
 // AC-13) are what the content is held to — see the prepare assertion in
-// tech_security_01_permission_boundary_test.go.
+// tc_job_11_permission_boundary_test.go.
 const baselinePath = "testdata/job-baseline.yaml"
 
 // referenceTemplatePath writes the baseline's Job document — the reference

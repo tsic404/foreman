@@ -3,11 +3,11 @@
 # repository. The design's authoritative face for "reuse, not a full clone" is
 # the node cache object's existence before the second pod started (AC-12); the
 # creation instant is established by the carrier's mark, and the technical
-# carrier owns that judgement (`tech-cache-01-cluster.sh mark`). This case adds
+# carrier owns that judgement (`tc09_cache_01_cluster.sh mark`). This case adds
 # the user-visible half — the first task completed and the repeated task ran on
 # the same node without a fresh clone.
 #
-#   TASK1=<id> ./tech-cache-01-cluster.sh mark   # TASK1 settled, before TASK2
+#   TASK1=<id> ./tc09_cache_01_cluster.sh mark   # TASK1 settled, before TASK2
 #   TASK1=<id> TASK2=<id> ./uat-cache-01-cluster.sh
 #
 # No Job is read: TASK1 has already settled and its Job is gone with the
@@ -105,7 +105,7 @@ fi
 rc=0
 out=$(TASK1="$TASK1" TASK2="$TASK2" NODE="$node1" FOREMAN_URL="$FOREMAN_URL" \
 	FOREMAN_JOB_NAMESPACE="$JOB_NS" FOREMAN_STATE_ROOT="${FOREMAN_STATE_ROOT:-/var/lib/foreman}" \
-	"$UAT_DIR/tech-cache-01-cluster.sh") || rc=$?
+	"$UAT_DIR/tc09_cache_01_cluster.sh") || rc=$?
 printf '%s\n' "$out"
 [ "$rc" -eq 0 ] || {
 	capture_job_end "$TASK2"

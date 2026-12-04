@@ -1,4 +1,4 @@
-// Shared helpers of the stage-two acceptance cases (TC-tech-multi-01…07).
+// Shared helpers of the stage-two acceptance cases (TC06–TC07).
 // The fixtures live in harness_test.go; this file holds the two-instance
 // driving steps those cases share.
 package acceptance

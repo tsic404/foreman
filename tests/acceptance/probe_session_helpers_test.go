@@ -1,5 +1,5 @@
 // Shared construction of a catalog-probe session for the probe cases
-// (TC-tech-catalog-11, TC-tech-auth-07): the token's only adjudication face is
+// (TC07, TC-MODEL-09): the token's only adjudication face is
 // the session row, so both are seeded as one step (§6.3).
 package acceptance
 
