@@ -101,11 +101,11 @@ func TestPolicyWorkspaceRefsSeedsOnlySeededNames(t *testing.T) {
 	})
 }
 
-// TestWorkspaceScopeC17TransientFailureDoesNotRefuseNameKeys drives the full
+// TestNameAuthorityTransientFailure__StartupProceedsWithUnseededKey drives the full
 // startup seam: the self-check's transient C-17 failure (warn + continue) and
 // the policy gate's name key over the same workspace. The boot must go through
 // with the key unseeded — never absent.
-func TestWorkspaceScopeC17TransientFailureDoesNotRefuseNameKeys(t *testing.T) {
+func TestNameAuthorityTransientFailure__StartupProceedsWithUnseededKey(t *testing.T) {
 	stub := newStartupStub(t)
 	stub.c17Status = http.StatusInternalServerError
 	client := startupClient(stub.server.URL, "ws-a")
@@ -134,10 +134,10 @@ func TestWorkspaceScopeC17TransientFailureDoesNotRefuseNameKeys(t *testing.T) {
 	}
 }
 
-// TestC17RecoversThenNameKeyResolves drives the recovery face: the same
+// TestNameAuthorityRecovery__NameKeyResolves drives the recovery face: the same
 // workspace-scoped client whose C-17 failed transiently picks up the name on a
 // later attempt, and the name key then resolves.
-func TestC17RecoversThenNameKeyResolves(t *testing.T) {
+func TestNameAuthorityRecovery__NameKeyResolves(t *testing.T) {
 	stub := newStartupStub(t)
 	stub.c17Status = http.StatusInternalServerError
 	client := startupClient(stub.server.URL, "ws-a")

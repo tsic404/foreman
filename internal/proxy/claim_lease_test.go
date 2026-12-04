@@ -78,12 +78,12 @@ func registerUpstream(stub *stubUpstream, blockedDaemon string, entered, cancell
 	})
 }
 
-// TestRegistrationTakeoverCancelsTheOldHoldersC1 pins R7: the recovered
+// TestRegistrationTakeover__OldHolderDeclarationIsCancelled pins R7: the recovered
 // plane's preflight runs under the tenure. When the old holder is already
 // inside a blocked C1 and loses the lease, its request is cancelled, it never
 // publishes a declaration, and only the new holder registers and publishes
 // that source.
-func TestRegistrationTakeoverCancelsTheOldHoldersC1(t *testing.T) {
+func TestRegistrationTakeover__OldHolderDeclarationIsCancelled(t *testing.T) {
 	store, mr := tenureTestStore(t)
 	leaderCfg := coordination.Config{
 		LeaseTTL:       300 * time.Millisecond,

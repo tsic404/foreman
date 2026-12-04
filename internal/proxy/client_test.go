@@ -1269,7 +1269,10 @@ func TestSkillBundlesUsesRealRuntimeAndForemanCredential(t *testing.T) {
 	}
 }
 
-func TestPreflightCoversC1C16(t *testing.T) {
+// TestPreflight__RenewsTokenWithoutDiscoveryCalls pins the preflight faces of
+// C-1 and C-16: it renews the token once and runs no C-17/C-18 discovery or
+// probe request, so the startup order keeps those faces out of the loop.
+func TestPreflight__RenewsTokenWithoutDiscoveryCalls(t *testing.T) {
 	srv, stub := newStubUpstream(t)
 	stubRegister(stub, "rid-1")
 	stub.on("GET", "/api/daemon/workspaces", func(w http.ResponseWriter, _ *http.Request, _ []byte) {
@@ -1579,10 +1582,10 @@ func TestFirstDeclarationDoesNotRecoverOrphans(t *testing.T) {
 	}
 }
 
-// TestPreflightSendsSingleC1 pins C-1's single startup trigger: once the
+// TestPreflight__DoesNotDeclareAgain pins C-1's single startup trigger: once the
 // startup declaration has been answered, the claim loop's preflight must not
 // declare again (a second C1 could move ids and orphan the startup discovery).
-func TestPreflightSendsSingleC1(t *testing.T) {
+func TestPreflight__DoesNotDeclareAgain(t *testing.T) {
 	srv, stub := newStubUpstream(t)
 	stubRegister(stub, "rid-1")
 	stub.on("GET", "/api/daemon/workspaces", func(w http.ResponseWriter, _ *http.Request, _ []byte) {
@@ -1602,9 +1605,9 @@ func TestPreflightSendsSingleC1(t *testing.T) {
 	}
 }
 
-// TestDeclareDefersTheSingleC1: Declare caches the startup discovery without a
+// TestDeclare__DefersTheDeclarationToPreflight: Declare caches the startup discovery without a
 // wire call, and the first preflight carries it.
-func TestDeclareDefersTheSingleC1(t *testing.T) {
+func TestDeclare__DefersTheDeclarationToPreflight(t *testing.T) {
 	srv, stub := newStubUpstream(t)
 	stubRegister(stub, "rid-1")
 	stub.on("GET", "/api/daemon/workspaces", func(w http.ResponseWriter, _ *http.Request, _ []byte) {

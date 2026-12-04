@@ -440,13 +440,13 @@ func TestRestart01RebuiltEntryLeaseUsesRestoredRuntime(t *testing.T) {
 	}
 }
 
-// TestRestart01RebuiltEntryLeaseSkipsC4 covers the S7 half of AC-09 for a Job
+// TestRebuiltEntryLease__SkipsForwardedRenewalAndKeepsTheEntry covers the S7 half of AC-09 for a Job
 // that carries no dispatch record (rendered before the record was annotated):
 // forwarding would address /api/daemon/runtimes//tasks/{tid}/prepare-lease,
 // whose bare 404 reads as "the task was deleted" and settles a live task as
 // vanished. The renewal is answered locally and the entry stays for the
 // startup convergence (ADR-026).
-func TestRestart01RebuiltEntryLeaseSkipsC4(t *testing.T) {
+func TestRebuiltEntryLease__SkipsForwardedRenewalAndKeepsTheEntry(t *testing.T) {
 	h := newHarness(t, false)
 
 	if err := h.sched.OnClaim(t.Context(), claimPayload("task-1")); err != nil {

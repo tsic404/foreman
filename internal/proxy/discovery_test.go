@@ -203,12 +203,12 @@ func TestDiscoveryEventRendersSetAndExclusions(t *testing.T) {
 	}
 }
 
-// TestC17EntryWithoutDisplayNameRefusesStartup pins the C-17 completeness
+// TestWorkspaceEntryWithoutDisplayName__StartupIsRefused pins the C-17 completeness
 // rule: the answer is the display-name authority for partition keys, so an
 // entry without a name is a malformed answer, not a seeded empty name. It
 // must refuse startup — seeding "" would read as "authority not answered" and
 // turn a genuinely absent partition key into a warn-and-boot unseeded one.
-func TestC17EntryWithoutDisplayNameRefusesStartup(t *testing.T) {
+func TestWorkspaceEntryWithoutDisplayName__StartupIsRefused(t *testing.T) {
 	for _, tc := range []struct{ name, body string }{
 		{"empty name", `[{"id":"ws-a","name":""}]`},
 		{"whitespace name", `[{"id":"ws-a","name":"  "}]`},

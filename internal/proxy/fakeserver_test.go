@@ -877,7 +877,10 @@ func TestS20GCCheckForwarded(t *testing.T) {
 	}
 }
 
-func TestS7PrepareLeaseForwardsC4(t *testing.T) {
+// TestPrepareLease__ForwardsToRealRuntimeAndRestampsLease pins S-7/C-4: the
+// lease renewal is forwarded to the real runtime id, and the local
+// keep-until moves to the renewal moment.
+func TestPrepareLease__ForwardsToRealRuntimeAndRestampsLease(t *testing.T) {
 	now := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
 	rig := newTestRigWithClock(t, func(stub *stubUpstream) { stubRegister(stub, "rid-real") },
 		testDiscovery(), func() time.Time { return now })

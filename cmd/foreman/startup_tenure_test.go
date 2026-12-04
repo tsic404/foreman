@@ -164,12 +164,12 @@ func putTenureRelease(t *testing.T, store *release.MemoryStore, cache *release.M
 	}
 }
 
-// TestColdStartC1IsCancelledWhenTheTenureEnds pins R8: the cold-start
+// TestColdStartTenureEnd__RegistrationIsCancelled pins R8: the cold-start
 // registration is bound to the source's tenure. An old holder already inside
 // a blocked C1 loses its lease, its request is cancelled, it returns no
 // declaration and registers no runtime; only the new holder registers and
 // publishes that source.
-func TestColdStartC1IsCancelledWhenTheTenureEnds(t *testing.T) {
+func TestColdStartTenureEnd__RegistrationIsCancelled(t *testing.T) {
 	store, mr := mainTenureStore(t)
 	leaderCfg := coordination.Config{
 		LeaseTTL:       300 * time.Millisecond,
