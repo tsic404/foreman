@@ -1,6 +1,6 @@
-// Parser cases for the census gate: the filename and header readers decide
-// every verdict the gate issues, so their edges are pinned here rather than
-// discovered by a silently degraded census.
+// Parser cases for the census gate: the filename, header and design readers
+// decide every verdict the gate issues, so their edges are pinned here rather
+// than discovered by a silently degraded census.
 package testinfra
 
 import (
@@ -17,17 +17,21 @@ func TestCaseTCID(t *testing.T) {
 		wantID string
 		wantOK bool
 	}{
-		{"tech_auth_01_credential_routing_test.go", "TC-tech-auth-01", true},
-		{"tech_multiws_02_cross_workspace_test.go", "TC-tech-multiws-02", true},
-		{"tech-cache-02-cluster.sh", "TC-tech-cache-02", true},
-		{"uat-recovery-01-cluster.sh", "TC-uat-recovery-01", true},
+		{"tc01_readiness_test.go", "TC01", true},
+		{"tc_job_08_fixed_carrier_test.go", "TC-JOB-08", true},
+		{"tc_auth_11_token_lifecycle_test.go", "TC-AUTH-11", true},
+		{"tc_model_09_relay_test.go", "TC-MODEL-09", true},
+		{"tc12_download_isolation_test.go", "TC12", true},
+		{"tc09_cache_01_cluster.sh", "TC09", true},
+		{"tc_job_09_download_test.go", "TC-JOB-09", true},
 		{"uat-lib.sh", "", false},
+		{"uat-recovery-01-cluster.sh", "", false},
 		{"deploy_shared_state_probe_test.go", "", false},
-		{"tech_multi_assembly_test.go", "", false},
-		{"tech_auth_1_short_test.go", "", false},
-		{"tech_auth_010_long_test.go", "", false},
-		{"misc_tech_auth_01_test.go", "", false},
-		{"tech_auth_01_test.go.bak", "", false},
+		{"tc_short_test.go", "", false},
+		{"tc_job_8_short_test.go", "", false},
+		{"tc_job_008_long_test.go", "", false},
+		{"misc_tc01_test.go", "", false},
+		{"tc01_test.go.bak", "", false},
 	}
 	for _, tc := range cases {
 		gotID, gotOK := caseTCID(tc.name)
@@ -37,7 +41,7 @@ func TestCaseTCID(t *testing.T) {
 	}
 }
 
-func TestLeadingTCIDs(t *testing.T) {
+func TestLeadingTCTokens(t *testing.T) {
 	cases := []struct {
 		name    string
 		content string
@@ -45,27 +49,32 @@ func TestLeadingTCIDs(t *testing.T) {
 	}{
 		{
 			name:    "one declared number",
+			content: "// TC01 covers the readiness face.\npackage acceptance\n",
+			want:    []string{"TC01"},
+		},
+		{
+			name:    "several declared numbers are reported for the gate to reject",
+			content: "// TC-JOB-08 and TC-AUTH-11 share the window.\n// A second line may add TC09.\npackage acceptance\n",
+			want:    []string{"TC-JOB-08", "TC-AUTH-11", "TC09"},
+		},
+		{
+			name:    "a stale old number is still read",
 			content: "// TC-tech-auth-01 covers the routing face.\npackage acceptance\n",
 			want:    []string{"TC-tech-auth-01"},
 		},
 		{
-			name:    "several declared numbers",
-			content: "// TC-tech-job-01 and TC-tech-security-01 share the window.\n// A second line may add TC-tech-job-04.\npackage acceptance\n",
-			want:    []string{"TC-tech-job-01", "TC-tech-security-01", "TC-tech-job-04"},
-		},
-		{
 			name:    "numbers outside the leading block do not count",
-			content: "package acceptance\n\n// TC-tech-auth-01 appears too late.\n",
+			content: "package acceptance\n\n// TC01 appears too late.\n",
 			want:    nil,
 		},
 		{
-			name:    "ac references are not TC numbers",
-			content: "// Assembly evidence for AC-74…AC-78.\npackage acceptance\n",
+			name:    "AC references are not TC numbers",
+			content: "// Assembly evidence for V2-AC01 and V2-AC12.\npackage acceptance\n",
 			want:    nil,
 		},
 		{
 			name:    "a blank first line ends the block",
-			content: "\n// TC-tech-auth-01\npackage acceptance\n",
+			content: "\n// TC01\npackage acceptance\n",
 			want:    nil,
 		},
 	}
@@ -75,12 +84,12 @@ func TestLeadingTCIDs(t *testing.T) {
 			if err := os.WriteFile(path, []byte(tc.content), 0o600); err != nil {
 				t.Fatalf("write fixture: %v", err)
 			}
-			got, err := leadingTCIDs(path)
+			got, err := leadingTCTokens(path)
 			if err != nil {
-				t.Fatalf("leadingTCIDs: %v", err)
+				t.Fatalf("leadingTCTokens: %v", err)
 			}
 			if !slices.Equal(got, tc.want) {
-				t.Errorf("leadingTCIDs = %v, want %v", got, tc.want)
+				t.Errorf("leadingTCTokens = %v, want %v", got, tc.want)
 			}
 		})
 	}
@@ -136,67 +145,86 @@ func TestParseDesignMatrix(t *testing.T) {
 		wantErr bool
 	}{
 		{
-			name: "entries carry their own priority",
-			doc: "# Acceptance\n\n## 验收标准\n\n#### AC-01\n\n- **优先级**：P0\n\n" +
-				"## 用例\n\n#### TC-tech-auth-01\n\n- **AC**：AC-01\n- **优先级**：P0\n\n" +
-				"#### TC-uat-cache-01\n\n- **AC**：AC-80\n- **优先级**：P2\n",
-			want: map[string]string{"TC-tech-auth-01": "P0", "TC-uat-cache-01": "P2"},
+			name: "entries carry affiliation and priority on one line",
+			doc: "## 技术验收清点\n\n### TC01\n\n- 归属：V2-AC01；优先级 P0。\n\n" +
+				"### TC-uat-deploy\n\n- 归属：V2-AC03、V2-AC13；优先级 P1。\n",
+			want: map[string]string{"TC01": "P0", "TC-uat-deploy": "P1"},
 		},
 		{
-			name:    "an entry without a priority fails the shape",
-			doc:     "#### TC-tech-auth-01\n\n- **场景语义**\n  - 注册与心跳\n",
+			name:    "an entry without a declaration fails the shape",
+			doc:     "### TC01\n\n- 前置：something\n",
 			wantErr: true,
 		},
 		{
 			name:    "an unknown priority fails the shape",
-			doc:     "#### TC-tech-auth-01\n\n- **优先级**：P3\n",
+			doc:     "### TC01\n\n- 归属：V2-AC01；优先级 P3。\n",
 			wantErr: true,
 		},
 		{
 			name: "a repeated number fails instead of keeping the first",
-			doc: "#### TC-tech-auth-01\n\n- **优先级**：P0\n\n" +
-				"#### TC-tech-auth-01\n\n- **优先级**：P2\n",
+			doc: "### TC01\n\n- 归属：V2-AC01；优先级 P0。\n\n" +
+				"### TC01\n\n- 归属：V2-AC01；优先级 P2。\n",
 			wantErr: true,
 		},
 		{
-			name: "an entry with more than one priority fails",
-			doc: "#### TC-tech-auth-01\n\n- **优先级**：P0\n" +
-				"- **优先级**：P1\n",
+			name: "an entry with more than one declaration fails",
+			doc: "### TC01\n\n- 归属：V2-AC01；优先级 P0。\n" +
+				"- 归属：V2-AC02；优先级 P1。\n",
 			wantErr: true,
+		},
+		{
+			name: "a trailing note after the priority is allowed",
+			doc:  "### TC-JOB-08\n\n- 归属：V2-AC19；优先级 P0；承接后端选择与注册/执行失败判据。\n",
+			want: map[string]string{"TC-JOB-08": "P0"},
 		},
 		{
 			name: "a heading that names a number in another shape fails",
-			doc: "#### TC-tech-auth-01\n\n- **优先级**：P0\n\n" +
-				"#### TC-tech-auth-02 的补充说明\n\n- **优先级**：P0\n",
+			doc: "### TC01\n\n- 归属：V2-AC01；优先级 P0。\n\n" +
+				"### TC02 的补充说明\n\n- 归属：V2-AC01；优先级 P0。\n",
+			wantErr: true,
+		},
+		{
+			name:    "a fourth-level case heading fails",
+			doc:     "#### TC01\n\n- 归属：V2-AC01；优先级 P0。\n",
 			wantErr: true,
 		},
 		{
 			name: "a heading with a short number is not dropped",
-			doc: "#### TC-tech-auth-01\n\n- **优先级**：P0\n\n" +
-				"#### TC-tech-auth-1\n\n- **优先级**：P0\n",
+			doc: "### TC01\n\n- 归属：V2-AC01；优先级 P0。\n\n" +
+				"### TC-01\n\n- 归属：V2-AC01；优先级 P0。\n",
 			wantErr: true,
 		},
 		{
 			name: "a heading with a three-digit number is not dropped",
-			doc: "#### TC-tech-auth-01\n\n- **优先级**：P0\n\n" +
-				"#### TC-tech-auth-001\n\n- **优先级**：P0\n",
+			doc: "### TC01\n\n- 归属：V2-AC01；优先级 P0。\n\n" +
+				"### TC001\n\n- 归属：V2-AC01；优先级 P0。\n",
 			wantErr: true,
 		},
 		{
-			name: "a heading with upper-case letters is not dropped",
-			doc: "#### TC-tech-auth-01\n\n- **优先级**：P0\n\n" +
-				"#### TC-Tech-Auth-01\n\n- **优先级**：P0\n",
+			name: "a lower-case area segment is not a technical number",
+			doc: "### TC01\n\n- 归属：V2-AC01；优先级 P0。\n\n" +
+				"### TC-tech-auth-01\n\n- 归属：V2-AC01；优先级 P0。\n",
 			wantErr: true,
+		},
+		{
+			name: "the level-2 grouping heading is not a case",
+			doc:  "## TC-tech：跨组件成功与故障\n\n### TC01\n\n- 归属：V2-AC01；优先级 P0。\n",
+			want: map[string]string{"TC01": "P0"},
+		},
+		{
+			name: "a deeper heading does not end the entry",
+			doc:  "### TC01\n\n#### 说明\n\n- 归属：V2-AC01；优先级 P0。\n",
+			want: map[string]string{"TC01": "P0"},
 		},
 		{
 			name: "text outside any entry is ignored",
-			doc:  "> intro quoting TC-tech-auth-01\n\n- **优先级**：P1\n",
+			doc:  "> intro quoting TC01\n\n- 归属：V2-AC01；优先级 P1。\n",
 			want: map[string]string{},
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got, order, err := parseDesignMatrix("acceptance.md", []byte(tc.doc))
+			got, order, _, err := parseDesignMatrix("acceptance.md", []byte(tc.doc))
 			if tc.wantErr {
 				if err == nil {
 					t.Fatalf("parseDesignMatrix accepted a document the census cannot decide: %v", got)
@@ -210,8 +238,13 @@ func TestParseDesignMatrix(t *testing.T) {
 				t.Fatalf("parseDesignMatrix read %d entries, want %d: %v", len(got), len(tc.want), got)
 			}
 			for id, priority := range tc.want {
-				if got[id] != priority {
-					t.Errorf("%s priority = %q, want %q", id, got[id], priority)
+				entry, ok := got[id]
+				if !ok {
+					t.Errorf("parseDesignMatrix dropped %s", id)
+					continue
+				}
+				if entry.priority != priority {
+					t.Errorf("%s priority = %q, want %q", id, entry.priority, priority)
 				}
 			}
 			if len(order) != len(got) {

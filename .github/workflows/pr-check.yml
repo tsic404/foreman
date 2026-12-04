@@ -53,14 +53,6 @@ jobs:
       - name: Build
         run: go build ./...
 
-      - name: Design-repo state scan (F7)
-        # The design repository lives on a LAN-only Gitea instance a hosted
-        # runner cannot reach; the F7 input travels in-repo as a
-        # commit-pinned bundle, and the scan fails rather than skips without
-        # one. Its own step keeps the verdict visible in the run log (the
-        # full test step below runs it too).
-        run: go test ./tests/acceptance -run '^TestForbidden07DesignRepoHoldsNoRuntimeState$' -count=1 -v
-
       - name: Acceptance matrix census
         # The design repository lives on a LAN-only Gitea instance a hosted
         # runner cannot reach, so the table travels in-repo as a
