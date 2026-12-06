@@ -176,13 +176,16 @@ type EnvironmentChoice struct {
 }
 
 // CLIFacts are the two published CLI lines' versions and digests for the
-// target platform.
+// target platform. Libc names the runtime family that qualified each choice:
+// empty for a static payload or an artifact that declares none.
 type CLIFacts struct {
 	Platform       string `json:"platform"`
 	MulticaVersion string `json:"multica_version,omitempty"`
 	MulticaDigest  string `json:"multica_sha256,omitempty"`
+	MulticaLibc    string `json:"multica_libc,omitempty"`
 	AgentVersion   string `json:"agent_version,omitempty"`
 	AgentDigest    string `json:"agent_sha256,omitempty"`
+	AgentLibc      string `json:"agent_libc,omitempty"`
 }
 
 // ConfigFacts are the selected Agent configuration reference. Readability is
@@ -788,16 +791,18 @@ func (s *Service) resolveCLIAndConfig(ctx context.Context, res *Resolution, req 
 		})
 	} else {
 		version, digests, ok := s.cfg.Releases.CurrentRelease(ctx, req.ServerID, release.KindMultica, "")
-		if !ok || digests[s.cfg.Platform] == "" {
+		digest, libc, found := release.SelectDigest(digests, s.cfg.Platform, s.cfg.ClientLibcs)
+		if !ok || !found {
 			blocked = true
 			res.Findings = append(res.Findings, Finding{
 				Code: "multica_cli_missing", Field: "platform",
-				Message:     fmt.Sprintf("the published Multica CLI has no artifact for %s", s.cfg.Platform),
+				Message:     s.missingCLI("the published Multica CLI"),
 				Remediation: remediationCLIs,
 			})
 		} else {
 			res.CLIs.MulticaVersion = version
-			res.CLIs.MulticaDigest = digests[s.cfg.Platform]
+			res.CLIs.MulticaDigest = digest
+			res.CLIs.MulticaLibc = libc
 		}
 		if provider == "" {
 			blocked = true
@@ -807,16 +812,18 @@ func (s *Service) resolveCLIAndConfig(ctx context.Context, res *Resolution, req 
 			})
 		} else {
 			agentVersion, agentDigests, agentOK := s.cfg.Releases.CurrentRelease(ctx, req.ServerID, release.KindAgent, provider)
-			if !agentOK || agentDigests[s.cfg.Platform] == "" {
+			agentDigest, agentLibc, agentFound := release.SelectDigest(agentDigests, s.cfg.Platform, s.cfg.ClientLibcs)
+			if !agentOK || !agentFound {
 				blocked = true
 				res.Findings = append(res.Findings, Finding{
 					Code: "agent_cli_missing", Field: "platform",
-					Message:     fmt.Sprintf("the published Agent CLI for %q has no artifact for %s", provider, s.cfg.Platform),
+					Message:     s.missingCLI(fmt.Sprintf("the published Agent CLI for %q", provider)),
 					Remediation: remediationCLIs,
 				})
 			} else {
 				res.CLIs.AgentVersion = agentVersion
-				res.CLIs.AgentDigest = agentDigests[s.cfg.Platform]
+				res.CLIs.AgentDigest = agentDigest
+				res.CLIs.AgentLibc = agentLibc
 			}
 		}
 	}
@@ -871,6 +878,17 @@ func (s *Service) resolveCLIAndConfig(ctx context.Context, res *Resolution, req 
 		}
 	}
 	return blocked
+}
+
+// missingCLI names the platform and, when the deployment declared any, the
+// runtimes it provides: a published line that only covers another runtime
+// family must read as a platform gap, not as a missing release.
+func (s *Service) missingCLI(subject string) string {
+	if len(s.cfg.ClientLibcs) == 0 {
+		return fmt.Sprintf("%s has no artifact for %s", subject, s.cfg.Platform)
+	}
+	return fmt.Sprintf("%s has no artifact for %s with a runtime this deployment provides (%s)",
+		subject, s.cfg.Platform, strings.Join(s.cfg.ClientLibcs, ", "))
 }
 
 func runtimeProvider(directory catalog.DirectoryView, runtimeID string) string {

@@ -127,13 +127,22 @@ spec:
             - name: FOREMAN_JOB_IMAGE
               # The rsbx carrier. The digest is the verified index the
               # deployer selected; each attempt freezes it (V2-C08). The
-              # carrier carries neither the Multica CLI nor an Agent CLI.
-              value: "ghcr.io/tsic404/rsbx@sha256:4885255c93cf61c0ccce8bf3e00da6da40628b5df4a5522102178b3f1975debf"
+              # carrier carries neither the Multica CLI nor an Agent CLI, but
+              # it does keep the musl runtime those CLIs link (see README
+              # §Images): without it a Job downloads the artifact and then
+              # fails at the loader, so it never registers.
+              value: "ghcr.io/tsic404/rsbx@sha256:35853bc31e9e7d514036ef2244a9a55c72e85a7891c3d9c7db7b2fe64eec7e38"
             # Foreman-owned runtime image: an init container copies the
             # Job-side supervisor from it into the carrier. It is not the Job
             # carrier and carries no CLI.
             - name: FOREMAN_JOB_RUNTIME_IMAGE
               value: "ghcr.io/tsic404/foreman:latest"
+            # What the carrier above provides, in preference order. A
+            # published CLI that only ships an artifact for another runtime
+            # family is refused at publish and at claim (V2-C10/C20); the Job
+            # then verifies the loader the frozen artifact names exists.
+            - name: FOREMAN_JOB_CLIENT_LIBCS
+              value: "glibc,musl"
             # Per-attempt budget for the two frozen CLI downloads, separate
             # from heartbeat / lease / result budgets (V2-C28).
             - name: FOREMAN_JOB_CLI_BUDGET_BYTES

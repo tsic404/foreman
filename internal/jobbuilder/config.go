@@ -19,6 +19,7 @@ const (
 	EnvJobNamespace        = "FOREMAN_JOB_NAMESPACE"
 	EnvJobImage            = "FOREMAN_JOB_IMAGE"
 	EnvJobRuntimeImage     = "FOREMAN_JOB_RUNTIME_IMAGE"
+	EnvJobClientLibcs      = "FOREMAN_JOB_CLIENT_LIBCS"
 	EnvJobCLIBudget        = "FOREMAN_JOB_CLI_BUDGET_BYTES"
 	EnvJobTokenTTL         = "FOREMAN_JOB_TOKEN_TTL"
 	EnvPreferNodeReuse     = "FOREMAN_PREFER_NODE_REUSE"
@@ -35,12 +36,18 @@ const (
 	DefaultJobNamespace = "multica-agents"
 	// DefaultJobImage is the rsbx carrier the Job runs. The digest is the
 	// verified index digest; the attempt binding freezes it per attempt
-	// (V2-C08). The carrier carries no Multica or Agent CLI.
-	DefaultJobImage = "ghcr.io/tsic404/rsbx@sha256:4885255c93cf61c0ccce8bf3e00da6da40628b5df4a5522102178b3f1975debf"
+	// (V2-C08). The carrier carries no Multica or Agent CLI, but it does keep
+	// the runtime those CLIs link (musl loader, libc, libstdc++, libgcc): a
+	// carrier without it verifies the download and then fails at the loader.
+	DefaultJobImage = "ghcr.io/tsic404/rsbx@sha256:35853bc31e9e7d514036ef2244a9a55c72e85a7891c3d9c7db7b2fe64eec7e38"
 	// DefaultJobRuntimeImage carries foreman-job (the Job-side supervisor) and
 	// the deployment adapters. It is not the Job carrier: an init container
 	// copies the supervisor into an emptyDir and the carrier executes it.
 	DefaultJobRuntimeImage = "ghcr.io/tsic404/foreman:latest"
+	// DefaultClientLibcs is what the shipped carrier provides: Debian's glibc
+	// plus the musl runtime the published Agent CLIs link. The order is the
+	// preference a release with one artifact per family is resolved by.
+	DefaultClientLibcs = "glibc,musl"
 	// DefaultCLIBudgetBytes is the per-attempt download budget shared by the
 	// two frozen CLIs and their retries (V2-C09/C11).
 	DefaultCLIBudgetBytes int64 = 512 << 20
@@ -86,6 +93,11 @@ type Config struct {
 	// JobRuntimeImage is the Foreman-owned image an init container copies the
 	// Job-side supervisor from. It never carries a CLI.
 	JobRuntimeImage string
+	// ClientLibcs is FOREMAN_JOB_CLIENT_LIBCS: the runtime families the Job
+	// carrier provides, in preference order. A published CLI whose artifact
+	// links a family outside this set is neither published nor claimed
+	// (V2-C10/C20); the Job then verifies the loader it names exists.
+	ClientLibcs []string
 	// CLIBudgetBytes is the per-attempt CLI download budget.
 	CLIBudgetBytes int64
 	JobTokenTTL    time.Duration
@@ -251,6 +263,7 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		JobNamespace:    DefaultJobNamespace,
 		JobImage:        DefaultJobImage,
 		JobRuntimeImage: DefaultJobRuntimeImage,
+		ClientLibcs:     strings.Split(DefaultClientLibcs, ","),
 		CLIBudgetBytes:  DefaultCLIBudgetBytes,
 		JobTokenTTL:     DefaultJobTokenTTL,
 		ServerURL:       DefaultJobServerURL,
@@ -276,6 +289,13 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 	}
 	if v := strings.TrimSpace(getenv(EnvJobRuntimeImage)); v != "" {
 		cfg.JobRuntimeImage = v
+	}
+	if raw := strings.TrimSpace(getenv(EnvJobClientLibcs)); raw != "" {
+		libcs, err := parseClientLibcs(raw)
+		if err != nil {
+			return Config{}, fmt.Errorf("%s: %w", EnvJobClientLibcs, err)
+		}
+		cfg.ClientLibcs = libcs
 	}
 	if raw := strings.TrimSpace(getenv(EnvJobCLIBudget)); raw != "" {
 		budget, err := strconv.ParseInt(raw, 10, 64)
@@ -328,4 +348,28 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		cfg.PolicyNameResolutionTimeout = window
 	}
 	return cfg, nil
+}
+
+// parseClientLibcs reads the comma-separated runtime families the carrier
+// provides. Order is meaningful (it is the resolution preference), duplicates
+// are dropped, and an empty or blank entry is a deployment error rather than a
+// silently ignored token.
+func parseClientLibcs(raw string) ([]string, error) {
+	seen := map[string]bool{}
+	libcs := make([]string, 0, 2)
+	for _, field := range strings.Split(raw, ",") {
+		libc := strings.ToLower(strings.TrimSpace(field))
+		switch {
+		case libc == "":
+			return nil, fmt.Errorf("empty runtime family in %q", raw)
+		case seen[libc]:
+			continue
+		}
+		seen[libc] = true
+		libcs = append(libcs, libc)
+	}
+	if len(libcs) == 0 {
+		return nil, fmt.Errorf("no runtime family in %q", raw)
+	}
+	return libcs, nil
 }

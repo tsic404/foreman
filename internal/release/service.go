@@ -25,6 +25,10 @@ type Config struct {
 	// Verifier judges one artifact. A zero Verifier fails every release
 	// closed, which is the safe answer for a process with no fetcher.
 	Verifier Verifier
+	// ClientLibcs is what the deployment's Job carrier provides, in
+	// preference order. Adapter lookups resolve a release that publishes one
+	// artifact per runtime family through it (V2-C08/C10).
+	ClientLibcs []string
 	// Artifacts is the verified-byte cache consumers read. It defaults to
 	// Verifier.Cache.
 	Artifacts ArtifactCache
@@ -786,14 +790,12 @@ func (s *Service) AdapterForPlatform(ctx context.Context, serverID, cliID, platf
 			// A missing platform is not a wildcard: the caller must name the
 			// payload platform, or resolve the binding before asking.
 			return definition.Adapter, "", true
-		} else {
-			for _, artifact := range definition.Current.Artifacts {
-				if artifact.Platform.Key() == strings.ToLower(platform) {
-					digest = artifact.Digest
-					break
-				}
-			}
 		}
+		digests := make(map[string]string, len(definition.Current.Artifacts))
+		for _, artifact := range definition.Current.Artifacts {
+			digests[artifact.Platform.Key()] = artifact.Digest
+		}
+		digest, _, _ = SelectDigest(digests, platform, s.cfg.ClientLibcs)
 	}
 	return definition.Adapter, digest, true
 }

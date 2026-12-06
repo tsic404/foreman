@@ -46,8 +46,10 @@ type EnvironmentBinding struct {
 	AgentBackend        string
 	MulticaVersion      string
 	MulticaDigest       string
+	MulticaLibc         string
 	AgentVersion        string
 	AgentDigest         string
+	AgentLibc           string
 	ConfigRevision      uint64
 	ConfigSecretRef     string
 	ConfigFileName      string

@@ -35,6 +35,7 @@ const acceptanceMatrixDesignAnchor = "4b1de39c8de0466bc0a6c6ae33f272645eecb4a4"
 // suite is judged by real deployment journeys, so its carriers are not part of
 // the technical census either.
 var acceptanceFixtures = map[string]bool{
+	"deploy_manifest_client_runtime_guard_test.go":        true,
 	"deploy_manifest_control_plane_scratch_guard_test.go": true,
 	"deploy_manifest_probe_window_guard_test.go":          true,
 	"deploy_manifest_runtime_declaration_guard_test.go":   true,
