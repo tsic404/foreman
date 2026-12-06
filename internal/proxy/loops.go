@@ -191,9 +191,22 @@ func (l *ClaimLoop) awaitLeader(ctx context.Context) bool {
 	return tenure.Await(ctx, l.leader)
 }
 
+// claimRoundFence is the scheduler's optional pause fence. When present, the
+// whole budget→reserve→C3→hand-over sequence holds it, so a migration cutover
+// that closes the gate cannot return while a round is still able to land an
+// attempt behind its drain. Deployments whose scheduler does not expose the
+// fence keep the pre-existing behaviour.
+type claimRoundFence interface {
+	BeginClaimRound() func()
+}
+
 // iterate runs one claim round: budget → reserve → C3 → OnClaimReserved per
 // task, returning the reservations C3 did not fill.
 func (l *ClaimLoop) iterate(ctx context.Context) error {
+	if fence, ok := l.sched.(claimRoundFence); ok {
+		done := fence.BeginClaimRound()
+		defer done()
+	}
 	n := l.sched.ClaimBudget()
 	if n == 0 {
 		return nil

@@ -43,7 +43,7 @@ func cmdEnvironmentRegistration(id string) environment.Registration {
 	}
 }
 
-func TestNewAdminRootSplitsEnvironmentFromManagementPaths(t *testing.T) {
+func TestNewAdminRoot__SplitsSubtreesFromManagementPaths(t *testing.T) {
 	managementAdmin := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte("management"))
 	})
@@ -53,7 +53,10 @@ func TestNewAdminRootSplitsEnvironmentFromManagementPaths(t *testing.T) {
 	rulesAdmin := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte("rules"))
 	})
-	root := newAdminRoot(managementAdmin, environmentAdmin, rulesAdmin)
+	migrationAdmin := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("migration"))
+	})
+	root := newAdminRoot(managementAdmin, environmentAdmin, rulesAdmin, migrationAdmin)
 	for _, tc := range []struct {
 		path string
 		want string
@@ -65,6 +68,9 @@ func TestNewAdminRootSplitsEnvironmentFromManagementPaths(t *testing.T) {
 		{path: "/admin/rules", want: "rules"},
 		{path: "/admin/rules/preview", want: "rules"},
 		{path: "/admin/readiness", want: "rules"},
+		{path: "/admin/migration/imports", want: "migration"},
+		{path: "/admin/migration/imports/mig-1/cutover", want: "migration"},
+		{path: "/admin/migration/claims", want: "migration"},
 		{path: "/admin/servers", want: "management"},
 		{path: "/admin/overview", want: "management"},
 		{path: "/admin/audit", want: "management"},

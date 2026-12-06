@@ -270,6 +270,15 @@ spec:
               value: "/var/lib/foreman/agent-configs.json"
             - name: FOREMAN_DISCOVERY_STATE_FILE
               value: "/var/lib/foreman/discovery.json"
+            # Import drafts and the cutover pause verdict live on the same
+            # writable emptyDir, so a failed cutover comes back up paused
+            # instead of claiming on the rolled-back configuration.
+            - name: FOREMAN_MIGRATION_STATE_FILE
+              value: "/var/lib/foreman/migrations.json"
+            # In-flight drain budget of one cutover. A request may raise it,
+            # up to one hour; a fresh install never uses it.
+            - name: FOREMAN_MIGRATION_DRAIN_TIMEOUT
+              value: "2m"
             # Verified CLI bytes are content-addressed by release domain and
             # digest on the same writable emptyDir. Only a fully verified
             # payload enters the cache; a damaged entry is refetched.

@@ -303,6 +303,9 @@ type Scheduler struct {
 	metrics Metrics
 	log     *slog.Logger
 
+	// claims is the migration cutover's dispatch gate; its zero value is open.
+	claims claimPause
+
 	probes         *registry.ProbeRegistry
 	reconciler     Reconciler
 	pendingReports PendingReportQueue
@@ -490,6 +493,9 @@ func (s *Scheduler) Start(ctx context.Context) error {
 // min(max-inflight − inflight, claim-batch-max). Queueing stays on the
 // server; Foreman never pre-fetches (AC-02).
 func (s *Scheduler) ClaimBudget() int {
+	if s.claimsPaused() {
+		return 0
+	}
 	if s.shared != nil {
 		if s.leaderHeld != nil && !s.leaderHeld() {
 			return 0
@@ -521,6 +527,9 @@ func (s *Scheduler) ClaimBudget() int {
 // budget. Sizing the caps to sum below the global cap is deployment advice,
 // not a precondition: it keeps a third workspace from starving.
 func (s *Scheduler) ClaimBudgetFor(workspaceID string) int {
+	if s.claimsPaused() {
+		return 0
+	}
 	if s.shared != nil {
 		if s.leaderHeld != nil && !s.leaderHeld() {
 			return 0
