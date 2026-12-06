@@ -42,6 +42,7 @@ func newCLISurface(
 	catalogAdmin http.Handler,
 	clientSet *proxy.ClientSet,
 	reg *registry.Registry,
+	clientLibcs []string,
 	log *slog.Logger,
 ) (http.Handler, *release.Service, *discovery.Service, *agentconfig.Service, error) {
 	releaseStore, err := release.NewFileStore(statePath(getenv, EnvCLIStateFile, defaultCLIStateFile))
@@ -53,12 +54,13 @@ func newCLISurface(
 		return nil, nil, nil, nil, err
 	}
 	releaseService, err := release.New(release.Config{
-		Store:     releaseStore,
-		Verifier:  release.Verifier{Fetcher: release.NewHTTPFetcher(), Cache: artifactCache},
-		Artifacts: artifactCache,
-		Directory: releaseDirectory{catalog: catalogService},
-		Runs:      releaseRunIndex{registry: reg, sourceID: runSourceResolver(catalogService, clientSet)},
-		Logger:    log,
+		Store:       releaseStore,
+		Verifier:    release.Verifier{Fetcher: release.NewHTTPFetcher(), Cache: artifactCache, Libcs: clientLibcs},
+		Artifacts:   artifactCache,
+		ClientLibcs: clientLibcs,
+		Directory:   releaseDirectory{catalog: catalogService},
+		Runs:        releaseRunIndex{registry: reg, sourceID: runSourceResolver(catalogService, clientSet)},
+		Logger:      log,
 	})
 	if err != nil {
 		return nil, nil, nil, nil, err

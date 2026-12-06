@@ -125,3 +125,51 @@ jobs:
             --provenance=false \
             --output type=cacheonly \
             dist
+
+  carrier:
+    # The Job carrier is the one external artifact this repository's defaults
+    # point at, and its bytes decide whether a Job can start the Agent CLI at
+    # all: the download and the digest verification both pass on a carrier
+    # without the runtime, and the failure only appears at the loader inside
+    # the Job (TSI-4964). The unit guards pin the reference and the declared
+    # runtime set; this job is the only one that judges the image itself.
+    name: Carrier runtime
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: The pinned digest is the contract default
+        run: |
+          set -euo pipefail
+          pinned=$(sed -n 's/^[[:space:]]*value: "\(ghcr\.io\/tsic404\/rsbx@sha256:[0-9a-f]\{64\}\)"$/\1/p' deploy/30-foreman.yaml)
+          default=$(sed -n 's/^[[:space:]]*DefaultJobImage = "\(ghcr\.io\/tsic404\/rsbx@sha256:[0-9a-f]\{64\}\)"$/\1/p' internal/jobbuilder/config.go)
+          test -n "$pinned"
+          test -n "$default"
+          if [ "$pinned" != "$default" ]; then
+            echo "::error title=Carrier mismatch::deploy/30-foreman.yaml pins $pinned, internal/jobbuilder/config.go defaults to $default"
+            exit 1
+          fi
+          printf 'carrier=%s\n' "$pinned" >>"$GITHUB_ENV"
+
+      - name: The carrier keeps the runtime its published CLIs link
+        # A frozen Agent CLI is musl-linked (omp 19.4.0: interpreter
+        # /lib/ld-musl-x86_64.so.1, NEEDED libstdc++.so.6 and
+        # libc.musl-x86_64.so.1). The loader resolves those through the musl
+        # search path, so the files have to be in the carrier and the libc
+        # soname has to be the loader under another name. `--list` is the
+        # loader's own resolution: it fails on a missing dependency, which is
+        # the failure this check exists to catch before merge.
+        run: |
+          set -euo pipefail
+          docker pull "$carrier"
+          docker run --rm --entrypoint /bin/bash "$carrier" -c '
+            set -e
+            test -x /lib/ld-musl-x86_64.so.1
+            test -L /lib/libc.musl-x86_64.so.1
+            test "$(readlink /lib/libc.musl-x86_64.so.1)" = /lib/ld-musl-x86_64.so.1
+            test -f /usr/lib/libstdc++.so.6
+            test -f /usr/lib/libgcc_s.so.1
+            listing=$(/lib/ld-musl-x86_64.so.1 --list /usr/lib/libstdc++.so.6)
+            printf "%s\n" "$listing" | grep -q "libc.musl-x86_64.so.1"
+            printf "%s\n" "$listing" | grep -q "libgcc_s.so.1"
+          '

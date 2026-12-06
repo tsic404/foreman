@@ -377,7 +377,7 @@ func run() error {
 	// CLI release pointers, Agent configuration revisions and the restricted
 	// discovery face. They share the ops credential and the console page
 	// beside the catalog surface; each keeps its own route table.
-	managementAdmin, releaseService, discoveryService, configService, err := newCLISurface(getenv, catalogService, catalogAdmin, clientSet, reg, baseLog)
+	managementAdmin, releaseService, discoveryService, configService, err := newCLISurface(getenv, catalogService, catalogAdmin, clientSet, reg, jbCfg.ClientLibcs, baseLog)
 	if err != nil {
 		return err
 	}
@@ -415,7 +415,7 @@ func run() error {
 		func(ctx context.Context, workspaceID string) (string, bool) {
 			serverID, ok := claimSourceID(ctx, workspaceID)
 			return string(serverID), ok
-		}, schedCfg.JobNamespace, baseLog)
+		}, schedCfg.JobNamespace, jbCfg.ClientLibcs, baseLog)
 	if err != nil {
 		return err
 	}

@@ -344,6 +344,11 @@ type Config struct {
 	References *environment.MemoryRuleReferences
 	// Platform is the target OS/architecture the two CLIs must publish for.
 	Platform string
+	// ClientLibcs is what the deployment's Job carrier provides, in preference
+	// order (V2-C08/C10). A release that publishes one artifact per runtime
+	// family is resolved through this set; empty means only an artifact that
+	// declares no runtime is accepted for the platform.
+	ClientLibcs []string
 	// JobNamespace is the fixed template's namespace, projected by preview.
 	JobNamespace string
 	// Clock is the service's single clock seam.

@@ -85,9 +85,9 @@ func fixedAttemptSpec(e registry.TaskEntry, binding EnvironmentBinding, jobImage
 		Image: image, ImageDigest: imageDigest, Platform: binding.Platform,
 		ProxyURL: proxyURL, CLIBudgetBytes: cliBudget,
 		CLIs: []attempt.CLI{
-			{Kind: attempt.KindMultica, Version: binding.MulticaVersion, Platform: binding.Platform, Digest: multicaDigest,
+			{Kind: attempt.KindMultica, Version: binding.MulticaVersion, Platform: binding.Platform, LibC: binding.MulticaLibc, Digest: multicaDigest,
 				DownloadURL: cliDownloadAddress(proxyURL, attempt.KindMultica, "", binding.MulticaVersion, platformOS, platformArch, multicaDigest)},
-			{Kind: attempt.KindAgent, Backend: binding.AgentBackend, Version: binding.AgentVersion, Platform: binding.Platform, Digest: agentDigest,
+			{Kind: attempt.KindAgent, Backend: binding.AgentBackend, Version: binding.AgentVersion, Platform: binding.Platform, LibC: binding.AgentLibc, Digest: agentDigest,
 				DownloadURL: cliDownloadAddress(proxyURL, attempt.KindAgent, binding.AgentBackend, binding.AgentVersion, platformOS, platformArch, agentDigest)},
 		},
 	}

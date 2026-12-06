@@ -77,7 +77,10 @@ type Candidate struct {
 }
 
 // Verification is one platform's verdict. Machine is the executable header's
-// architecture, kept so an operator can see why a file was refused.
+// architecture, kept so an operator can see why a file was refused. Libc is
+// the runtime family the artifact actually links, derived from its program
+// interpreter: empty for a static payload, and the fact the client platform is
+// checked against (V2-C20).
 type Verification struct {
 	Platform   Platform  `json:"platform"`
 	OK         bool      `json:"ok"`
@@ -85,6 +88,7 @@ type Verification struct {
 	Digest     string    `json:"sha256,omitempty"`
 	Size       int64     `json:"size,omitempty"`
 	Machine    string    `json:"machine,omitempty"`
+	Libc       string    `json:"libc,omitempty"`
 	VerifiedAt time.Time `json:"verified_at"`
 }
 

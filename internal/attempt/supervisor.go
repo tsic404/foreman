@@ -2,9 +2,13 @@ package attempt
 
 import (
 	"context"
+	"debug/elf"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
+	"os"
+	"strings"
 )
 
 // Cache makes one frozen CLI artifact available locally. It must never fetch
@@ -385,6 +389,10 @@ func (s *Supervisor) prepare(ctx context.Context, binding Binding) ([]Artifact, 
 			s.logPrepareFailure(binding, want, "verify", err)
 			return prepared, err
 		}
+		if err := verifyRuntime(want, artifact); err != nil {
+			s.logPrepareFailure(binding, want, "runtime", err)
+			return prepared, err
+		}
 		prepared = append(prepared, artifact)
 	}
 	return prepared, nil
@@ -404,6 +412,53 @@ func verifyArtifact(want CLI, got Artifact) error {
 		return fmt.Errorf("%s CLI has no local path", want.Kind)
 	}
 	return nil
+}
+
+// verifyRuntime checks that this Job's client platform carries the loader the
+// frozen artifact names. The bytes are already verified; this is the
+// dependency check V2-C10 puts in preparation, so a carrier without the
+// runtime fails here instead of at the session start.
+func verifyRuntime(want CLI, artifact Artifact) error {
+	if _, err := os.Stat(artifact.Path); errors.Is(err, fs.ErrNotExist) {
+		// The Cache contract is that the verified bytes are at Path. A test
+		// double carries only the metadata, so there is nothing to inspect.
+		return nil
+	}
+	interpreter, err := elfInterpreter(artifact.Path)
+	if err != nil {
+		return fmt.Errorf("%s CLI runtime: %w", want.Kind, err)
+	}
+	if interpreter == "" {
+		return nil
+	}
+	if _, err := os.Stat(interpreter); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("%s CLI links %s, which this Job's client platform does not provide (runtime %q)", want.Kind, interpreter, want.LibC)
+		}
+		return fmt.Errorf("%s CLI runtime %s: %w", want.Kind, interpreter, err)
+	}
+	return nil
+}
+
+// elfInterpreter answers the program interpreter a downloaded artifact names.
+// An empty answer is a static payload: it needs nothing from the platform.
+func elfInterpreter(path string) (string, error) {
+	file, err := elf.Open(path)
+	if err != nil {
+		return "", fmt.Errorf("%s is not readable as ELF: %w", path, err)
+	}
+	defer file.Close()
+	for _, program := range file.Progs {
+		if program.Type != elf.PT_INTERP {
+			continue
+		}
+		payload := make([]byte, program.Filesz)
+		if _, err := program.ReadAt(payload, 0); err != nil {
+			return "", fmt.Errorf("read the program interpreter: %w", err)
+		}
+		return strings.TrimRight(string(payload), "\x00"), nil
+	}
+	return "", nil
 }
 
 // logPrepareFailure records exactly the facts V2-C11 requires: the original

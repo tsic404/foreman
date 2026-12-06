@@ -40,6 +40,7 @@ func newRulesSurface(
 	runtimeIdentity func(runtimeID string) (string, bool),
 	sourceID func(context.Context, string) (string, bool),
 	jobNamespace string,
+	clientLibcs []string,
 	log *slog.Logger,
 ) (*rules.Service, http.Handler, error) {
 	store, err := rules.NewFileStore(statePath(getenv, EnvRulesStateFile, defaultRulesStateFile))
@@ -58,6 +59,7 @@ func newRulesSurface(
 		Sessions:        rules.NewMemorySessionIndex(1024),
 		References:      environmentService.RuleReferenceIndex(),
 		Platform:        runtime.GOOS + "/" + runtime.GOARCH,
+		ClientLibcs:     clientLibcs,
 		JobNamespace:    jobNamespace,
 		Logger:          log,
 	})
@@ -119,8 +121,10 @@ func (b rulesBinder) Bind(ctx context.Context, request scheduler.EnvironmentRequ
 		AgentBackend:    binding.Resolution.Provider,
 		MulticaVersion:  binding.Resolution.CLIs.MulticaVersion,
 		MulticaDigest:   binding.Resolution.CLIs.MulticaDigest,
+		MulticaLibc:     binding.Resolution.CLIs.MulticaLibc,
 		AgentVersion:    binding.Resolution.CLIs.AgentVersion,
 		AgentDigest:     binding.Resolution.CLIs.AgentDigest,
+		AgentLibc:       binding.Resolution.CLIs.AgentLibc,
 		ConfigRevision:  binding.Resolution.Config.Revision,
 		ConfigSecretRef: binding.Resolution.Config.SecretRef,
 		ConfigFileName:  binding.Resolution.Config.FileName,

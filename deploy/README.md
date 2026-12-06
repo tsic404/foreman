@@ -671,7 +671,7 @@ rsbx carrier the Job executes. They have different jobs.
 | Image | Built here | What it carries |
 |---|---|---|
 | `ghcr.io/tsic404/foreman` | yes | the server, the Job-side supervisor `foreman-job`, `foreman-gc`, and the reference Job execution adapters |
-| `ghcr.io/tsic404/rsbx` | no | the rsbx client; no Multica CLI and no Agent CLI |
+| `ghcr.io/tsic404/rsbx` | no | the rsbx client and the musl runtime the published Agent CLIs link; no Multica CLI and no Agent CLI |
 
 `foreman` is published as a **multi-platform manifest list** (`linux/amd64` +
 `linux/arm64`) by `.github/workflows/build-foreman.yml`, which is the whole
@@ -690,6 +690,34 @@ carries only a `linux/amd64` manifest, so a binding's client platform must
 match a platform the digest actually publishes; the Job's node selector copies
 the frozen platform's architecture. Before pinning a different rsbx digest,
 check its manifest list; do not infer the platform from the node pool.
+
+**The carrier keeps the runtime its artifacts link.** A frozen Agent CLI is a
+published binary, not something built here: omp 19.4.0's ELF names
+`/lib/ld-musl-x86_64.so.1` as its program interpreter and links
+`libstdc++.so.6` plus `libc.musl-x86_64.so.1`. The rsbx carrier is Debian, so
+it answers glibc only; the shipped digest therefore also carries the musl
+loader, its `libc.musl-x86_64.so.1` soname, and musl's `libstdc++.so.6` and
+`libgcc_s.so.1` beside the glibc pair. A carrier without them passes the
+download and fails at the loader, before registration — pinning this image
+means pinning that runtime too, so verify the image, not only its manifest
+list, before changing the digest.
+
+**The client platform's runtime set is declared, not assumed.**
+`FOREMAN_JOB_CLIENT_LIBCS` (default `glibc,musl`, in preference order) names
+what the carrier above provides. Publishing derives each artifact's program
+interpreter and runtime family from its bytes and refuses one that declares a
+different family or links one outside this set (V2-C20); the claim resolves a
+release that publishes one artifact per family through the same set, and the
+Job re-checks at preparation that the loader the frozen artifact names exists
+(V2-C10). A carrier that drops a family is therefore a deployment change, not
+a silent one: the affected artifacts are refused visibly instead of dying at
+the loader.
+
+The PR check's `Carrier runtime` job pulls the digest this file pins, requires
+that runtime set to resolve from the loader, and fails if
+`internal/jobbuilder/config.go` and this manifest name different digests. A
+carrier swapped for one without it therefore fails before merge, not inside a
+Job.
 
 **The supervisor is not part of the carrier.** A `job-runtime` init container
 runs from `FOREMAN_JOB_RUNTIME_IMAGE` (default `ghcr.io/tsic404/foreman:latest`)
