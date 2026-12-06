@@ -263,6 +263,11 @@ func run() error {
 		}
 	}
 	schedCfg.SourceWorkspaces = sourceWorkspaces
+	// A source-less identity keeps its historical empty scope; the claim path
+	// resolves the registered source it is served by (workspaceClaimScheduler)
+	// and records the pairing here. The binding is what lets the runtime face
+	// match a Job token signed in that source back to this client.
+	sourceBindings := proxy.NewSourceBindings()
 
 	// One fake client per workspace identity: every F→S call carries that
 	// workspace's credential and daemon identity (§1.1). The
@@ -310,7 +315,7 @@ func run() error {
 			// this client's own source/workspace. The upstream task id is only
 			// unique inside one server, so a bare lookup would be ambiguous
 			// exactly when two sources hold it (V2-C02/C03).
-			taskRuntimeResolver(reg, identity.SourceID, identity.WorkspaceID),
+			taskRuntimeResolver(reg, identity.SourceID, identity.WorkspaceID, sourceBindings),
 		)
 		if discoveryEvent != nil {
 			for _, ref := range discoveryEvent.Set {
@@ -326,6 +331,7 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	clientSet.SetSourceBindings(sourceBindings)
 	// Startup credential checks run before the policy gate: C-18 snapshots,
 	// and the workspace-scoped form's C-17 exact-set self-check, which also
 	// seeds each workspace's display name. The policy's partition keys
@@ -400,6 +406,10 @@ func run() error {
 	// reserves a slot through the same resolver; preview never does
 	// (04-architecture.md §3.4, 02-contracts V2-C01).
 	claimSourceID := runSourceResolver(catalogService, clientSet)
+	// The claim path's resolution, applied once at startup: a restart restores
+	// the attempts a previous run wrote under the resolved source, and their
+	// daemons must find this client before any new claim arrives.
+	bindDeclaredSources(context.Background(), clientSet, sourceBindings, claimSourceID, baseLog)
 	rulesService, rulesAdmin, err := newRulesSurface(getenv, environmentService, catalogService,
 		releaseService, configService, projects, clientSet.RuntimeIdentity,
 		func(ctx context.Context, workspaceID string) (string, bool) {
@@ -840,7 +850,10 @@ func run() error {
 			plane := proxy.NewControlPlane(proxy.ControlPlaneOptions{
 				ProxyConfig: proxyCfg,
 				Client:      c,
-				Scheduler:   workspaceClaimScheduler{sched: sched, sourceID: c.SourceID(), workspaceID: workspaceID},
+				Scheduler: workspaceClaimScheduler{
+					sched: sched, sourceID: c.SourceID(), workspaceID: workspaceID,
+					resolveSource: claimSourceID, bindings: sourceBindings,
+				},
 				Registry:    reg,
 				LeaseHooks:  sched,
 				Reporter:    reporter,
@@ -1115,6 +1128,37 @@ type workspaceClaimScheduler struct {
 	sched       *scheduler.Scheduler
 	sourceID    string
 	workspaceID string
+	// resolveSource is the rules resolver's own lookup: the registered source
+	// the workspace's Multica server is stored under. A source-less identity
+	// freezes that source on every new attempt, so the Job token, the attempt
+	// row and the CLI release domain name one source (V2-C09/C11/C20).
+	resolveSource func(context.Context, string) (catalog.ServerID, bool)
+	// bindings keeps the resolved source reachable for the runtime face, whose
+	// client key stays the configured empty source.
+	bindings *proxy.SourceBindings
+}
+
+// claimSource answers the source one claim freezes. A configured source is the
+// identity itself; a source-less identity takes the registered source of its
+// server URL, first from an earlier resolution and otherwise from the same
+// resolver the rules surface uses. No registered source (or an ambiguous one)
+// leaves the historical empty scope, which is the legacy form unchanged.
+func (w workspaceClaimScheduler) claimSource(ctx context.Context) string {
+	if w.sourceID != "" {
+		return w.sourceID
+	}
+	if bound := w.bindings.Source(w.workspaceID); bound != "" {
+		return bound
+	}
+	if w.resolveSource == nil {
+		return ""
+	}
+	sourceID, ok := w.resolveSource(ctx, w.workspaceID)
+	if !ok || sourceID == "" {
+		return ""
+	}
+	w.bindings.Bind(w.workspaceID, string(sourceID))
+	return string(sourceID)
 }
 
 func (w workspaceClaimScheduler) ClaimBudget() int { return w.sched.ClaimBudgetFor(w.workspaceID) }
@@ -1132,7 +1176,7 @@ func (w workspaceClaimScheduler) ReleaseSlots(ctx context.Context, reserved []sc
 }
 
 func (w workspaceClaimScheduler) OnClaimReserved(ctx context.Context, task json.RawMessage, reserved scheduler.SlotReservation, scope scheduler.ClaimScope) error {
-	return w.sched.OnClaimReservedInSource(ctx, w.sourceID, w.workspaceID, task, reserved, scope)
+	return w.sched.OnClaimReservedInSource(ctx, w.claimSource(ctx), w.workspaceID, task, reserved, scope)
 }
 
 // workspaceServer routes a task-addressed server call to the client of the
@@ -1274,18 +1318,25 @@ func attachRecoveredSource(
 // taskRuntimeResolver wires the frozen-runtime lookup into a client: the
 // production assembly and the regression test both build the option here, so
 // the partition is not re-created differently at each call site.
-func taskRuntimeResolver(reg *registry.Registry, sourceID, workspaceID string) proxy.Option {
-	return proxy.WithTaskRuntimeInScope(scopedTaskRuntime(reg, sourceID, workspaceID))
+func taskRuntimeResolver(reg *registry.Registry, sourceID, workspaceID string, bindings *proxy.SourceBindings) proxy.Option {
+	return proxy.WithTaskRuntimeInScope(scopedTaskRuntime(reg, sourceID, workspaceID, bindings))
 }
 
 // scopedTaskRuntime resolves a task's frozen dispatch record under one
 // client's own source/workspace. known=false means the scope holds no attempt
 // for the task: the callback must not borrow another source's entry or guess
 // the first declared runtime, because the same task id can be a different
-// attempt on another server (02-contracts V2-C02/C03).
-func scopedTaskRuntime(reg *registry.Registry, sourceID, workspaceID string) func(taskID string) (string, bool) {
+// attempt on another server (02-contracts V2-C02/C03). A source-less client
+// reads the one source its claim path resolved and bound: never a bare
+// task-id lookup, which could answer with another server's attempt.
+func scopedTaskRuntime(reg *registry.Registry, sourceID, workspaceID string, bindings *proxy.SourceBindings) func(taskID string) (string, bool) {
 	return func(taskID string) (string, bool) {
 		e, ok := reg.TaskInScope(sourceID, workspaceID, taskID)
+		if !ok && sourceID == "" {
+			if bound := bindings.Source(workspaceID); bound != "" {
+				e, ok = reg.TaskInScope(bound, workspaceID, taskID)
+			}
+		}
 		if !ok {
 			return "", false
 		}
