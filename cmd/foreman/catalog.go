@@ -116,6 +116,37 @@ func runSourceResolver(service *catalog.Service, clientSet *proxy.ClientSet) fun
 	}
 }
 
+// bindDeclaredSources records the registered source each source-less identity
+// is served by, through the claim path's own resolver. A restart restores the
+// attempts written under that source; binding them before the rebuild and the
+// claim loops start lets their daemons reach the client without waiting for a
+// new claim.
+func bindDeclaredSources(
+	ctx context.Context,
+	clients *proxy.ClientSet,
+	bindings *proxy.SourceBindings,
+	resolve func(context.Context, string) (catalog.ServerID, bool),
+	log *slog.Logger,
+) {
+	if clients == nil || bindings == nil || resolve == nil {
+		return
+	}
+	for _, client := range clients.All() {
+		if client.SourceID() != "" {
+			// A configured source already is the identity; nothing to resolve.
+			continue
+		}
+		sourceID, ok := resolve(ctx, client.WorkspaceID())
+		if !ok || sourceID == "" {
+			continue
+		}
+		bindings.Bind(client.WorkspaceID(), string(sourceID))
+		log.Info("source.bound",
+			"workspace_id", client.WorkspaceID(), "source_id", string(sourceID),
+			"detail", "the source-less identity adopts the registered source of its server URL")
+	}
+}
+
 // ownRuntimeIDs answers the real runtimes this deployment registered in one
 // source and workspace. Runtime ids are opaque and unique per upstream server,
 // so a source is matched by its URL: a different server's identically named

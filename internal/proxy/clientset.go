@@ -14,6 +14,10 @@ type ClientSet struct {
 	clients []*Client
 	byScope map[string]*Client
 	byID    map[string][]*Client
+	// bindings answers which registered source a source-less identity is
+	// served by; nil keeps the historical single-source form with no
+	// registered-source face.
+	bindings *SourceBindings
 
 	bundlesMu sync.Mutex
 	bundles   map[string]*SkillCache
@@ -49,6 +53,15 @@ func NewClientSet(clients ...*Client) (*ClientSet, error) {
 	return set, nil
 }
 
+// SetSourceBindings attaches the deployment's source bindings. It runs once
+// at assembly, before any control plane resolves a client by source.
+func (s *ClientSet) SetSourceBindings(bindings *SourceBindings) {
+	if s == nil {
+		return
+	}
+	s.bindings = bindings
+}
+
 // For returns the client bound to workspaceID when exactly one source serves
 // it. The legacy single-source deployment always has one.
 func (s *ClientSet) For(workspaceID string) (*Client, bool) {
@@ -67,7 +80,17 @@ func (s *ClientSet) ForSource(sourceID, workspaceID string) (*Client, bool) {
 	if s == nil {
 		return nil, false
 	}
-	client, ok := s.byScope[scope.Key(sourceID, workspaceID)]
+	if client, ok := s.byScope[scope.Key(sourceID, workspaceID)]; ok {
+		return client, true
+	}
+	if sourceID == "" || s.bindings == nil || s.bindings.Source(workspaceID) != sourceID {
+		return nil, false
+	}
+	// The exact key missed, so this is the legacy single-source form: the
+	// configured source-less identity adopts the registered source its claim
+	// path resolved. Only the bound source is answered, and only for the
+	// workspace that bound it — another source never borrows this client.
+	client, ok := s.byScope[scope.Key("", workspaceID)]
 	return client, ok
 }
 

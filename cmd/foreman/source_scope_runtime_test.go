@@ -133,7 +133,7 @@ func TestFrozenRuntimeIsResolvedInsideTheTasksSourceScope(t *testing.T) {
 		WorkspaceID: "ws-shared",
 		DaemonID:    "foreman-b",
 		Version:     "0.1.0",
-	}, "mdt_test", taskRuntimeResolver(reg, "src-b", "ws-shared"))
+	}, "mdt_test", taskRuntimeResolver(reg, "src-b", "ws-shared", nil))
 	discovery := twoRuntimeDiscovery()
 	if err := client.RegisterWithDiscovery(t.Context(), discovery); err != nil {
 		t.Fatalf("RegisterWithDiscovery: %v", err)
