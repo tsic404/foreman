@@ -37,6 +37,7 @@ func newRulesSurface(
 	releaseService *release.Service,
 	configService *agentconfig.Service,
 	projects *platform.ProjectQueries,
+	runtimeIdentity func(runtimeID string) (string, bool),
 	sourceID func(context.Context, string) (string, bool),
 	jobNamespace string,
 	log *slog.Logger,
@@ -46,18 +47,19 @@ func newRulesSurface(
 		return nil, nil, err
 	}
 	service, err := rules.New(rules.Config{
-		Store:        store,
-		Environments: environmentService,
-		Catalog:      catalogService,
-		Issues:       projects,
-		Releases:     releaseService,
-		Configs:      configService,
-		SourceID:     sourceID,
-		Sessions:     rules.NewMemorySessionIndex(1024),
-		References:   environmentService.RuleReferenceIndex(),
-		Platform:     runtime.GOOS + "/" + runtime.GOARCH,
-		JobNamespace: jobNamespace,
-		Logger:       log,
+		Store:           store,
+		Environments:    environmentService,
+		Catalog:         catalogService,
+		Issues:          projects,
+		Releases:        releaseService,
+		Configs:         configService,
+		RuntimeIdentity: runtimeIdentity,
+		SourceID:        sourceID,
+		Sessions:        rules.NewMemorySessionIndex(1024),
+		References:      environmentService.RuleReferenceIndex(),
+		Platform:        runtime.GOOS + "/" + runtime.GOARCH,
+		JobNamespace:    jobNamespace,
+		Logger:          log,
 	})
 	if err != nil {
 		return nil, nil, err
@@ -102,7 +104,8 @@ func (b rulesBinder) Bind(ctx context.Context, request scheduler.EnvironmentRequ
 		ServerID:    request.SourceID,
 		WorkspaceID: request.WorkspaceID, AgentID: request.AgentID,
 		IssueID: request.IssueID, ProjectID: request.ProjectID,
-		PriorSessionID: request.PriorSessionID, AttemptID: request.AttemptID,
+		RuntimeIdentity: request.RuntimeIdentity,
+		PriorSessionID:  request.PriorSessionID, AttemptID: request.AttemptID,
 	})
 	if err != nil {
 		if errors.Is(err, rules.ErrEnvironmentSaturated) {

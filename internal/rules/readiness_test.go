@@ -7,6 +7,7 @@ import (
 
 	"github.com/tsic404/foreman/internal/agentconfig"
 	"github.com/tsic404/foreman/internal/catalog"
+	"github.com/tsic404/foreman/internal/registry"
 )
 
 type countingSessions struct {
@@ -409,5 +410,73 @@ func TestReadinessUnknownProviderIsUnknown(t *testing.T) {
 	}
 	if report.Primary == nil || report.Primary.Code != "provider_unknown" {
 		t.Fatalf("primary = %+v, want provider_unknown", report.Primary)
+	}
+}
+
+func TestProfileWithoutConfigurationIsConfigBlocked(t *testing.T) {
+	envs := newFakeEnvironments(envView("build-a", 1))
+	cfg := readinessConfig(envs, testDirectory())
+	cfg.Configs = fakeConfigs{found: false}
+	cfg.RuntimeIdentity = func(string) (string, bool) {
+		return registry.RuntimeIdentityKey("codex", "prof-a"), true
+	}
+	service := newTestServiceWithConfig(t, cfg)
+	ctx := context.Background()
+	draftAndPublish(t, service, []Rule{combinedRule()}, 0)
+
+	report, err := service.Readiness(ctx, Request{
+		ServerID: "atlas", WorkspaceID: "core", AgentID: "dev", IssueID: "issue-1",
+	}, catalog.Grant{})
+	if err != nil {
+		t.Fatalf("Readiness: %v", err)
+	}
+	if report.Outcome != OutcomeConfigBlocked {
+		t.Fatalf("outcome = %q, want config_blocked", report.Outcome)
+	}
+	check := checkByKey(t, report, "config")
+	if check.Status != OutcomeConfigBlocked || check.Remediation == nil ||
+		check.Remediation.Path != "/admin/agent-configs" {
+		t.Fatalf("config check = %+v, want blocked with /admin/agent-configs", check)
+	}
+	if report.Primary == nil || report.Primary.Code != "config_missing" {
+		t.Fatalf("primary = %+v, want config_missing", report.Primary)
+	}
+
+	_, err = service.Bind(ctx, Request{
+		ServerID: "atlas", WorkspaceID: "core", AgentID: "dev", IssueID: "issue-1",
+		AttemptID: "attempt-1",
+	})
+	if !errors.Is(err, ErrEnvironmentBlocked) {
+		t.Fatalf("Bind err = %v, want ErrEnvironmentBlocked", err)
+	}
+	if envs.acquires != 0 {
+		t.Fatalf("a profile without configuration reserved %d slots", envs.acquires)
+	}
+}
+
+func TestReadinessPrimaryNamesConfigMissingBeforeAnEarlierUnknown(t *testing.T) {
+	envs := newFakeEnvironments(envView("build-a", 1))
+	cfg := readinessConfig(envs, testDirectory())
+	// The unwired release registry contributes an earlier unknown finding;
+	// the main blocker must still be the missing profile configuration.
+	cfg.Releases = nil
+	cfg.Configs = fakeConfigs{found: false}
+	cfg.RuntimeIdentity = func(string) (string, bool) {
+		return registry.RuntimeIdentityKey("codex", "prof-a"), true
+	}
+	service := newTestServiceWithConfig(t, cfg)
+	draftAndPublish(t, service, []Rule{combinedRule()}, 0)
+
+	report, err := service.Readiness(context.Background(), Request{
+		ServerID: "atlas", WorkspaceID: "core", AgentID: "dev", IssueID: "issue-1",
+	}, catalog.Grant{})
+	if err != nil {
+		t.Fatalf("Readiness: %v", err)
+	}
+	if report.Outcome != OutcomeConfigBlocked {
+		t.Fatalf("outcome = %q, want config_blocked", report.Outcome)
+	}
+	if report.Primary == nil || report.Primary.Code != "config_missing" {
+		t.Fatalf("primary = %+v, want config_missing rather than the earlier unknown", report.Primary)
 	}
 }

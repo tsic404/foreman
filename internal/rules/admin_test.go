@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/tsic404/foreman/internal/catalog"
+	"github.com/tsic404/foreman/internal/registry"
 )
 
 func testAdmin(t *testing.T, service *Service, admit bool) *AdminHandler {
@@ -128,5 +129,59 @@ func TestAdminReadinessAnswersTheFiveStateReportWithoutReserving(t *testing.T) {
 	}
 	if envs.acquires != 0 || envs.releases != 0 {
 		t.Fatalf("readiness reserved/released slots: %d/%d", envs.acquires, envs.releases)
+	}
+}
+
+// TestAdminReadinessReadsTheBoundRuntimeProfile pins the actual management
+// entry: the body carries no profile, so the endpoint must resolve it from the
+// bound runtime's registered identity. Without that, the page answers the
+// builtin scope while dispatch blocks on the profile scope (V2-C01).
+func TestAdminReadinessReadsTheBoundRuntimeProfile(t *testing.T) {
+	profileService := func(profile string) (*Service, *fakeEnvironments) {
+		envs := newFakeEnvironments(envView("build-a", 1))
+		cfg := readinessConfig(envs, testDirectory())
+		cfg.Configs = fakeConfigs{found: false}
+		cfg.RuntimeIdentity = func(string) (string, bool) {
+			return registry.RuntimeIdentityKey("codex", profile), true
+		}
+		service := newTestServiceWithConfig(t, cfg)
+		draftAndPublish(t, service, []Rule{combinedRule()}, 0)
+		return service, envs
+	}
+	readiness := func(t *testing.T, service *Service) ReadinessReport {
+		t.Helper()
+		recorder := request(t, testAdmin(t, service, true), http.MethodPost, "/admin/readiness", Request{
+			ServerID: "atlas", WorkspaceID: "core", AgentID: "dev", IssueID: "issue-1",
+		})
+		if recorder.Code != http.StatusOK {
+			t.Fatalf("readiness status = %d: %s", recorder.Code, recorder.Body.String())
+		}
+		var report ReadinessReport
+		if err := json.Unmarshal(recorder.Body.Bytes(), &report); err != nil {
+			t.Fatalf("decode readiness: %v", err)
+		}
+		return report
+	}
+
+	service, envs := profileService("prof-a")
+	report := readiness(t, service)
+	if report.Outcome != OutcomeConfigBlocked || report.Primary == nil ||
+		report.Primary.Code != "config_missing" {
+		t.Fatalf("profile readiness = %+v / primary %+v, want config_missing", report.Resolution, report.Primary)
+	}
+	if check := checkByKey(t, report, "config"); check.Status != OutcomeConfigBlocked {
+		t.Fatalf("config check = %q, want config_blocked", check.Status)
+	}
+	if envs.acquires != 0 {
+		t.Fatalf("readiness reserved %d slots", envs.acquires)
+	}
+
+	builtin, _ := profileService("")
+	report = readiness(t, builtin)
+	if report.Outcome != OutcomeReady {
+		t.Fatalf("empty-profile readiness = %+v, want ready", report.Resolution)
+	}
+	if check := checkByKey(t, report, "config"); check.Status != OutcomeReady {
+		t.Fatalf("empty-profile config check = %q, want ready", check.Status)
 	}
 }

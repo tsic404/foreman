@@ -6,8 +6,10 @@ import (
 	"log/slog"
 	"testing"
 
+	"github.com/tsic404/foreman/internal/agentconfig"
 	"github.com/tsic404/foreman/internal/catalog"
 	"github.com/tsic404/foreman/internal/environment"
+	"github.com/tsic404/foreman/internal/registry"
 	"github.com/tsic404/foreman/internal/release"
 	"github.com/tsic404/foreman/internal/rules"
 	"github.com/tsic404/foreman/internal/scheduler"
@@ -165,5 +167,65 @@ func TestRulesBinderKeepsTwoServersSharingAWorkspaceApart(t *testing.T) {
 			t.Fatalf("Bind(%s) = environment %q rule %q, want %q/%q",
 				tc.source, binding.EnvironmentID, binding.RuleID, tc.environment, tc.rule)
 		}
+	}
+}
+
+type recordingConfigs struct {
+	scopes []agentconfig.Scope
+}
+
+func (r *recordingConfigs) Resolve(_ context.Context, scope agentconfig.Scope) (agentconfig.Revision, bool, error) {
+	r.scopes = append(r.scopes, scope)
+	return agentconfig.Revision{
+		Revision: 3, SecretRef: "secret/agent-config", FileName: "models.yml", Digest: "sha256:cfg",
+	}, true, nil
+}
+
+// TestRulesBinderCarriesTheClaimRuntimeProfileIntoTheConfigScope pins the
+// second half of the profile dimension: the placement resolver must read the
+// configuration of the identity the claim was dispatched under, not only its
+// backend's empty-profile scope.
+func TestRulesBinderCarriesTheClaimRuntimeProfileIntoTheConfigScope(t *testing.T) {
+	ctx := context.Background()
+	configs := &recordingConfigs{}
+	environments := &sourceScopedEnvironments{views: []environment.EnvironmentView{
+		rulesBinderTestEnvironment("build-a", "atlas"),
+	}}
+	service, err := rules.New(rules.Config{
+		Environments: environments,
+		Catalog:      twoSourceCatalog{"atlas": rulesBinderTestView("atlas")},
+		Issues:       sharedWorkspaceIssues{},
+		Releases:     publishedCLIs{},
+		Configs:      configs,
+		Sessions:     rules.NewMemorySessionIndex(8),
+		Platform:     "linux/amd64", JobNamespace: "foreman",
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("rules.New: %v", err)
+	}
+	if _, err := service.Draft(ctx, 0, []rules.Rule{{
+		ID: "atlas-agent", ServerID: "atlas", WorkspaceID: "ws-shared", AgentID: "agent-1",
+		EnvironmentID: "build-a", Enabled: true,
+	}}, catalog.Grant{}, "test"); err != nil {
+		t.Fatalf("Draft: %v", err)
+	}
+	if _, err := service.Publish(ctx, 0, catalog.Grant{}, "test"); err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+
+	binding, err := (rulesBinder{service: service}).Bind(ctx, scheduler.EnvironmentRequest{
+		SourceID: "atlas", WorkspaceID: "ws-shared", AgentID: "agent-1",
+		IssueID: "issue-1", AttemptID: "attempt-prof",
+		RuntimeIdentity: registry.RuntimeIdentityKey("codex", "prof-a"),
+	})
+	if err != nil {
+		t.Fatalf("Bind: %v", err)
+	}
+	if binding.ConfigRevision != 3 {
+		t.Fatalf("config revision = %d, want the profile's revision 3", binding.ConfigRevision)
+	}
+	if len(configs.scopes) != 1 || configs.scopes[0].Backend != "codex" || configs.scopes[0].Profile != "prof-a" {
+		t.Fatalf("resolved scopes = %+v, want backend codex profile prof-a", configs.scopes)
 	}
 }

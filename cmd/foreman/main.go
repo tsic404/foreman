@@ -401,7 +401,7 @@ func run() error {
 	// (04-architecture.md §3.4, 02-contracts V2-C01).
 	claimSourceID := runSourceResolver(catalogService, clientSet)
 	rulesService, rulesAdmin, err := newRulesSurface(getenv, environmentService, catalogService,
-		releaseService, configService, projects,
+		releaseService, configService, projects, clientSet.RuntimeIdentity,
 		func(ctx context.Context, workspaceID string) (string, bool) {
 			serverID, ok := claimSourceID(ctx, workspaceID)
 			return string(serverID), ok
