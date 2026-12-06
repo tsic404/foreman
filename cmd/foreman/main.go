@@ -518,6 +518,27 @@ func run() error {
 			}))
 	}
 
+	// Existing-deployment import and cutover (02-contracts.md V2-C27). The
+	// surface reads the other management faces and drives the scheduler's
+	// claim gate; the instance count is the shared store's liveness rows, so a
+	// cutover can refuse to pause a multi-instance deployment it cannot stop.
+	var liveInstances func(context.Context) (int, error)
+	if leader != nil {
+		liveInstances = leader.LiveInstances
+	}
+	migrationService, migrationAdmin, err := newMigrationSurface(
+		getenv, catalogService, environmentService, releaseService, configService,
+		discoveryService, reg, sched, jbCfg.JobImage, liveInstances, baseLog)
+	if err != nil {
+		return err
+	}
+	restoreCtx, restoreCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	err = migrationService.Restore(restoreCtx)
+	restoreCancel()
+	if err != nil {
+		return fmt.Errorf("restore the migration state: %w", err)
+	}
+
 	objects := recovery.NewK8sObjects(clientset, schedCfg.JobNamespace)
 	reconciler, err := recovery.New(
 		recCfg,
@@ -614,7 +635,7 @@ func run() error {
 		}
 		opsSrv = &http.Server{
 			Addr:              *opsListen,
-			Handler:           newOpsRoot(ops, newAdminRoot(managementAdmin, environmentAdmin, rulesAdmin), obsCfg.OpsCredentials),
+			Handler:           newOpsRoot(ops, newAdminRoot(managementAdmin, environmentAdmin, rulesAdmin, migrationAdmin), obsCfg.OpsCredentials),
 			ReadHeaderTimeout: readHeaderTimeout,
 		}
 	} else {
@@ -1097,6 +1118,10 @@ type workspaceClaimScheduler struct {
 }
 
 func (w workspaceClaimScheduler) ClaimBudget() int { return w.sched.ClaimBudgetFor(w.workspaceID) }
+
+// BeginClaimRound shares the scheduler's pause fence, so a cutover's pause
+// waits for this workspace's claim round to finish.
+func (w workspaceClaimScheduler) BeginClaimRound() func() { return w.sched.BeginClaimRound() }
 
 func (w workspaceClaimScheduler) ReserveSlots(ctx context.Context, want int) ([]scheduler.SlotReservation, error) {
 	return w.sched.ReserveClaimSlots(ctx, w.workspaceID, want)

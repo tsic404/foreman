@@ -168,12 +168,16 @@ func environmentGrantFromCatalog(grant catalog.Grant) environment.Grant {
 	return environment.Grant{Sources: sources}
 }
 
-// newAdminRoot sends the environment subtree to its own route table and every
-// other management path to the handler that owns it. One handler is mounted at
-// /admin/ by newOpsRoot, so the environment table is joined here instead of
-// widening the ops route set.
-func newAdminRoot(managementAdmin, environmentAdmin, rulesAdmin http.Handler) http.Handler {
+// newAdminRoot sends the environment, rules and migration subtrees to their
+// own route tables and every other management path to the handler that owns
+// it. One handler is mounted at /admin/ by newOpsRoot, so these tables are
+// joined here instead of widening the ops route set.
+func newAdminRoot(managementAdmin, environmentAdmin, rulesAdmin, migrationAdmin http.Handler) http.Handler {
 	mux := http.NewServeMux()
+	if migrationAdmin != nil {
+		mux.Handle("/admin/migration", migrationAdmin)
+		mux.Handle("/admin/migration/", migrationAdmin)
+	}
 	if environmentAdmin != nil {
 		mux.Handle("/admin/environments", environmentAdmin)
 		mux.Handle("/admin/environments/", environmentAdmin)

@@ -410,6 +410,88 @@ volumes:
 > foreman` — and apply the manifest again; the pod restarts, the Service and
 > its name stay the same.
 
+### Existing-deployment import and cutover (`/admin/migration`)
+
+An installation that already serves tasks can move to this deployment without
+re-creating its carrier, remote environments, controlled CLIs or Secret
+references by hand. The import is a *draft*: it classifies the existing
+deployment's facts and resolves each one against the objects this deployment
+already knows. An item that does not map is refused with its reason; nothing is
+silently dropped. A cutover then pauses claims, drains in-flight attempts,
+verifies the replacement (carrier, environments, CLI artifacts, Secret
+revisions, adapter capability and the source's new registration) and only then
+switches. A failed switch rolls the verified configuration back and keeps new
+dispatch paused; it never re-enqueues or replays a business task.
+
+> A fresh install never needs this surface. It exists for the deployment that
+> was already serving tasks under the previous shape.
+
+Every route needs the deployment-wide credential; a workspace-bound credential
+is refused with `403`.
+
+| Route | Body | Answer |
+|---|---|---|
+| `POST /admin/migration/imports` | the inventory below | `201` and the draft; `422` and the draft (with every unmapped reason) when an item has no mapping |
+| `GET /admin/migration/imports` | — | the drafts, oldest first |
+| `GET /admin/migration/imports/{id}` | — | one draft with the current claim-pause state |
+| `POST /admin/migration/imports/{id}/cutover` | `{"drain_timeout_s": 120}` (optional) | `200` switched; `409` not ready / already running / more than one live instance; `422` drain timeout or verification failed (the draft carries the checks and `claims_paused: true`) |
+| `POST /admin/migration/imports/{id}/rollback` | — | `200` with the previous generation restored and dispatch paused; `409` when the draft is not the active one |
+| `GET /admin/migration/claims` | — | `{"paused","reason","inflight"}` |
+| `POST /admin/migration/claims/resume` | `{"reason":"..."}` | `200` and the reopened gate; `409` when it is already open |
+
+The inventory names the source whose new registration the cutover verifies and
+one item per fact:
+
+```bash
+curl -s -H "Authorization: Bearer $TOKEN" -X POST localhost:8081/admin/migration/imports \
+  -d '{
+    "server_id": "atlas",
+    "note": "existing deployment, 2026-12-06",
+    "items": [
+      {"class":"carrier","image":"ghcr.io/tsic404/rsbx@sha256:<64 hex>"},
+      {"class":"environment","environment_id":"build-a"},
+      {"class":"cli","cli_id":"multica","version":"0.13.0","platform":"linux/amd64"},
+      {"class":"secret","server_id":"atlas","workspace_id":"ws-core","backend":"omp","secret_ref":"omp-config"}
+    ]
+  }'
+```
+
+Every class fills only its own fields. The environment item names the
+registry's id, not an endpoint or state root. The Secret item carries a
+reference, never content — a legacy inline secret is refused because the
+import must not copy credential bytes. The CLI item names a version this
+deployment has already published for that platform, and the cutover re-checks
+the verified artifact. `revision` optionally pins the configuration revision
+the legacy deployment used; a rotation since then is an explicit unmapped
+reason.
+
+An item with an unknown class, a key its class does not read, a missing field
+or a value the target cannot represent is listed under `unmapped` with the
+reason, and the draft stays `blocked`. Fix the inventory and import again.
+
+The cutover's checks are read-only. It never creates a probe Job, claims a
+task or rewrites an attempt row, so the "shadow" verification cannot execute
+business. Pausing claims is the scheduler's own gate (both the global and the
+per-workspace claim budgets read zero). A cutover refuses to run unless exactly
+one instance is live: the pause is process-local, and a second replica would
+keep claiming on the old configuration. Successful cutovers report any Secret
+reference the new generation dropped in `idle_secrets`; revoking it at the
+source remains the operator's act.
+
+The registry lives on the same writable state root:
+`FOREMAN_MIGRATION_STATE_FILE` (default `/var/lib/foreman/migrations.json`)
+keeps the drafts and the pause verdict across a restart. A failed cutover
+therefore comes back up paused. `FOREMAN_MIGRATION_DRAIN_TIMEOUT` bounds the
+default drain (default `2m`); a request may raise it per cutover, up to one
+hour, and the process defaults for the poll and quiet windows are internal.
+After a failed cutover or a rollback, reopen dispatch explicitly only after the
+rollback is verified:
+
+```bash
+curl -s -H "Authorization: Bearer $TOKEN" -X POST localhost:8081/admin/migration/claims/resume \
+  -d '{"reason":"rolled back to generation 1 and checked"}'
+```
+
 ## Secrets
 
 `10-secrets.yaml` carries **placeholders**; `kubectl apply -f deploy/` will
