@@ -276,3 +276,28 @@ func TestPreStartReplacementIsolatesTheEnvironmentInsteadOfReleasing(t *testing.
 		t.Fatalf("isolates = %+v, want the replaced attempt's slot isolated", binder.isolated)
 	}
 }
+
+// TestClaimForwardsTheDispatchRuntimeIdentityToPlacement pins the claim's
+// frozen identity into the resolver input: without it the placement reads the
+// backend's empty-profile configuration and a profile-bound revision never
+// reaches the Job.
+func TestClaimForwardsTheDispatchRuntimeIdentityToPlacement(t *testing.T) {
+	f := newFixtureUnder(t, nil, nil, WithRuntimeIdentity(func(runtimeID string) (string, bool) {
+		if runtimeID != "real-runtime" {
+			return "", false
+		}
+		return registry.RuntimeIdentityKey("omp", "prof-a"), true
+	}))
+	binder := &fakeEnvironmentBinder{}
+	f.sched.cfg.EnvironmentBinder = binder
+
+	if err := f.sched.OnClaim(context.Background(), claimPayload("task-1")); err != nil {
+		t.Fatalf("OnClaim: %v", err)
+	}
+	if len(binder.requests) != 1 {
+		t.Fatalf("bind calls = %d, want 1", len(binder.requests))
+	}
+	if got := binder.requests[0].RuntimeIdentity; got != registry.RuntimeIdentityKey("omp", "prof-a") {
+		t.Fatalf("bind runtime identity = %q, want the claim's frozen identity", got)
+	}
+}

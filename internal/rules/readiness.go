@@ -153,6 +153,9 @@ func (s *Service) readinessChecks(res Resolution) []Check {
 	case hasFinding(res, "runtime_unbound"):
 		add("runtime", "实际 runtime", OutcomeConfigBlocked,
 			firstFindingMessage(res, "runtime_unbound"), checkedAt, &agents)
+	case hasFinding(res, "runtime_identity_mismatch"):
+		add("runtime", "实际 runtime", OutcomeConfigBlocked,
+			firstFindingMessage(res, "runtime_identity_mismatch"), checkedAt, &agents)
 	case !res.bindingKnown:
 		add("runtime", "实际 runtime", OutcomeUnknown, "实际 runtime 未确定", checkedAt, &agents)
 	case res.RuntimeID == "":
@@ -277,6 +280,9 @@ func (s *Service) readinessChecks(res Resolution) []Check {
 	}
 
 	switch {
+	case hasFinding(res, "config_missing"):
+		add("config", "Agent 配置 Secret", OutcomeConfigBlocked,
+			firstFindingMessage(res, "config_missing"), checkedAt, &configs)
 	case hasFinding(res, "config_secret_missing"):
 		add("config", "Agent 配置 Secret", OutcomeConfigBlocked,
 			firstFindingMessage(res, "config_secret_missing"), checkedAt, &configs)
@@ -327,7 +333,7 @@ func primaryFinding(res Resolution, outcome Outcome) *Finding {
 	}
 	codes := map[Outcome][]string{
 		OutcomeUnmanaged:            {"unmanaged_runtime"},
-		OutcomeConfigBlocked:        {"request_incomplete", "runtime_unbound", "rule_conflict", "no_matching_rule", "environment_missing", "no_environment", "continuation_environment_mismatch", "multica_cli_missing", "agent_cli_missing", "config_secret_missing", "environment_unavailable"},
+		OutcomeConfigBlocked:        {"request_incomplete", "runtime_unbound", "runtime_identity_mismatch", "rule_conflict", "no_matching_rule", "environment_missing", "no_environment", "continuation_environment_mismatch", "multica_cli_missing", "agent_cli_missing", "config_secret_missing", "config_missing", "environment_unavailable"},
 		OutcomeUnknown:              {"source_unknown", "source_unsynced", "source_stale", "agent_unknown", "project_unknown", "environment_registry_unreadable", "provider_unknown", "cli_unknown", "config_unknown", "config_unverified"},
 		OutcomeTemporarilySaturated: {"environment_saturated"},
 	}

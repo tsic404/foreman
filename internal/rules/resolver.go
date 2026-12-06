@@ -13,6 +13,7 @@ import (
 	"github.com/tsic404/foreman/internal/agentconfig"
 	"github.com/tsic404/foreman/internal/catalog"
 	"github.com/tsic404/foreman/internal/environment"
+	"github.com/tsic404/foreman/internal/registry"
 	"github.com/tsic404/foreman/internal/release"
 )
 
@@ -116,14 +117,19 @@ func (m *MemorySessionIndex) RecordSession(_ context.Context, workspaceID, sessi
 // Request is one resolution input. Preview and real dispatch pass the same
 // value; Reserve is the only difference between them.
 type Request struct {
-	ServerID       string `json:"server_id"`
-	WorkspaceID    string `json:"workspace_id"`
-	AgentID        string `json:"agent_id"`
-	IssueID        string `json:"issue_id,omitempty"`
-	ProjectID      string `json:"project_id,omitempty"`
-	PriorSessionID string `json:"prior_session_id,omitempty"`
-	AttemptID      string `json:"attempt_id,omitempty"`
-	Reserve        bool   `json:"-"`
+	ServerID    string `json:"server_id"`
+	WorkspaceID string `json:"workspace_id"`
+	AgentID     string `json:"agent_id"`
+	IssueID     string `json:"issue_id,omitempty"`
+	ProjectID   string `json:"project_id,omitempty"`
+	// RuntimeIdentity is the claim's frozen dispatch identity
+	// (registry.RuntimeIdentityKey). It is internal, never decoded from an
+	// admin body: preview and readiness resolve the same fact from the bound
+	// runtime instead (Config.RuntimeIdentity).
+	RuntimeIdentity string `json:"-"`
+	PriorSessionID  string `json:"prior_session_id,omitempty"`
+	AttemptID       string `json:"attempt_id,omitempty"`
+	Reserve         bool   `json:"-"`
 }
 
 // Outcome is the resolver's verdict. Preview reports the same five classes the
@@ -232,6 +238,10 @@ type Resolution struct {
 	rulesKnown       bool
 	environmentKnown bool
 	cliKnown         bool
+	// profile is the runtime profile the resolved identity names. It is an
+	// input fact, never a caller field: preview and readiness read it from the
+	// bound runtime's registered identity, a claim from its frozen identity.
+	profile string
 }
 
 // Binding is the reservation a real dispatch freezes.
@@ -430,6 +440,25 @@ func (s *Service) resolve(ctx context.Context, req Request, grant catalog.Grant)
 	res.bindingKnown = true
 	provider := runtimeProvider(directory, agent.RuntimeID)
 	res.Provider = provider
+	identity := req.RuntimeIdentity
+	if identity == "" && s.cfg.RuntimeIdentity != nil {
+		identity, _ = s.cfg.RuntimeIdentity(agent.RuntimeID)
+	}
+	identityProvider, profile, _ := registry.SplitRuntimeIdentity(identity)
+	if identityProvider != "" && provider != "" && identityProvider != provider {
+		// The frozen (or current) identity and the directory disagree on the
+		// backend: answering from either side alone would cross the profile
+		// and backend dimensions the configuration scope is keyed by.
+		res.Outcome = OutcomeConfigBlocked
+		res.Findings = append(res.Findings, Finding{
+			Code: "runtime_identity_mismatch",
+			Message: fmt.Sprintf("runtime %q is dispatched as backend %q but the directory binds it to %q",
+				agent.RuntimeID, identityProvider, provider),
+			Remediation: remediationAgents,
+		})
+		return res, nil
+	}
+	res.profile = profile
 
 	// The project identity is a fact about this Issue. An unknown identity is
 	// not "no project": a rule that names a project is eliminated rather than
@@ -793,13 +822,29 @@ func (s *Service) resolveCLIAndConfig(ctx context.Context, res *Resolution, req 
 	}
 
 	if s.cfg.Configs != nil && provider != "" {
-		scope := agentconfig.Scope{ServerID: req.ServerID, WorkspaceID: req.WorkspaceID, Backend: provider}
+		scope := agentconfig.Scope{
+			ServerID: req.ServerID, WorkspaceID: req.WorkspaceID,
+			Backend: provider, Profile: res.profile,
+		}
 		revision, found, err := s.cfg.Configs.Resolve(ctx, scope)
 		switch {
 		case err != nil:
 			res.Config.Readability = "unknown"
 			res.Findings = append(res.Findings, Finding{
 				Code: "config_unknown", Message: "the selected Agent configuration could not be read",
+				Remediation: remediationConfigs,
+			})
+		case !found && res.profile != "":
+			// A profile-bound claim has no fallback: the builtin entry's
+			// configuration belongs to a different identity (V2-C22), so an
+			// unwritten profile scope blocks instead of running without one.
+			res.Config.Known = true
+			res.Config.Readability = "missing"
+			blocked = true
+			res.Findings = append(res.Findings, Finding{
+				Code: "config_missing",
+				Message: fmt.Sprintf("no Agent configuration is registered for backend %q profile %q",
+					provider, res.profile),
 				Remediation: remediationConfigs,
 			})
 		case !found:

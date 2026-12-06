@@ -328,6 +328,11 @@ type Config struct {
 	// Configs answers the selected Agent configuration revision. Nil leaves
 	// the configuration facts unknown.
 	Configs ConfigSource
+	// RuntimeIdentity resolves a bound runtime id to its declared identity
+	// (registry.RuntimeIdentityKey). Preview and readiness read the profile
+	// from it — the same fact the claim freezes — so one runtime cannot answer
+	// two configuration scopes. Nil leaves the builtin profile scope.
+	RuntimeIdentity func(runtimeID string) (string, bool)
 	// SourceID resolves the source a workspace belongs to. The claim path
 	// names only its workspace; preview always names the server explicitly.
 	SourceID func(ctx context.Context, workspaceID string) (string, bool)

@@ -21,6 +21,11 @@ type EnvironmentRequest struct {
 	ProjectID      string
 	PriorSessionID string
 	AttemptID      string
+	// RuntimeIdentity is the claim's frozen dispatch identity
+	// (registry.RuntimeIdentityKey). Its profile component selects the
+	// configuration scope (02-contracts V2-C22); empty means the claim carried
+	// no identity and the backend's builtin entry stays the scope.
+	RuntimeIdentity string
 }
 
 // EnvironmentBinding is the reservation a claim freezes.

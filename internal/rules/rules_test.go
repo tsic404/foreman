@@ -8,6 +8,7 @@ import (
 	"github.com/tsic404/foreman/internal/agentconfig"
 	"github.com/tsic404/foreman/internal/catalog"
 	"github.com/tsic404/foreman/internal/environment"
+	"github.com/tsic404/foreman/internal/registry"
 	"github.com/tsic404/foreman/internal/release"
 )
 
@@ -83,9 +84,13 @@ type fakeConfigs struct {
 	revision agentconfig.Revision
 	found    bool
 	err      error
+	scopes   *[]agentconfig.Scope
 }
 
-func (f fakeConfigs) Resolve(context.Context, agentconfig.Scope) (agentconfig.Revision, bool, error) {
+func (f fakeConfigs) Resolve(_ context.Context, scope agentconfig.Scope) (agentconfig.Revision, bool, error) {
+	if f.scopes != nil {
+		*f.scopes = append(*f.scopes, scope)
+	}
 	return f.revision, f.found, f.err
 }
 
@@ -403,5 +408,98 @@ func TestFirstRunPrefersCapabilitiesThenFreeSlots(t *testing.T) {
 	}
 	if binding.EnvironmentID != "build-b" {
 		t.Fatalf("environment = %q, want build-b (preference beats raw free slots)", binding.EnvironmentID)
+	}
+}
+
+func TestPreviewResolvesTheConfigurationOfTheBoundRuntimeProfile(t *testing.T) {
+	envs := newFakeEnvironments(envView("build-a", 1))
+	scopes := []agentconfig.Scope{}
+	cfg := readinessConfig(envs, testDirectory())
+	cfg.Configs = fakeConfigs{
+		found: true, scopes: &scopes,
+		revision: agentconfig.Revision{
+			Revision: 4, SecretRef: "secret/agent-config", FileName: "models.yml", Digest: "sha256:cfg",
+		},
+	}
+	cfg.RuntimeIdentity = func(runtimeID string) (string, bool) {
+		return registry.RuntimeIdentityKey("codex", "prof-a"), runtimeID == "rt-1"
+	}
+	service := newTestServiceWithConfig(t, cfg)
+	draftAndPublish(t, service, []Rule{combinedRule()}, 0)
+
+	resolution, err := service.Preview(context.Background(), Request{
+		ServerID: "atlas", WorkspaceID: "core", AgentID: "dev", IssueID: "issue-1",
+	}, catalog.Grant{})
+	if err != nil {
+		t.Fatalf("Preview: %v", err)
+	}
+	if resolution.Outcome != OutcomeReady {
+		t.Fatalf("outcome = %q, want ready", resolution.Outcome)
+	}
+	if resolution.Config.Revision != 4 || resolution.Config.SecretRef != "secret/agent-config" {
+		t.Fatalf("config = %+v, want the profile's revision 4", resolution.Config)
+	}
+	if len(scopes) != 1 || scopes[0].Profile != "prof-a" || scopes[0].Backend != "codex" {
+		t.Fatalf("resolved scopes = %+v, want backend codex profile prof-a", scopes)
+	}
+}
+
+func TestEmptyProfileKeepsAnUnconfiguredRuntimeReady(t *testing.T) {
+	envs := newFakeEnvironments(envView("build-a", 1))
+	cfg := readinessConfig(envs, testDirectory())
+	cfg.Configs = fakeConfigs{found: false}
+	cfg.RuntimeIdentity = func(string) (string, bool) {
+		return registry.RuntimeIdentityKey("codex", ""), true
+	}
+	service := newTestServiceWithConfig(t, cfg)
+	ctx := context.Background()
+	draftAndPublish(t, service, []Rule{combinedRule()}, 0)
+
+	resolution, err := service.Preview(ctx, Request{
+		ServerID: "atlas", WorkspaceID: "core", AgentID: "dev", IssueID: "issue-1",
+	}, catalog.Grant{})
+	if err != nil {
+		t.Fatalf("Preview: %v", err)
+	}
+	if resolution.Outcome != OutcomeReady {
+		t.Fatalf("outcome = %q, want ready (an empty profile needs no configuration)", resolution.Outcome)
+	}
+	if !resolution.Config.Known || resolution.Config.Readability != "not_required" {
+		t.Fatalf("config = %+v, want the legacy not_required fact", resolution.Config)
+	}
+	if _, err := service.Bind(ctx, Request{
+		ServerID: "atlas", WorkspaceID: "core", AgentID: "dev", IssueID: "issue-1",
+		AttemptID: "attempt-1",
+	}); err != nil {
+		t.Fatalf("Bind: %v", err)
+	}
+}
+
+func TestBoundRuntimeIdentityForAnotherBackendIsConfigBlocked(t *testing.T) {
+	envs := newFakeEnvironments(envView("build-a", 1))
+	cfg := readinessConfig(envs, testDirectory())
+	cfg.Configs = fakeConfigs{found: true, revision: agentconfig.Revision{
+		Revision: 4, SecretRef: "secret/agent-config", FileName: "models.yml", Digest: "sha256:cfg",
+	}}
+	cfg.RuntimeIdentity = func(string) (string, bool) {
+		return registry.RuntimeIdentityKey("omp", "prof-a"), true
+	}
+	service := newTestServiceWithConfig(t, cfg)
+	draftAndPublish(t, service, []Rule{combinedRule()}, 0)
+
+	report, err := service.Readiness(context.Background(), Request{
+		ServerID: "atlas", WorkspaceID: "core", AgentID: "dev", IssueID: "issue-1",
+	}, catalog.Grant{})
+	if err != nil {
+		t.Fatalf("Readiness: %v", err)
+	}
+	if report.Outcome != OutcomeConfigBlocked {
+		t.Fatalf("outcome = %q, want config_blocked", report.Outcome)
+	}
+	if report.Primary == nil || report.Primary.Code != "runtime_identity_mismatch" {
+		t.Fatalf("primary = %+v, want runtime_identity_mismatch", report.Primary)
+	}
+	if envs.acquires != 0 {
+		t.Fatalf("a mismatched identity reserved %d slots", envs.acquires)
 	}
 }

@@ -925,7 +925,8 @@ func (s *Scheduler) onClaimFor(ctx context.Context, sourceID, workspaceID string
 		binding, bindErr := s.cfg.EnvironmentBinder.Bind(ctx, EnvironmentRequest{
 			SourceID: e.SourceID, WorkspaceID: e.WorkspaceID, AgentID: e.AgentID, IssueID: e.IssueID,
 			ProjectID: e.ProjectID, PriorSessionID: e.PriorSessionID,
-			AttemptID: registry.AttemptID(e.TaskID, e.Attempt),
+			AttemptID:       registry.AttemptID(e.TaskID, e.Attempt),
+			RuntimeIdentity: e.RuntimeIdentity,
 		})
 		if bindErr != nil {
 			if errors.Is(bindErr, ErrEnvironmentSaturated) {
