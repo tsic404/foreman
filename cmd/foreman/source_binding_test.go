@@ -14,6 +14,7 @@ import (
 
 	"github.com/tsic404/foreman/internal/attempt"
 	"github.com/tsic404/foreman/internal/catalog"
+	"github.com/tsic404/foreman/internal/observability"
 	"github.com/tsic404/foreman/internal/proxy"
 	"github.com/tsic404/foreman/internal/registry"
 	"github.com/tsic404/foreman/internal/release"
@@ -369,5 +370,290 @@ func TestBindDeclaredSources__leaves_an_unregistered_identity_empty(t *testing.T
 	}
 	if rid, ok := scopedTaskRuntime(reg, "", client.WorkspaceID(), bindings)("task-1"); ok {
 		t.Fatalf("an unbound source resolved the attempt to %q", rid)
+	}
+}
+
+// opsReadHandler mounts the ops surface with the deployment's live served set:
+// its read routes resolve whatever source the claim path has bound, not a
+// snapshot taken before the first attempt existed.
+func opsReadHandler(t *testing.T, reg *registry.Registry, clients *proxy.ClientSet, credentials []observability.OpsCredential) *observability.OpsHandler {
+	t.Helper()
+	return observability.NewOpsHandler(observability.NewMetrics(), reg, nil, observability.OpsConfig{
+		Credentials:  credentials,
+		WorkspaceIDs: clients.IDs(),
+		ServedScopes: func() []observability.Scope { return servedOpsScopes(clients) },
+	})
+}
+
+// TestOpsTasks__read_the_bound_source_partition: a source-less identity
+// writes its attempts under the registered source its claim path bound, so
+// the ops read face must resolve that same pair. The deployment-wide
+// credential lists and reads the attempt, the retained terminal record still
+// answers after its live row is gone, and a source-qualified credential
+// reaches the identical partition.
+func TestOpsTasks__read_the_bound_source_partition(t *testing.T) {
+	client := startupTestClient(t, "https://multica.example.test")
+	clients, err := proxy.NewClientSet(client)
+	if err != nil {
+		t.Fatalf("client set: %v", err)
+	}
+	bindings := proxy.NewSourceBindings()
+	clients.SetSourceBindings(bindings)
+	bindings.Bind(client.WorkspaceID(), "atlas")
+	if scopes := servedOpsScopes(clients); len(scopes) != 1 ||
+		scopes[0] != (observability.Scope{ServerID: "atlas", WorkspaceID: client.WorkspaceID()}) {
+		t.Fatalf("served scopes = %+v, want the bound atlas pair", scopes)
+	}
+
+	reg := registry.New(time.Now)
+	live := registry.TaskEntry{
+		TaskID: "task-live", SourceID: "atlas", WorkspaceID: client.WorkspaceID(),
+		JobName: "fm-task-live", State: registry.StateRunning,
+	}
+	if err := reg.Put(live); err != nil {
+		t.Fatalf("Put live: %v", err)
+	}
+	settled := registry.TaskEntry{
+		TaskID: "task-settled", SourceID: "atlas", WorkspaceID: client.WorkspaceID(),
+		JobName: "fm-task-settled", State: registry.StateRunning,
+	}
+	if err := reg.Put(settled); err != nil {
+		t.Fatalf("Put settled: %v", err)
+	}
+	if _, _, err := reg.MarkTerminal(settled.TaskID, registry.ResultCompleted, "", time.Now(), settled.ScopeKey()); err != nil {
+		t.Fatalf("MarkTerminal: %v", err)
+	}
+	if err := reg.Delete(settled.TaskID, settled.ScopeKey()); err != nil {
+		t.Fatalf("Delete settled live row: %v", err)
+	}
+
+	h := opsReadHandler(t, reg, clients, []observability.OpsCredential{
+		{Token: "ops-wide"},
+		{Token: "ops-atlas", Scopes: []observability.Scope{{ServerID: "atlas", WorkspaceID: client.WorkspaceID()}}},
+	})
+	call := func(token, path string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	rec := call("ops-wide", "/foreman/tasks")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("bound-source list = %d: %s", rec.Code, rec.Body)
+	}
+	var rows []struct {
+		TaskID   string `json:"task_id"`
+		SourceID string `json:"source_id"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &rows); err != nil {
+		t.Fatalf("decode list: %v", err)
+	}
+	if len(rows) != 1 || rows[0].TaskID != "task-live" || rows[0].SourceID != "atlas" {
+		t.Fatalf("bound-source list = %+v, want exactly the atlas attempt", rows)
+	}
+	if rec := call("ops-wide", "/foreman/tasks/task-live"); rec.Code != http.StatusOK {
+		t.Fatalf("bound-source detail = %d: %s", rec.Code, rec.Body)
+	}
+
+	rec = call("ops-wide", "/foreman/tasks/task-settled")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("retained terminal record = %d: %s", rec.Code, rec.Body)
+	}
+	var detail struct {
+		TaskID   string `json:"task_id"`
+		SourceID string `json:"source_id"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &detail); err != nil {
+		t.Fatalf("decode terminal record: %v", err)
+	}
+	if detail.TaskID != "task-settled" || detail.SourceID != "atlas" {
+		t.Fatalf("terminal record = %+v, want the settled atlas attempt", detail)
+	}
+
+	rec = call("ops-atlas", "/foreman/tasks?source=atlas&workspace="+client.WorkspaceID())
+	if rec.Code != http.StatusOK {
+		t.Fatalf("source-qualified list = %d: %s", rec.Code, rec.Body)
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &rows); err != nil {
+		t.Fatalf("decode source-qualified list: %v", err)
+	}
+	if len(rows) != 1 || rows[0].TaskID != "task-live" || rows[0].SourceID != "atlas" {
+		t.Fatalf("source-qualified list = %+v, want exactly the atlas attempt", rows)
+	}
+}
+
+// TestOpsTasks__follow_a_binding_established_after_startup: a user-scope
+// deployment can register its source after the process starts, so the claim
+// path binds it only when it first resolves the identity. The read face must
+// answer from the now-bound source rather than stay on the workspace-only
+// partition captured at assembly.
+func TestOpsTasks__follow_a_binding_established_after_startup(t *testing.T) {
+	client := startupTestClient(t, "https://multica.example.test")
+	clients, err := proxy.NewClientSet(client)
+	if err != nil {
+		t.Fatalf("client set: %v", err)
+	}
+	bindings := proxy.NewSourceBindings()
+	clients.SetSourceBindings(bindings)
+	reg := registry.New(time.Now)
+	h := opsReadHandler(t, reg, clients, []observability.OpsCredential{{Token: "ops-wide"}})
+
+	// The handler exists before the binding: the claim path binds on its
+	// first resolution, after the attempt row is written.
+	bindings.Bind(client.WorkspaceID(), "atlas")
+	entry := registry.TaskEntry{
+		TaskID: "task-1", SourceID: "atlas", WorkspaceID: client.WorkspaceID(),
+		JobName: "fm-task-1", State: registry.StateRunning,
+	}
+	if err := reg.Put(entry); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/foreman/tasks", nil)
+	req.Header.Set("Authorization", "Bearer ops-wide")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("list after a late binding = %d: %s", rec.Code, rec.Body)
+	}
+	var rows []struct {
+		TaskID   string `json:"task_id"`
+		SourceID string `json:"source_id"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &rows); err != nil {
+		t.Fatalf("decode list: %v", err)
+	}
+	if len(rows) != 1 || rows[0].TaskID != "task-1" || rows[0].SourceID != "atlas" {
+		t.Fatalf("list after a late binding = %+v, want the atlas attempt", rows)
+	}
+}
+
+// TestOpsTasks__keep_the_unbound_legacy_scope: with no registered source the
+// source-less identity keeps the historical workspace-only partition. The
+// read face must neither borrow an attempt written under another source nor
+// let a source-qualified credential reach the legacy scope.
+func TestOpsTasks__keep_the_unbound_legacy_scope(t *testing.T) {
+	client := startupTestClient(t, "https://multica.example.test")
+	clients, err := proxy.NewClientSet(client)
+	if err != nil {
+		t.Fatalf("client set: %v", err)
+	}
+	clients.SetSourceBindings(proxy.NewSourceBindings())
+	if scopes := servedOpsScopes(clients); len(scopes) != 1 ||
+		scopes[0] != (observability.Scope{WorkspaceID: client.WorkspaceID()}) {
+		t.Fatalf("served scopes = %+v, want the legacy workspace-only scope", scopes)
+	}
+
+	reg := registry.New(time.Now)
+	for _, entry := range []registry.TaskEntry{
+		{TaskID: "task-legacy", WorkspaceID: client.WorkspaceID(), JobName: "fm-task-legacy", State: registry.StateRunning},
+		{TaskID: "task-bound", SourceID: "atlas", WorkspaceID: client.WorkspaceID(), JobName: "fm-task-bound", State: registry.StateRunning},
+	} {
+		if err := reg.Put(entry); err != nil {
+			t.Fatalf("Put %s: %v", entry.TaskID, err)
+		}
+	}
+
+	h := opsReadHandler(t, reg, clients, []observability.OpsCredential{
+		{Token: "ops-wide"},
+		{Token: "ops-atlas", Scopes: []observability.Scope{{ServerID: "atlas", WorkspaceID: client.WorkspaceID()}}},
+	})
+	call := func(token, path string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	rec := call("ops-wide", "/foreman/tasks")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("legacy list = %d: %s", rec.Code, rec.Body)
+	}
+	var rows []struct {
+		TaskID   string `json:"task_id"`
+		SourceID string `json:"source_id"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &rows); err != nil {
+		t.Fatalf("decode list: %v", err)
+	}
+	if len(rows) != 1 || rows[0].TaskID != "task-legacy" || rows[0].SourceID != "" {
+		t.Fatalf("legacy list = %+v, want only the workspace-only attempt", rows)
+	}
+	if rec := call("ops-wide", "/foreman/tasks/task-bound"); rec.Code != http.StatusNotFound {
+		t.Fatalf("legacy detail of a source-qualified attempt = %d, want 404", rec.Code)
+	}
+	if rec := call("ops-atlas", "/foreman/tasks"); rec.Code != http.StatusNotFound {
+		t.Fatalf("source-qualified credential on the legacy scope = %d, want 404", rec.Code)
+	}
+}
+
+// TestOpsRegisterSource__crop_to_the_served_pair: the registration view is
+// keyed by the same pair the grant crop uses. A source-less deployment that
+// bound its registered source must keep the view readable for both the
+// deployment-wide and workspace-bound credentials; an unbound deployment keeps
+// the legacy bare-workspace key and never answers a source-qualified grant.
+func TestOpsRegisterSource__crop_to_the_served_pair(t *testing.T) {
+	newDeployment := func(bindSource bool) (*proxy.ClientSet, map[string]*proxy.CatalogSlots) {
+		client := startupTestClient(t, "https://multica.example.test")
+		clients, err := proxy.NewClientSet(client)
+		if err != nil {
+			t.Fatalf("client set: %v", err)
+		}
+		bindings := proxy.NewSourceBindings()
+		clients.SetSourceBindings(bindings)
+		if bindSource {
+			bindings.Bind(client.WorkspaceID(), "atlas")
+		}
+		return clients, map[string]*proxy.CatalogSlots{client.ScopeKey(): proxy.NewCatalogSlots()}
+	}
+	handlerFor := func(clients *proxy.ClientSet, slots map[string]*proxy.CatalogSlots) *observability.OpsHandler {
+		workspaceID := clients.All()[0].WorkspaceID()
+		return observability.NewOpsHandler(observability.NewMetrics(), registry.New(time.Now), nil, observability.OpsConfig{
+			Credentials: []observability.OpsCredential{
+				{Token: "ops-wide"},
+				{Token: "ops-ws", Scopes: []observability.Scope{{WorkspaceID: workspaceID}}},
+				{Token: "ops-atlas", Scopes: []observability.Scope{{ServerID: "atlas", WorkspaceID: workspaceID}}},
+			},
+			WorkspaceIDs:   clients.IDs(),
+			RegisterSource: registerSourceView(clients, slots),
+			ServedScopes:   func() []observability.Scope { return servedOpsScopes(clients) },
+		})
+	}
+	crop := func(t *testing.T, h *observability.OpsHandler, token string) map[string]any {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "/foreman/register-source", nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s register-source = %d: %s", token, rec.Code, rec.Body)
+		}
+		var view map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &view); err != nil {
+			t.Fatalf("%s decode register-source: %v", token, err)
+		}
+		return view
+	}
+
+	bound, boundSlots := newDeployment(true)
+	h := handlerFor(bound, boundSlots)
+	boundKey := "atlas/" + bound.All()[0].WorkspaceID()
+	for _, token := range []string{"ops-wide", "ops-ws", "ops-atlas"} {
+		if view := crop(t, h, token); len(view) != 1 || view[boundKey] == nil {
+			t.Fatalf("%s register-source = %v, want only %q", token, view, boundKey)
+		}
+	}
+
+	unbound, unboundSlots := newDeployment(false)
+	h = handlerFor(unbound, unboundSlots)
+	legacyKey := unbound.All()[0].WorkspaceID()
+	if view := crop(t, h, "ops-wide"); len(view) != 1 || view[legacyKey] == nil {
+		t.Fatalf("unbound register-source = %v, want only %q", view, legacyKey)
+	}
+	if view := crop(t, h, "ops-atlas"); len(view) != 0 {
+		t.Fatalf("source-qualified credential on the unbound view = %v, want an empty crop", view)
 	}
 }

@@ -64,9 +64,16 @@ type OpsConfig struct {
 	// that serves two registered servers can expose the same workspace id
 	// twice, so the ops read face needs the full pair. When empty, the
 	// WorkspaceIDs form is the served set (the single-source shape).
-	Scopes    []Scope
-	StartedAt time.Time
-	Logger    *slog.Logger
+	Scopes []Scope
+	// ServedScopes, when set, answers the served set live and takes
+	// precedence over Scopes. A source-less deployment resolves the
+	// registered source its attempts are written under after assembly (the
+	// claim path or the discovery sync binds it), so the read face must
+	// follow the binding instead of a snapshot taken before any attempt
+	// existed.
+	ServedScopes func() []Scope
+	StartedAt    time.Time
+	Logger       *slog.Logger
 }
 
 // OpsHandler is the ops surface's route table. It is the read side of the
@@ -91,8 +98,11 @@ type OpsHandler struct {
 	workspaceIDs []string
 	// scopes is the served source/workspace set. A workspace-only entry is
 	// the legacy single-source shape.
-	scopes     []Scope
-	registered []string
+	scopes []Scope
+	// servedScopesFn answers scopes live when a source-less identity's
+	// registered source becomes bound after assembly.
+	servedScopesFn func() []Scope
+	registered     []string
 }
 
 // ServeHTTP authenticates the request and dispatches to the mounted routes.
@@ -121,9 +131,10 @@ func NewOpsHandler(metrics *Metrics, index TaskIndex, logs PodLogReader, cfg Ops
 	}
 	log = log.With("component", "observability")
 	handler := &OpsHandler{
-		auth:         newOpsAuth(cfg.Credentials),
-		workspaceIDs: append([]string(nil), cfg.WorkspaceIDs...),
-		scopes:       append([]Scope(nil), cfg.Scopes...),
+		auth:           newOpsAuth(cfg.Credentials),
+		workspaceIDs:   append([]string(nil), cfg.WorkspaceIDs...),
+		scopes:         append([]Scope(nil), cfg.Scopes...),
+		servedScopesFn: cfg.ServedScopes,
 	}
 	mux := http.NewServeMux()
 	// register is the single mount point: the pattern is recorded by the same
@@ -339,6 +350,9 @@ type opsScope struct {
 // configured only with workspace ids keeps the pre-ADR-047 single-source
 // shape; an empty result is that legacy "no dimension" form.
 func (h *OpsHandler) servedScopes() []Scope {
+	if h.servedScopesFn != nil {
+		return h.servedScopesFn()
+	}
 	if len(h.scopes) > 0 {
 		return h.scopes
 	}

@@ -137,6 +137,17 @@ func (s *ClientSet) HasScope(sourceID, workspaceID string) bool {
 	return ok
 }
 
+// BoundSource answers the registered source a source-less identity is served
+// by. The claim path binds it when it resolves the identity's server, and the
+// read face resolves the same binding: an unbound identity keeps the
+// historical empty source (the workspace-only partition).
+func (s *ClientSet) BoundSource(workspaceID string) string {
+	if s == nil {
+		return ""
+	}
+	return s.bindings.Source(workspaceID)
+}
+
 // RuntimeIDs returns every workspace's declared real runtime ids.
 func (s *ClientSet) RuntimeIDs() []string {
 	if s == nil {
