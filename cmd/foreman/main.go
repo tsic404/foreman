@@ -617,7 +617,7 @@ func run() error {
 		Credentials:    obsCfg.OpsCredentials,
 		Health:         health,
 		WorkspaceIDs:   clientSet.IDs(),
-		Scopes:         servedOpsScopes(clientSet),
+		ServedScopes:   func() []observability.Scope { return servedOpsScopes(clientSet) },
 		StartedAt:      started,
 		Logger:         baseLog,
 	})
@@ -1265,7 +1265,7 @@ func registerSourceView(clients *proxy.ClientSet, slots map[string]*proxy.Catalo
 	return func() map[string]any {
 		views := make(map[string]any, len(clients.All()))
 		for _, client := range clients.All() {
-			views[sourceViewKey(client)] = registerSourceViewOne(client, slots[client.ScopeKey()])
+			views[sourceViewKey(clients, client)] = registerSourceViewOne(client, slots[client.ScopeKey()])
 		}
 		return views
 	}
@@ -1344,26 +1344,41 @@ func scopedTaskRuntime(reg *registry.Registry, sourceID, workspaceID string, bin
 	}
 }
 
+// servedSourceID is the registered source a client's reads and writes are
+// partitioned under. A configured source is the identity itself; a source-less
+// (legacy) identity takes the source its claim path bound, and an unbound one
+// keeps the historical empty source.
+func servedSourceID(clients *proxy.ClientSet, client *proxy.Client) string {
+	if sourceID := client.SourceID(); sourceID != "" {
+		return sourceID
+	}
+	return clients.BoundSource(client.WorkspaceID())
+}
+
 // servedOpsScopes is the ops surface's served source/workspace set. Two
 // registered servers can expose the same workspace id, so the pair — not the
-// workspace alone — is the partition the read routes resolve.
+// workspace alone — is the partition the read routes resolve. A source-less
+// identity writes its attempts under the registered source its claim path
+// bound, so the read face resolves the same binding: its configured source is
+// empty, and a workspace-only key would miss every attempt of the deployment.
 func servedOpsScopes(clients *proxy.ClientSet) []observability.Scope {
 	all := clients.All()
 	out := make([]observability.Scope, 0, len(all))
 	for _, client := range all {
 		out = append(out, observability.Scope{
-			ServerID:    client.SourceID(),
+			ServerID:    servedSourceID(clients, client),
 			WorkspaceID: client.WorkspaceID(),
 		})
 	}
 	return out
 }
 
-// sourceViewKey names one registration view without collapsing two servers
-// that expose the same workspace id. The legacy single-source form keeps its
-// workspace-id key.
-func sourceViewKey(client *proxy.Client) string {
-	if sourceID := client.SourceID(); sourceID != "" {
+// sourceViewKey names one registration view in the served pair's own form, so
+// the grant crop and the served set keep the same key shape. A source-less
+// identity's view is keyed by the registered source its claim path bound; the
+// unbound legacy form keeps its workspace-id key.
+func sourceViewKey(clients *proxy.ClientSet, client *proxy.Client) string {
+	if sourceID := servedSourceID(clients, client); sourceID != "" {
 		return sourceID + "/" + client.WorkspaceID()
 	}
 	return client.WorkspaceID()
