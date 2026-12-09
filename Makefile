@@ -39,9 +39,10 @@ build-job:
 # job-runtime init container; a deployment that supplies its own adapters
 # replaces the runtime image and leaves these alone.
 JOB_ADAPTERS := foreman-job-cli rsbx-remote foreman-job-register foreman-job-runner foreman-job-slots
+JOB_GIT := foreman-job-git
 
 build-job-adapters:
-	@for cmd in $(JOB_ADAPTERS); do \
+	@for cmd in $(JOB_ADAPTERS) $(JOB_GIT); do \
 		CGO_ENABLED=0 go build $(GOFLAGS) -ldflags '$(LDFLAGS)' -o $(BIN_DIR)/$$cmd ./cmd/$$cmd || exit 1; \
 	done
 
@@ -57,7 +58,7 @@ build-foreman-image:
 	$(call build-linux-binary,./cmd/foreman,$(BIN_DIR)/foreman-linux-$(ARCH))
 	$(call build-linux-binary,./cmd/foreman-job,$(BIN_DIR)/foreman-job-linux-$(ARCH))
 	$(call build-linux-binary,./cmd/foreman-gc,$(BIN_DIR)/foreman-gc-linux-$(ARCH))
-	@for cmd in $(JOB_ADAPTERS); do \
+	@for cmd in $(JOB_ADAPTERS) $(JOB_GIT); do \
 		$(call build-linux-binary,./cmd/$$cmd,$(BIN_DIR)/$$cmd-linux-$(ARCH)) || exit 1; \
 	done
 	$(CONTAINER_TOOL) build --platform linux/$(ARCH) -f images/foreman.Containerfile \

@@ -38,6 +38,24 @@ const (
 	// issue id (ADR-048 decision 4: the timeout value belongs to the
 	// implementation, and the claim → Job 5s P95 must hold).
 	EnvProjectLookupTimeout = "FOREMAN_PROJECT_LOOKUP_TIMEOUT"
+	// EnvNodeStateRoot is FOREMAN_STATE_ROOT: the Kubernetes node's own
+	// authorized state root. A fixed claim freezes it into the attempt
+	// binding (V2-C08/C31), so the projection follows the attempt, not the
+	// instance that later re-renders it.
+	EnvNodeStateRoot = "FOREMAN_STATE_ROOT"
+	// EnvFixedBindingSchema is FOREMAN_FIXED_BINDING_SCHEMA: which fixed
+	// binding a new claim freezes. "v1" (the default) is the pre-upgrade
+	// layout every released renderer and supervisor accepts; "v2" adds the
+	// node cache projection and the frozen supervisor image, which those
+	// older components reject. A deployment flips it only after the new
+	// supervisors are running, and flips it back before a rollback (V2-C08).
+	EnvFixedBindingSchema = "FOREMAN_FIXED_BINDING_SCHEMA"
+)
+
+// Fixed binding schemas.
+const (
+	FixedBindingSchemaV1 = "v1"
+	FixedBindingSchemaV2 = "v2"
 )
 
 // Defaults applied when the environment leaves a scheduler key unset.
@@ -75,6 +93,11 @@ const (
 	// the claim → Job 5s P95 (ADR-048 decision 4): a lookup that outlives it
 	// converges on project.lookup_failed, never on a slow Job create.
 	DefaultProjectLookupTimeout = 2 * time.Second
+
+	// DefaultNodeStateRoot is the node root the reference deployment declares
+	// (deploy/30-foreman.yaml, deploy/40-foreman-gc.yaml). A deployment that
+	// relocates it must set FOREMAN_STATE_ROOT on both components.
+	DefaultNodeStateRoot = "/var/lib/foreman"
 
 	// serverClaimBatchCap is the server-side claim batch ceiling
 	// (C-3: max_tasks > 32 is truncated to 32).
@@ -185,6 +208,30 @@ type Config struct {
 	JobServerURL string
 	// CLIBudgetBytes is the per-attempt CLI download budget.
 	CLIBudgetBytes int64
+	// NodeStateRoot is the node's authorized state root (FOREMAN_STATE_ROOT).
+	// The claim freezes it into a fixed attempt's binding; the render then
+	// projects that frozen value. It is separate from an environment's
+	// registered remote state root.
+	NodeStateRoot string
+	// JobRuntimeImage is the Foreman-owned supervisor image a schema-2 claim
+	// freezes into the binding (V2-C08). It is separate from JobImage, the
+	// rsbx carrier the Pod runs: the carrier carries no foreman-job, so the
+	// two artifacts cannot stand in for each other.
+	JobRuntimeImage string
+	// FixedBindingSchema is the schema a new fixed claim freezes
+	// (FOREMAN_FIXED_BINDING_SCHEMA). It is a deployment-wide upgrade gate, not
+	// a per-attempt choice (V2-C08).
+	FixedBindingSchema string
+}
+
+// FixedNodeStateRoot is the root a new fixed claim may freeze. An empty value
+// means the deployment has not declared its supervisors upgraded, so the claim
+// freezes the pre-upgrade binding every released component accepts (V2-C08).
+func (c Config) FixedNodeStateRoot() string {
+	if c.FixedBindingSchema != FixedBindingSchemaV2 {
+		return ""
+	}
+	return c.NodeStateRoot
 }
 
 // ClaimFacts is one claim's release snapshot. The *Known flags separate a
@@ -235,11 +282,28 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		ReconcileInterval:      DefaultReconcileInterval,
 
 		ProjectLookupTimeout: DefaultProjectLookupTimeout,
+		NodeStateRoot:        DefaultNodeStateRoot,
+		FixedBindingSchema:   FixedBindingSchemaV1,
+		JobRuntimeImage:      jobbuilder.DefaultJobRuntimeImage,
 	}
 
 	if v := strings.TrimSpace(getenv(jobbuilder.EnvJobNamespace)); v != "" {
 		cfg.JobNamespace = v
 	}
+	if v := strings.TrimSpace(getenv(EnvNodeStateRoot)); v != "" {
+		cfg.NodeStateRoot = v
+	}
+	if v := strings.TrimSpace(getenv(jobbuilder.EnvJobRuntimeImage)); v != "" {
+		cfg.JobRuntimeImage = v
+	}
+	switch v := strings.TrimSpace(getenv(EnvFixedBindingSchema)); v {
+	case "":
+	case FixedBindingSchemaV1, FixedBindingSchemaV2:
+		cfg.FixedBindingSchema = v
+	default:
+		return Config{}, fmt.Errorf("%s = %q is not %q or %q", EnvFixedBindingSchema, v, FixedBindingSchemaV1, FixedBindingSchemaV2)
+	}
+
 	if raw := strings.TrimSpace(getenv(EnvMaxJobsPerNode)); raw != "" {
 		// A cap below 1 would either disable node placement entirely or mean
 		// "unlimited"; the contract gives neither, so refuse the value.

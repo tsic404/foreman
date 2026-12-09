@@ -14,6 +14,23 @@
 # linked against the musl libstdc++ that Alpine ships; ADR-033 lists the same
 # requirement for the Job image).
 ARG BASE_IMAGE=alpine:3.20
+
+# The fixed Job's daemon execs git itself, and the pinned rsbx carrier carries
+# no git (the Carrier runtime job in pr-check.yml records that). The Job
+# therefore ships its own git tree: this stage collects the binary, its
+# subcommands and the libraries they need, all built for the musl runtime the
+# carrier already carries for the frozen CLIs. The Job's init container copies
+# the tree into the runtime volume; internal/jobgit routes only the daemon's
+# own calls into it.
+FROM ${BASE_IMAGE} AS jobgit
+RUN set -eux; \
+    apk add --no-cache git; \
+    mkdir -p /out/bin /out/libexec /out/lib; \
+    cp /usr/bin/git /out/bin/git.real; \
+    cp -a /usr/libexec/git-core /out/libexec/git-core; \
+    cp -aL /usr/lib/. /out/lib/; \
+    cp -aL /lib/. /out/lib/
+
 FROM ${BASE_IMAGE}
 
 ARG TARGETARCH
@@ -32,6 +49,8 @@ COPY rsbx-remote-linux-${TARGETARCH} /usr/local/bin/rsbx-remote
 COPY foreman-job-register-linux-${TARGETARCH} /usr/local/bin/foreman-job-register
 COPY foreman-job-runner-linux-${TARGETARCH} /usr/local/bin/foreman-job-runner
 COPY foreman-job-slots-linux-${TARGETARCH} /usr/local/bin/foreman-job-slots
+COPY foreman-job-git-linux-${TARGETARCH} /usr/local/bin/foreman-job-git
+COPY --from=jobgit /out /usr/local/lib/foreman-git
 
 USER 1000:1000
 ENTRYPOINT ["/usr/local/bin/foreman"]

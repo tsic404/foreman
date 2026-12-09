@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/tsic404/foreman/internal/nodecache"
 )
 
 // envFrom turns a map into a getenv func.
@@ -881,5 +883,124 @@ func TestLoadConfigRejectsBadValues(t *testing.T) {
 		if _, err := LoadConfig(envFrom(env)); err == nil {
 			t.Errorf("%s: LoadConfig accepted %v", name, env)
 		}
+	}
+}
+
+// TestRemoveSnapshotEvictsTheRecoveryCopyWithItsRepo pins the single lifecycle:
+// the hardlink snapshot is the published object's recovery copy, so eviction
+// removes both. An entry left behind would let the next cold-cache call restore
+// an object the collector just measured and reclaimed.
+func TestRemoveSnapshotEvictsTheRecoveryCopyWithItsRepo(t *testing.T) {
+	c := newTestCollector(t, testConfig(t.TempDir()))
+	domain := t.TempDir()
+	repo := filepath.Join(domain, ".repos", "ws", "repo.git")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatalf("create the repo: %v", err)
+	}
+	snapshot, ok := nodecache.StorePath(domain, repo)
+	if !ok {
+		t.Fatalf("the published repo has no snapshot entry")
+	}
+	if err := os.MkdirAll(snapshot, 0o755); err != nil {
+		t.Fatalf("create the snapshot: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(snapshot, "HEAD"), []byte("ref: refs/heads/main\n"), 0o644); err != nil {
+		t.Fatalf("write the snapshot: %v", err)
+	}
+	c.removeSnapshot(domain, repo)
+	if _, err := os.Stat(snapshot); !os.IsNotExist(err) {
+		t.Errorf("the snapshot survived its repository's eviction (stat: %v)", err)
+	}
+	// A path outside the domain has no entry: the snapshot is scoped to the one
+	// partition the repository belongs to.
+	if _, ok := nodecache.StorePath(domain, filepath.Join(t.TempDir(), "repo.git")); ok {
+		t.Error("a repository outside the domain was given a snapshot entry")
+	}
+}
+
+// TestTaskTTLDoesNotReclaimTheSnapshotStore pins the two lifecycles apart: the
+// task-directory rule expires what an attempt worked in, and the bare-repo rule
+// alone owns the recovery copy. With the task TTL shorter than the cache TTL,
+// the snapshot must not disappear while its repository is still live.
+func TestTaskTTLDoesNotReclaimTheSnapshotStore(t *testing.T) {
+	root := t.TempDir()
+	domain := filepath.Join(root, "workspaces", "env=env-a+server=+workspace=ws")
+	repo := filepath.Join(domain, ".repos", "ws", "repo.git")
+	snapshot, ok := nodecache.StorePath(domain, repo)
+	if !ok {
+		t.Fatalf("the published repo has no snapshot entry")
+	}
+	makeTree(t, snapshot, map[string]string{"HEAD": "ref: refs/heads/main\n"})
+	old := time.Now().Add(-30 * 24 * time.Hour)
+	if err := os.Chtimes(filepath.Join(domain, ".repo-store"), old, old); err != nil {
+		t.Fatalf("age the snapshot store: %v", err)
+	}
+	c := newTestCollector(t, testConfig(root))
+	// The pass that owns task directories runs over the workspaces root and
+	// expires each domain's children; the snapshot store is one of them.
+	if _, _, err := c.expireChildren(context.Background(), root, filepath.Join(root, "workspaces"), time.Hour, nil); err != nil {
+		t.Fatalf("expireChildren: %v", err)
+	}
+	if _, err := os.Stat(snapshot); err != nil {
+		t.Errorf("the task-directory pass removed the snapshot store: %v", err)
+	}
+}
+
+// TestOrphanSnapshotsAreSweptAndNotRestorable pins the residual path: a store
+// entry whose repository is gone is removed by the next pass and counted, and
+// the entry that still owns a repository is kept.
+func TestOrphanSnapshotsAreSweptAndNotRestorable(t *testing.T) {
+	root := t.TempDir()
+	domain := filepath.Join(root, "workspaces", "env=env-a+server=+workspace=ws")
+	live := filepath.Join(domain, ".repos", "ws", "live.git")
+	if err := os.MkdirAll(live, 0o755); err != nil {
+		t.Fatalf("create the live repo: %v", err)
+	}
+	liveStore, ok := nodecache.StorePath(domain, live)
+	if !ok {
+		t.Fatalf("the live repo has no snapshot entry")
+	}
+	makeTree(t, liveStore, map[string]string{"HEAD": "ref: refs/heads/main\n"})
+	orphan := filepath.Join(domain, nodecache.StoreDir, "0000000000000000000000000000000000000000000000000000000000000000")
+	makeTree(t, orphan, map[string]string{"HEAD": "ref: refs/heads/main\n"})
+	c := newTestCollector(t, testConfig(root))
+	freed, err := c.orphanSnapshots(domain)
+	if err != nil {
+		t.Fatalf("orphanSnapshots: %v", err)
+	}
+	if freed <= 0 {
+		t.Errorf("freed = %d, want the orphan's bytes counted", freed)
+	}
+	if _, err := os.Stat(orphan); !os.IsNotExist(err) {
+		t.Errorf("the orphan entry survived the sweep (stat: %v): a later call could restore it", err)
+	}
+	if _, err := os.Stat(liveStore); err != nil {
+		t.Errorf("the sweep removed the entry of a surviving repository: %v", err)
+	}
+}
+
+// TestRemoveSnapshotReportsAFailureItCannotComplete pins the error path: a copy
+// that cannot be removed is reported, and the entry stays visible so the caller
+// can keep the repository and the next pass can retry.
+func TestRemoveSnapshotReportsAFailureItCannotComplete(t *testing.T) {
+	domain := t.TempDir()
+	repo := filepath.Join(domain, ".repos", "ws", "repo.git")
+	makeTree(t, repo, map[string]string{"HEAD": "ref: refs/heads/main\n"})
+	store, ok := nodecache.StorePath(domain, repo)
+	if !ok {
+		t.Fatalf("the repo has no snapshot entry")
+	}
+	makeTree(t, store, map[string]string{"HEAD": "ref: refs/heads/main\n"})
+	storeDir := filepath.Join(domain, nodecache.StoreDir)
+	if err := os.Chmod(storeDir, 0o500); err != nil {
+		t.Fatalf("make the store read-only: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(storeDir, 0o700) })
+	c := newTestCollector(t, testConfig(domain))
+	if _, err := c.removeSnapshot(domain, repo); err == nil {
+		t.Fatalf("removeSnapshot reported success although the entry could not be removed")
+	}
+	if _, err := os.Stat(store); err != nil {
+		t.Errorf("the entry vanished without a reported removal: %v", err)
 	}
 }

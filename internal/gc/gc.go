@@ -2,6 +2,7 @@ package gc
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -9,16 +10,27 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
+
+	"github.com/tsic404/foreman/internal/nodecache"
 )
 
 // State-root layout (ADR-005 / §8.8).
 const (
 	workspacesDir = "workspaces"
 	reposDir      = ".repos"
+	snapshotStore = nodecache.StoreDir
 	taskRootsDir  = ".task_roots"
 	skillCacheDir = ".skill-cache"
 )
+
+// nodecache.Layout is the fixed-render counterpart of the legacy template
+// layout above: <root>/workspaces/<domain>/ holds the same .repos,
+// .task_roots, .skill-cache and <workspace>/<task> trees for one
+// (environment, server, workspace) partition. A domain's .cache.lock is held
+// by a live Job session for its whole lifetime, so the collector's lock
+// acquisition is its active-reference recheck.
 
 // Skill-bundle cache layout the upstream daemon writes (anchored in
 // docs/upstream-anchors.md): <workspaces>/.skill-cache/<version>/<workspace>/
@@ -140,62 +152,122 @@ func (c *Collector) RunOnce(ctx context.Context) (Stats, error) {
 	}
 
 	var errs []error
-	busy, err := c.probeWorkspaces(ctx, root)
+	workspaces := filepath.Join(root, workspacesDir)
+	home := filepath.Join(root, homeDir)
+
+	// The legacy template layout first: <workspaces>/<ws>/<task-dir>,
+	// <workspaces>/.repos/<ws>/<repo>, <workspaces>/.task_roots and
+	// <workspaces>/.skill-cache. A fixed-render domain is a sibling under the
+	// same tree and is skipped here; its own pass holds its lock. Every unit
+	// is judged from the authorized state root, not from the container: a
+	// symbolic link at <root>/workspaces or at a domain would otherwise hand
+	// the walk (and the later delete) another tree (V2-C07).
+	legacy, err := c.collectContainer(ctx, root, workspaces, home, func(name string) bool { return nodecache.IsDomain(name) })
 	if err != nil {
 		errs = append(errs, err)
 	}
-	c.busyByWorkspace = busy
-	workspaces := filepath.Join(root, workspacesDir)
+	st.TaskDirs, st.BareRepos, st.TaskRoots, st.SkillCache =
+		legacy.taskDirs, legacy.bareRepos, legacy.taskRoots, legacy.skillCache
+	st.FreedBytes += legacy.freed
+	entries := legacy.entries
+	scanComplete := !legacy.scanFailed && legacy.unscanned == 0 && ctx.Err() == nil
 
-	// Task directories: <root>/workspaces/<workspace>/<task-dir>.
-	if n, freed, err := c.expireChildren(ctx, root, workspaces, c.cfg.TaskDirTTL); err != nil {
+	// Fixed-render domains: <workspaces>/<domain>/{.repos,.task_roots,
+	// .skill-cache,<ws>/<task>}. The domain's flock is taken before any
+	// measurement and held for the whole pass; a live Job session holds the
+	// same flock, so a domain that cannot be locked is skipped rather than
+	// reclaimed (V2-C07's in-lock reference recheck).
+	domains, err := fixedDomains(workspaces)
+	if err != nil {
 		errs = append(errs, err)
-	} else {
-		st.TaskDirs, st.FreedBytes = n, st.FreedBytes+freed
+		scanComplete = false
 	}
-
-	// Bare caches: <root>/workspaces/.repos/<workspace>/<repo>.git.
-	caches, freed, unscanned, scanErr := c.expireRepos(ctx, root, filepath.Join(workspaces, reposDir))
-	st.BareRepos, st.FreedBytes = caches.expired, st.FreedBytes+freed
-	if scanErr != nil {
-		errs = append(errs, scanErr)
-	}
-	// The total is only a measurement when the whole tree was walked: a
-	// failed or cancelled scan, and a cache unit skipped for the quiesce
-	// window, leave entries out — so the count would read low rather than
-	// unknown.
-	scanComplete := scanErr == nil && ctx.Err() == nil && unscanned == 0
-
-	// Orphan task roots: <root>/workspaces/.task_roots/<hash>. The unit is
-	// not partitioned by workspace, so it passes the literal-path gate on its
-	// own; a link here belongs to no workspace and is never walked.
-	taskRoots := filepath.Join(workspaces, taskRootsDir)
-	if literal, err := c.literalPath(root, taskRoots); err != nil {
-		errs = append(errs, err)
-	} else if literal {
-		if n, freed, err := c.expireDirs(ctx, taskRoots, c.cfg.TaskDirTTL); err != nil {
+	for _, domain := range domains {
+		if ctx.Err() != nil {
+			scanComplete = false
+			break
+		}
+		// A domain must be a literal directory of the authorized root before
+		// anything (a lock especially) is created inside it: a link at the
+		// domain or at one of its segments would put the lock file — and a
+		// later delete — outside the tree this collector may touch (V2-C07).
+		literal, err := c.literalPath(root, domain)
+		if err != nil {
 			errs = append(errs, err)
-		} else {
-			st.TaskRoots, st.FreedBytes = n, st.FreedBytes+freed
+			scanComplete = false
+			continue
+		}
+		if !literal {
+			c.skippedUnits++
+			scanComplete = false
+			continue
+		}
+		record, err := readDomainRecord(domain)
+		if err != nil {
+			// An unreadable or inconsistent record is undecidable: the
+			// collector keeps the domain rather than reconstructing an owner
+			// it never observed (V2-C07).
+			c.log.Warn("cache.gc.domain_unverified", "node", c.cfg.Node, "domain", domain, "err", err.Error())
+			c.skippedUnits++
+			scanComplete = false
+			continue
+		}
+		lock, busy, err := c.lockDomain(domain)
+		if err != nil {
+			errs = append(errs, err)
+			scanComplete = false
+			continue
+		}
+		if busy {
+			c.skippedUnits++
+			scanComplete = false
+			continue
+		}
+		writer, writing, err := c.lockWriter(domain)
+		if err != nil || writing {
+			if err != nil {
+				errs = append(errs, err)
+			}
+			_ = lock.Close()
+			c.skippedUnits++
+			scanComplete = false
+			continue
+		}
+		// Re-read the record in the lock: another Pod may have rewritten the
+		// domain between the scan and this point.
+		locked, err := readDomainRecord(domain)
+		if err != nil || locked != record {
+			c.log.Warn("cache.gc.domain_changed", "node", c.cfg.Node, "domain", domain)
+			_ = writer.Close()
+			_ = lock.Close()
+			c.skippedUnits++
+			scanComplete = false
+			continue
+		}
+		scan, err := c.collectContainer(ctx, root, domain, "", nil)
+		_ = writer.Close()
+		_ = lock.Close()
+		if err != nil {
+			errs = append(errs, err)
+		}
+		st.TaskDirs += scan.taskDirs
+		st.BareRepos += scan.bareRepos
+		st.TaskRoots += scan.taskRoots
+		st.SkillCache += scan.skillCache
+		st.FreedBytes += scan.freed
+		entries = append(entries, scan.entries...)
+		if scan.scanFailed || scan.unscanned > 0 {
+			scanComplete = false
 		}
 	}
 
-	// .repos size cap: reclaim oldest-first until the total fits.
-	reclaimed, freed, remaining, err := c.enforceCacheLimit(ctx, caches.entries)
+	// .repos size cap: reclaim oldest-first until the total fits. A domain
+	// victim is re-locked and re-measured after the lock is taken.
+	reclaimed, freed, remaining, err := c.enforceCacheLimit(ctx, root, entries)
 	st.BareRepos += reclaimed
 	st.FreedBytes += freed
 	st.CacheBytes = remaining
 	st.CacheMeasured = scanComplete
-	if err != nil {
-		errs = append(errs, err)
-	}
-
-	// Node-side skill bundle cache: the upstream daemon stores resolved
-	// bundles under <root>/workspaces/.skill-cache; the design leaves their
-	// reclamation to this component, with capacity and retention judged per
-	// workspace (§8.8).
-	bundles, bundleFreed, err := c.expireSkillCache(ctx, root)
-	st.SkillCache, st.FreedBytes = bundles, st.FreedBytes+bundleFreed
 	if err != nil {
 		errs = append(errs, err)
 	}
@@ -226,6 +298,177 @@ func (c *Collector) RunOnce(ctx context.Context) (Stats, error) {
 	return st, errors.Join(errs...)
 }
 
+// containerScan is one container's rule outcome: a legacy workspaces tree or
+// one fixed-render domain.
+type containerScan struct {
+	taskDirs   int
+	taskRoots  int
+	bareRepos  int
+	skillCache int
+	freed      int64
+	entries    []cacheEntry
+	// unscanned counts units left out of the measurement (quiesce or a
+	// skipped domain), so the caller can mark the byte total unmeasured.
+	unscanned int
+	// scanFailed records a failed read of a unit, which likewise leaves the
+	// total incomplete.
+	scanFailed bool
+}
+
+// collectContainer applies the workspace rules inside one container: either
+// the legacy <workspaces> tree or one <workspaces>/<domain>. The caller owns
+// the domain lock for a domain container; the legacy container has no lock.
+// root is the authorized node state root every unit and deletion is judged
+// from, so a link anywhere between it and the unit stops the walk.
+// skipName filters first-level workspace entries the caller must not treat as
+// this container's own (a legacy pass skips fixed-render domains).
+func (c *Collector) collectContainer(ctx context.Context, root, container, home string, skipName func(string) bool) (containerScan, error) {
+	var out containerScan
+	var errs []error
+	busy, err := c.probeWorkspaces(ctx, container, home)
+	if err != nil {
+		errs = append(errs, err)
+	}
+	c.busyByWorkspace = busy
+
+	if n, freed, err := c.expireChildren(ctx, root, container, c.cfg.TaskDirTTL, skipName); err != nil {
+		errs = append(errs, err)
+		out.scanFailed = true
+	} else {
+		out.taskDirs, out.freed = n, out.freed+freed
+	}
+
+	// Bare caches: <container>/.repos/<workspace>/<repo>.git. A domain
+	// container names its own partition, so a capacity victim can re-lock it.
+	domain := ""
+	if nodecache.IsDomain(filepath.Base(container)) {
+		domain = container
+	}
+	caches, freed, unscanned, scanErr := c.expireRepos(ctx, root, container, filepath.Join(container, reposDir), domain)
+	out.bareRepos, out.freed = caches.expired, out.freed+freed
+	out.entries, out.unscanned = caches.entries, unscanned
+	if scanErr != nil {
+		errs = append(errs, scanErr)
+		out.scanFailed = true
+	}
+
+	// Orphan task roots: <container>/.task_roots/<hash>. The unit is not
+	// partitioned by workspace, so it passes the literal-path gate on its
+	// own; a link here belongs to no workspace and is never walked.
+	taskRoots := filepath.Join(container, taskRootsDir)
+	if literal, err := c.literalPath(root, taskRoots); err != nil {
+		errs = append(errs, err)
+		out.scanFailed = true
+	} else if literal {
+		if n, freed, err := c.expireDirs(ctx, taskRoots, c.cfg.TaskDirTTL); err != nil {
+			errs = append(errs, err)
+			out.scanFailed = true
+		} else {
+			out.taskRoots, out.freed = n, out.freed+freed
+		}
+	}
+
+	// Node-side skill bundle cache: <container>/.skill-cache/<version>/...
+	bundles, bundleFreed, err := c.expireSkillCache(ctx, root, container)
+	out.skillCache, out.freed = bundles, out.freed+bundleFreed
+	if err != nil {
+		errs = append(errs, err)
+		out.scanFailed = true
+	}
+	return out, errors.Join(errs...)
+}
+
+// fixedDomains lists the fixed-render domain directories under the workspaces
+// tree. Only names the layout package recognises are walked, so a foreign
+// directory is left to the legacy pass.
+func fixedDomains(workspaces string) ([]string, error) {
+	entries, err := os.ReadDir(workspaces)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("scan %q: %w", workspaces, err)
+	}
+	var domains []string
+	for _, entry := range entries {
+		if entry.IsDir() && nodecache.IsDomain(entry.Name()) {
+			domains = append(domains, filepath.Join(workspaces, entry.Name()))
+		}
+	}
+	return domains, nil
+}
+
+// lockDomain takes one domain's advisory lock without blocking. busy reports
+// that a session holds it, which is the active-reference fact the collector
+// must recheck in-lock before any measurement or deletion (V2-C07). A lock
+// that cannot be opened is also busy: an unreadable domain is never reclaimed
+// blind.
+func (c *Collector) lockWriter(domain string) (*os.File, bool, error) {
+	lock, err := os.OpenFile(filepath.Join(domain, nodecache.WriteLockFile), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, true, fmt.Errorf("open the domain writer lock %q: %w", domain, err)
+	}
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = lock.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
+			return nil, true, nil
+		}
+		return nil, true, fmt.Errorf("lock the domain writer mutex %q: %w", domain, err)
+	}
+	return lock, false, nil
+}
+
+// readDomainRecord reads and validates one domain's identity record. Every
+// failure is undecidable, never "no owner": a domain whose record is missing,
+// a link, unparsable, of another schema, or about another partition is kept.
+func readDomainRecord(domain string) (nodecache.Record, error) {
+	partition, ok := nodecache.ParseDomain(filepath.Base(domain))
+	if !ok {
+		return nodecache.Record{}, fmt.Errorf("%q is not a node cache partition", domain)
+	}
+	path := filepath.Join(domain, nodecache.RecordFile)
+	info, err := os.Lstat(path)
+	if err != nil {
+		return nodecache.Record{}, fmt.Errorf("the domain names no readable record: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return nodecache.Record{}, fmt.Errorf("the domain record %q is not a regular file", path)
+	}
+	body, err := os.ReadFile(path)
+	if err != nil {
+		return nodecache.Record{}, fmt.Errorf("read the domain record: %w", err)
+	}
+	var record nodecache.Record
+	if err := json.Unmarshal(body, &record); err != nil {
+		return nodecache.Record{}, fmt.Errorf("parse the domain record: %w", err)
+	}
+	if !record.Valid() {
+		return record, fmt.Errorf("the domain record is incomplete or of an unknown schema: %+v", record)
+	}
+	if !record.Matches(partition) {
+		return record, fmt.Errorf("the domain record names another partition than %q", nodecache.DomainKey(partition.EnvironmentID, partition.ServerID, partition.WorkspaceID))
+	}
+	return record, nil
+}
+
+func (c *Collector) lockDomain(domain string) (*os.File, bool, error) {
+	if domain == "" {
+		return nil, false, nil // the legacy layout has no node-cache domain
+	}
+	lock, err := os.OpenFile(filepath.Join(domain, nodecache.LockFile), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, true, fmt.Errorf("open the domain lock %q: %w", domain, err)
+	}
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = lock.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
+			return nil, true, nil
+		}
+		return nil, true, fmt.Errorf("lock the domain %q: %w", domain, err)
+	}
+	return lock, false, nil
+}
+
 // busy reports whether the tree at path was written within the quiesce
 // window.
 func (c *Collector) busy(ctx context.Context, path string) (bool, error) {
@@ -248,11 +491,11 @@ func (c *Collector) busy(ctx context.Context, path string) (bool, error) {
 // also keeps its bare caches — read without refreshing mtime — from being
 // reclaimed in the same round. A tree that cannot be read counts as busy, so
 // an unreadable one is never cleaned.
-func (c *Collector) probeWorkspaces(ctx context.Context, root string) (map[string]bool, error) {
+func (c *Collector) probeWorkspaces(ctx context.Context, container, home string) (map[string]bool, error) {
 	if c.cfg.Quiesce <= 0 {
 		return nil, nil
 	}
-	trees, err := workspaceTrees(root)
+	trees, err := containerTrees(container, home)
 	busy := make(map[string]bool, len(trees))
 	var errs []error
 	errs = append(errs, err)
@@ -272,10 +515,12 @@ func (c *Collector) probeWorkspaces(ctx context.Context, root string) (map[strin
 	return busy, errors.Join(errs...)
 }
 
-// workspaceTrees lists each workspace's state trees under root, keyed by
-// workspace id: its task directory, bare caches, skill bundle caches and
-// partitioned home root.
-func workspaceTrees(root string) (map[string][]string, error) {
+// containerTrees lists each workspace's state trees inside one container,
+// keyed by workspace id: its task directory, bare caches, skill bundle caches
+// and — for the legacy container only — the partitioned home root. A
+// fixed-render domain is a container of its own and is not descended into
+// from the legacy tree (a legacy pass must never read a live domain).
+func containerTrees(container, home string) (map[string][]string, error) {
 	trees := make(map[string][]string)
 	var errs []error
 	collect := func(dir string, skip func(string) bool) {
@@ -294,16 +539,17 @@ func workspaceTrees(root string) (map[string][]string, error) {
 			trees[id] = append(trees[id], filepath.Join(dir, id))
 		}
 	}
-	workspaces := filepath.Join(root, workspacesDir)
-	collect(workspaces, isBookkeeping)
-	collect(filepath.Join(workspaces, reposDir), nil)
-	collect(filepath.Join(root, homeDir), hiddenEntry)
-	versions, err := readDirs(filepath.Join(workspaces, skillCacheDir))
+	collect(container, func(name string) bool { return isBookkeeping(name) || nodecache.IsDomain(name) })
+	collect(filepath.Join(container, reposDir), nil)
+	if home != "" {
+		collect(home, hiddenEntry)
+	}
+	versions, err := readDirs(filepath.Join(container, skillCacheDir))
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		errs = append(errs, fmt.Errorf("scan %q: %w", filepath.Join(workspaces, skillCacheDir), err))
+		errs = append(errs, fmt.Errorf("scan %q: %w", filepath.Join(container, skillCacheDir), err))
 	}
 	for _, version := range versions {
-		collect(filepath.Join(workspaces, skillCacheDir, version.Name()), nil)
+		collect(filepath.Join(container, skillCacheDir, version.Name()), nil)
 	}
 	return trees, errors.Join(errs...)
 }
@@ -382,8 +628,9 @@ func linkedSegment(root, path string) (string, error) {
 
 // expireChildren deletes every <workspaces>/<workspace>/<child> older than
 // ttl, skipping the hidden bookkeeping directories (.repos, .skill-cache,
-// .task_roots).
-func (c *Collector) expireChildren(ctx context.Context, root, workspaces string, ttl time.Duration) (int, int64, error) {
+// .task_roots) and any first-level name the caller says belongs to another
+// container (the legacy pass skips fixed-render domains this way).
+func (c *Collector) expireChildren(ctx context.Context, root, workspaces string, ttl time.Duration, skipName func(string) bool) (int, int64, error) {
 	spaces, err := readDirs(workspaces)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
@@ -400,7 +647,7 @@ func (c *Collector) expireChildren(ctx context.Context, root, workspaces string,
 		if ctx.Err() != nil {
 			break
 		}
-		if isBookkeeping(space.Name()) {
+		if isBookkeeping(space.Name()) || (skipName != nil && skipName(space.Name())) {
 			continue
 		}
 		unit := filepath.Join(workspaces, space.Name())
@@ -466,6 +713,35 @@ type cacheEntry struct {
 	usedAt time.Time
 	bytes  int64
 	gone   bool
+	// domain is the fixed-render domain the entry belongs to, or "" for the
+	// legacy layout. A non-empty value is the directory whose lock the
+	// collector takes before it re-measures or deletes this entry.
+	domain string
+	// identity is the domain directory the entry was scanned in. It is
+	// rechecked after the lock is taken: a domain rebuilt between the scan and
+	// the delete is a different tree, so the victim is kept rather than
+	// removing an object this round never measured (V2-C07's in-lock identity
+	// recheck).
+	identity domainIdentity
+}
+
+// domainIdentity names one directory instance. Two stat results with the same
+// device and inode are the same directory; a rebuilt domain has a new inode.
+type domainIdentity struct {
+	dev uint64
+	ino uint64
+}
+
+func statDomainIdentity(path string) (domainIdentity, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return domainIdentity{}, err
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return domainIdentity{}, fmt.Errorf("stat %q: no inode identity", path)
+	}
+	return domainIdentity{dev: uint64(stat.Dev), ino: stat.Ino}, nil
 }
 
 type cacheScan struct {
@@ -474,10 +750,19 @@ type cacheScan struct {
 }
 
 // expireRepos reclaims bare caches by TTL and returns the survivors for the
-// size cap (<root>/workspaces/.repos/<workspace>/<repo>.git). The skipped
-// count covers the workspace units this round did not walk, so the caller can
-// mark the byte total unmeasured.
-func (c *Collector) expireRepos(ctx context.Context, root, repos string) (cacheScan, int64, int, error) {
+// size cap (<container>/.repos/<workspace>/<repo>.git). The skipped count
+// covers the workspace units this round did not walk, so the caller can mark
+// the byte total unmeasured. domain names the fixed-render partition the
+// entries belong to ("" for the legacy container).
+func (c *Collector) expireRepos(ctx context.Context, root, container, repos, domain string) (cacheScan, int64, int, error) {
+	var identity domainIdentity
+	if domain != "" {
+		found, err := statDomainIdentity(domain)
+		if err != nil {
+			return cacheScan{}, 0, 0, fmt.Errorf("identify the domain %q: %w", domain, err)
+		}
+		identity = found
+	}
 	var (
 		scan      cacheScan
 		freed     int64
@@ -486,10 +771,12 @@ func (c *Collector) expireRepos(ctx context.Context, root, repos string) (cacheS
 	)
 	spaces, err := readDirs(repos)
 	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return scan, 0, 0, nil
+		if !errors.Is(err, fs.ErrNotExist) {
+			return scan, 0, 0, fmt.Errorf("scan %q: %w", repos, err)
 		}
-		return scan, 0, 0, fmt.Errorf("scan %q: %w", repos, err)
+		// No repositories left: the store may still hold entries, and those are
+		// exactly the leftovers a pass must not leave for a later restore.
+		spaces = nil
 	}
 	for _, space := range spaces {
 		if ctx.Err() != nil {
@@ -520,9 +807,14 @@ func (c *Collector) expireRepos(ctx context.Context, root, repos string) (cacheS
 				continue
 			}
 			if c.expired(usedAt, c.cfg.CacheTTL) {
+				if _, snapErr := c.removeSnapshot(domain, path); snapErr != nil {
+					errs = append(errs, snapErr)
+					scan.entries = append(scan.entries, cacheEntry{path: path, unit: unit, usedAt: usedAt, bytes: bytes, domain: domain, identity: identity})
+					continue
+				}
 				n, err := c.delete(unit, path, repo.Name(), "bare-cache")
 				if isSymlinkSkip(err) {
-					scan.entries = append(scan.entries, cacheEntry{path: path, unit: unit, usedAt: usedAt, bytes: bytes})
+					scan.entries = append(scan.entries, cacheEntry{path: path, unit: unit, usedAt: usedAt, bytes: bytes, domain: domain, identity: identity})
 					continue
 				}
 				if err != nil {
@@ -531,36 +823,134 @@ func (c *Collector) expireRepos(ctx context.Context, root, repos string) (cacheS
 				}
 				freed += n
 				scan.expired++
-				scan.entries = append(scan.entries, cacheEntry{path: path, unit: unit, usedAt: usedAt, bytes: bytes, gone: true})
+				scan.entries = append(scan.entries, cacheEntry{path: path, unit: unit, usedAt: usedAt, bytes: bytes, gone: true, domain: domain, identity: identity})
 				continue
 			}
-			scan.entries = append(scan.entries, cacheEntry{path: path, unit: unit, usedAt: usedAt, bytes: bytes})
+			scan.entries = append(scan.entries, cacheEntry{path: path, unit: unit, usedAt: usedAt, bytes: bytes, domain: domain, identity: identity})
 		}
+	}
+	if orphanBytes, err := c.orphanSnapshots(domain); err != nil {
+		errs = append(errs, err)
+	} else {
+		freed += orphanBytes
 	}
 	return scan, freed, unscanned, errors.Join(errs...)
 }
 
-// enforceCacheLimit deletes the least recently used bare caches until the
+// removeSnapshot drops the hardlink snapshot that belongs to a reclaimed bare
+// repo. The snapshot is the published object's recovery copy, not a second
+// lifecycle: eviction must measure, delete and restore one object, so it is
+// removed *before* the repository, inside the same domain critical section, and
+// through the same root-checked removal as everything else. A failure leaves the
+// repository in place and reports it: a pass that cannot remove the copy must
+// not claim the object is gone, or the next Pod would restore it.
+func (c *Collector) removeSnapshot(domain, repoPath string) (int64, error) {
+	if domain == "" {
+		return 0, nil
+	}
+	store, ok := nodecache.StorePath(domain, repoPath)
+	if !ok {
+		return 0, nil
+	}
+	bytes := dirBytes(store)
+	rel, err := filepath.Rel(domain, store)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return 0, fmt.Errorf("the snapshot %q is not inside the domain %q", store, domain)
+	}
+	if err := removeWithin(domain, rel); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return 0, nil
+		}
+		return 0, fmt.Errorf("remove the snapshot %q: %w", store, err)
+	}
+	return bytes, nil
+}
+
+// orphanSnapshots lists the snapshot entries under a domain that no surviving
+// repository owns, and removes them. A store entry whose repository is gone is a
+// leftover of an interrupted pass; leaving it out of the water level would both
+// leak bytes and let a later call restore a repo the collector never measured.
+func (c *Collector) orphanSnapshots(domain string) (int64, error) {
+	if domain == "" {
+		return 0, nil
+	}
+	storeDir := filepath.Join(domain, nodecache.StoreDir)
+	entries, err := readDirs(storeDir)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return 0, nil
+		}
+		return 0, fmt.Errorf("scan the snapshot store %q: %w", storeDir, err)
+	}
+	expected := make(map[string]bool)
+	repos, err := readDirs(filepath.Join(domain, reposDir))
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return 0, fmt.Errorf("scan the repositories of %q: %w", domain, err)
+	}
+	for _, space := range repos {
+		bare, err := readDirs(filepath.Join(domain, reposDir, space.Name()))
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
+			// An unreadable workspace cannot prove an entry has no owner: keep
+			// every entry rather than delete one a live repository still uses.
+			return 0, fmt.Errorf("read the repositories of %q: %w", space.Name(), err)
+		}
+		for _, repo := range bare {
+			if key, ok := nodecache.StorePath(domain, filepath.Join(domain, reposDir, space.Name(), repo.Name())); ok {
+				expected[filepath.Base(key)] = true
+			}
+		}
+	}
+	var freed int64
+	var errs []error
+	for _, entry := range entries {
+		if expected[entry.Name()] {
+			continue
+		}
+		rel := filepath.Join(nodecache.StoreDir, entry.Name())
+		bytes := dirBytes(filepath.Join(storeDir, entry.Name()))
+		if err := removeWithin(domain, rel); err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
+			errs = append(errs, fmt.Errorf("remove the orphan snapshot %q: %w", rel, err))
+			continue
+		}
+		freed += bytes
+		c.log.Debug("cache.gc.orphan_snapshot", "node", c.cfg.Node, "path", rel, "freed_bytes", bytes)
+	}
+	return freed, errors.Join(errs...)
+}
+
+// enforceCacheLimit deletes the least recently used bare caches// enforceCacheLimit deletes the least recently used bare caches until the
 // total size of .repos is within FOREMAN_CACHE_MAX_BYTES.
-func (c *Collector) enforceCacheLimit(ctx context.Context, entries []cacheEntry) (int, int64, int64, error) {
+func (c *Collector) enforceCacheLimit(ctx context.Context, root string, entries []cacheEntry) (int, int64, int64, error) {
 	live := make([]cacheEntry, 0, len(entries))
 	for _, e := range entries {
 		if !e.gone {
 			live = append(live, e)
 		}
 	}
-	return c.reclaimToLimit(ctx, live, c.cfg.CacheMaxBytes, "cache-lru")
+	return c.reclaimToLimit(ctx, root, live, c.cfg.CacheMaxBytes, "cache-lru")
 }
 
 // reclaimToLimit deletes the least recently used entries until their total
 // size fits limit. The scan's mtime is only a snapshot: an entry may be
 // re-written after the scan, so each victim is re-measured right before
 // deletion and an entry written since the scan is skipped for this round (it
-// is no longer the least recently used). That skip is not airtight: a write
-// landing between re-measure and delete, or one that leaves the mtime at the
-// scanned value (strict After below), still has its entry deleted this round —
-// an accepted residual window, not eliminable while deletion stays lock-free.
-func (c *Collector) reclaimToLimit(ctx context.Context, live []cacheEntry, limit int64, reason string) (int, int64, int64, error) {
+// is no longer the least recently used).
+//
+// A fixed-render victim is rechecked in a fixed order once its domain's lock
+// is held: the path must still be reached from the authorized state root
+// without a symbolic link, the domain directory must still be the one the scan
+// measured (a rebuilt domain has a new inode), and the entry's own size and
+// mtime must be unchanged. A mismatch, an unreadable domain or a recreated
+// entry is kept rather than removed (V2-C07's in-lock identity and reference
+// recheck). Only a legacy entry keeps the residual scan-to-delete window the
+// previous comment described.
+func (c *Collector) reclaimToLimit(ctx context.Context, root string, live []cacheEntry, limit int64, reason string) (int, int64, int64, error) {
 	var total int64
 	for _, e := range live {
 		total += e.bytes
@@ -587,10 +977,54 @@ func (c *Collector) reclaimToLimit(ctx context.Context, live []cacheEntry, limit
 			break
 		}
 		e := &live[oldest]
-		// TTL expiry above keeps its scan-time semantics: its 168h/720h
-		// windows make the scan→delete race practically unreachable.
+		// C07: the same domain write mutex every writer takes. A writer holding
+		// it owns the objects this pass would measure and delete, so the entry is
+		// skipped rather than judged.
+		writer, writing, writerErr := (*os.File)(nil), false, error(nil)
+		if e.domain != "" {
+			writer, writing, writerErr = c.lockWriter(e.domain)
+		}
+		if writerErr != nil || writing {
+			if writerErr != nil {
+				errs = append(errs, writerErr)
+			}
+			c.skippedUnits++
+			e.gone = true
+			continue
+		}
+		lock, busy, lockErr := c.lockDomain(e.domain)
+		if lockErr != nil {
+			if writer != nil {
+				_ = writer.Close()
+			}
+			errs = append(errs, lockErr)
+			e.gone = true
+			continue
+		}
+		if busy {
+			// A live session holds the domain: this entry is referenced by
+			// definition, so neither its bytes nor its mtime may be acted on.
+			if writer != nil {
+				_ = writer.Close()
+			}
+			c.skippedUnits++
+			e.gone = true
+			continue
+		}
+		if keep, err := c.recheckVictim(root, e); err != nil {
+			closeLocks(lock, writer)
+			errs = append(errs, err)
+			e.gone = true
+			continue
+		} else if keep {
+			closeLocks(lock, writer)
+			c.skippedUnits++
+			e.gone = true
+			continue
+		}
 		usedAt, bytes, err := c.remeasure(ctx, e.path)
 		if err != nil {
+			closeLocks(lock, writer)
 			if errors.Is(err, fs.ErrNotExist) {
 				total -= e.bytes // already gone, not part of the remaining total
 			} else {
@@ -599,14 +1033,25 @@ func (c *Collector) reclaimToLimit(ctx context.Context, live []cacheEntry, limit
 			e.gone = true // do not retry the same path in this round
 			continue
 		}
-		if usedAt.After(e.usedAt) {
+		if !usedAt.Equal(e.usedAt) || bytes != e.bytes {
+			closeLocks(lock, writer)
 			total += bytes - e.bytes
 			e.usedAt, e.bytes = usedAt, bytes
 			e.gone = true // in flight: skip it, evict the next oldest instead
 			c.log.Debug("cache.gc.lru_skip", "node", c.cfg.Node, "path", e.path, "reason", "cache refreshed since scan")
 			continue
 		}
+		// The copy goes first: if it cannot be removed, the repository stays and
+		// the pass reports the failure instead of bytes it never freed.
+		_, snapErr := c.removeSnapshot(e.domain, e.path)
+		if snapErr != nil {
+			closeLocks(lock, writer)
+			errs = append(errs, snapErr)
+			e.gone = true
+			continue
+		}
 		n, err := c.delete(e.unit, e.path, filepath.Base(e.path), reason)
+		closeLocks(lock, writer)
 		if err != nil {
 			if !isSymlinkSkip(err) {
 				errs = append(errs, err)
@@ -622,13 +1067,60 @@ func (c *Collector) reclaimToLimit(ctx context.Context, live []cacheEntry, limit
 	return deleted, freed, total, errors.Join(errs...)
 }
 
+// closeLocks releases the domain lease and writer locks a pass may hold.
+func closeLocks(lease, writer *os.File) {
+	if lease != nil {
+		_ = lease.Close()
+	}
+	if writer != nil {
+		_ = writer.Close()
+	}
+}
+
+// recheckVictim reports whether a locked victim must be kept: a path no longer
+// literal from the authorized root, a domain directory that is not the one the
+// scan measured, or a domain that cannot be identified is a different or
+// unreadable tree and is never removed blind.
+func (c *Collector) recheckVictim(root string, e *cacheEntry) (bool, error) {
+	literal, err := c.literalPath(root, e.path)
+	if err != nil {
+		return true, fmt.Errorf("recheck %q: %w", e.path, err)
+	}
+	if !literal {
+		return true, nil
+	}
+	if e.identity == (domainIdentity{}) {
+		return false, nil
+	}
+	current, err := statDomainIdentity(e.domain)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return true, nil
+		}
+		return true, fmt.Errorf("recheck the domain %q: %w", e.domain, err)
+	}
+	if current != e.identity {
+		c.log.Warn("cache.gc.domain_rebuilt", "node", c.cfg.Node, "domain", e.domain, "path", e.path)
+		return true, nil
+	}
+	// The record is the only node-local evidence of the domain's stable
+	// environment, generation and owner. Re-reading it under the lock keeps a
+	// victim whose domain was rewritten, or whose record can no longer be
+	// judged, even when the directory itself is the one that was scanned.
+	if _, err := readDomainRecord(e.domain); err != nil {
+		c.log.Warn("cache.gc.domain_record_change", "node", c.cfg.Node, "domain", e.domain, "path", e.path, "err", err.Error())
+		return true, nil
+	}
+	return false, nil
+}
+
 // expireSkillCache reclaims the node-side skill bundle cache the upstream
 // daemon keeps under <root>/workspaces/.skill-cache (§8.8): expired entries
 // first, then each workspace's total trimmed to the size cap, least recently
 // used first. Capacity is judged per workspace, so one workspace's growth
 // never evicts another workspace's entries.
-func (c *Collector) expireSkillCache(ctx context.Context, root string) (int, int64, error) {
-	base := filepath.Join(root, workspacesDir, skillCacheDir)
+func (c *Collector) expireSkillCache(ctx context.Context, root, container string) (int, int64, error) {
+	base := filepath.Join(container, skillCacheDir)
 	versions, err := readDirs(base)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
@@ -685,7 +1177,7 @@ func (c *Collector) expireSkillCache(ctx context.Context, root string) (int, int
 		}
 	}
 	for _, entries := range live {
-		n, f, _, err := c.reclaimToLimit(ctx, entries, c.cfg.SkillCacheMaxBytes, "skill-cache-lru")
+		n, f, _, err := c.reclaimToLimit(ctx, root, entries, c.cfg.SkillCacheMaxBytes, "skill-cache-lru")
 		removed, freed = removed+n, freed+f
 		if err != nil {
 			errs = append(errs, err)
@@ -1169,7 +1661,7 @@ func (c *Collector) report(st Stats) {
 // bookkeeping directories, which the task-directory scan skips.
 func isBookkeeping(name string) bool {
 	switch name {
-	case reposDir, taskRootsDir, skillCacheDir:
+	case reposDir, snapshotStore, taskRootsDir, skillCacheDir:
 		return true
 	default:
 		return false

@@ -37,6 +37,7 @@ const acceptanceMatrixDesignAnchor = "4b1de39c8de0466bc0a6c6ae33f272645eecb4a4"
 var acceptanceFixtures = map[string]bool{
 	"deploy_manifest_client_runtime_guard_test.go":        true,
 	"deploy_manifest_control_plane_scratch_guard_test.go": true,
+	"deploy_manifest_node_cache_identity_guard_test.go":   true,
 	"deploy_manifest_probe_window_guard_test.go":          true,
 	"deploy_manifest_runtime_declaration_guard_test.go":   true,
 	"harness_test.go":                      true,
@@ -229,7 +230,27 @@ func parseDesignMatrix(path string, raw []byte) (map[string]designEntry, []strin
 // caseTCID reads the TC number a case's filename claims: the design id with
 // `_` in place of `-`, optionally followed by a descriptor. `tc01_...` is
 // TC01, `tc_job_08_...` is TC-JOB-08.
+// caseFileTC maps a case file whose name states its responsibility to the
+// design number it judges. The file is still the census key: a rename is a
+// mapping change, not an exemption, and an entry naming a TC the design does
+// not define still fails the run. The mapping is the whole migration surface —
+// a renamed file that is missing here reports `names no TC`.
+var caseFileTC = map[string]string{
+	"resume_claim_test.go":             "TC06",
+	"payload_face_census_test.go":      "TC07",
+	"cache_reuse_cluster.sh":           "TC09",
+	"cache_reuse_carrier_test.go":      "TC09",
+	"cache_partition_fsck_cluster.sh":  "TC11",
+	"cache_partition_carrier_test.go":  "TC11",
+	"session_plane_test.go":            "TC-JOB-11",
+	"cache_reuse_affinity_test.go":     "TC09",
+	"cache_partition_checkout_test.go": "TC11",
+}
+
 func caseTCID(name string) (string, bool) {
+	if id, ok := caseFileTC[name]; ok {
+		return id, true
+	}
 	base := name
 	switch {
 	case strings.HasSuffix(base, "_test.go"):

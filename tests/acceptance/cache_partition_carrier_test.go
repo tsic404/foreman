@@ -24,16 +24,16 @@ import (
 	"testing"
 )
 
-func tcCache02CarrierPath(t *testing.T) string {
+func cachePartitionCarrierPath(t *testing.T) string {
 	t.Helper()
 	_, file, _, ok := runtime.Caller(0)
 	if !ok {
 		t.Fatal("cannot locate the carrier from the test source")
 	}
-	return filepath.Join(filepath.Dir(file), "tc11_cache_02_cluster.sh")
+	return filepath.Join(filepath.Dir(file), "cache_partition_fsck_cluster.sh")
 }
 
-func tcCache02WriteExecutable(t *testing.T, path, body string) {
+func cachePartitionWriteExecutable(t *testing.T, path, body string) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		t.Fatalf("mkdir %s: %v", filepath.Dir(path), err)
@@ -43,12 +43,12 @@ func tcCache02WriteExecutable(t *testing.T, path, body string) {
 	}
 }
 
-// tcCache02FakeBin writes the commands the carrier calls. The debug shell runs
+// cachePartitionFakeBin writes the commands the carrier calls. The debug shell runs
 // against a per-node directory standing in for the node filesystem.
-func tcCache02FakeBin(t *testing.T) string {
+func cachePartitionFakeBin(t *testing.T) string {
 	t.Helper()
 	bin := t.TempDir()
-	tcCache02WriteExecutable(t, filepath.Join(bin, "kubectl"), `#!/bin/sh
+	cachePartitionWriteExecutable(t, filepath.Join(bin, "kubectl"), `#!/bin/sh
 set -u
 case " $* " in
 *" get pods "*)
@@ -67,6 +67,26 @@ case " $* " in
 *" logs "*)
 	cat "${FAKE_POD_LOG}"
 	exit 0 ;;
+*" exec "*)
+	pod=''
+	seen=no
+	for a in "$@"; do
+		if [ "$a" = exec ] && [ "$seen" = no ]; then seen=yes; continue; fi
+		if [ "$seen" = yes ] && [ "${a#-}" = "$a" ]; then pod=$a; break; fi
+	done
+	[ -n "$pod" ] || { echo "fake kubectl: no pod in: $*" >&2; exit 99; }
+	cmd=''
+	while [ $# -gt 0 ]; do
+		case $1 in
+		-c) [ $# -ge 2 ] || exit 99; cmd=$2; shift 2; break ;;
+		esac
+		shift
+	done
+	[ -n "$cmd" ] || { echo "fake kubectl: no -c in: $*" >&2; exit 99; }
+	root="$FAKE_STATE/$pod"
+	[ -d "$root" ] || exit 1
+	cmd=$(printf '%s' "$cmd" | sed "s#/run/foreman#$root/run/foreman#g")
+	exec sh -c "$cmd" "$@" ;;
 *" debug "*)
 	node=''
 	for a in "$@"; do
@@ -96,29 +116,29 @@ case " $* " in
 	exit 99 ;;
 esac
 `)
-	tcCache02WriteExecutable(t, filepath.Join(bin, "curl"), `#!/bin/sh
+	cachePartitionWriteExecutable(t, filepath.Join(bin, "curl"), `#!/bin/sh
 set -u
 for a; do url=$a; done
 id=${url##*/}
 cat "$FAKE_TASKS/$id.json"
 `)
-	tcCache02WriteExecutable(t, filepath.Join(bin, "date"), `#!/bin/sh
+	cachePartitionWriteExecutable(t, filepath.Join(bin, "date"), `#!/bin/sh
 printf '%s\n' "${FAKE_NOW:-1000}"
 `)
 	return bin
 }
 
-// tcCache02FakeCLI stands in for the fixture's multica wrapper: the carrier
+// cachePartitionFakeCLI stands in for the fixture's multica wrapper: the carrier
 // asks it for the failed task's server-side run, and an empty list is a clean
 // "no record" answer.
-func tcCache02FakeCLI(t *testing.T, dir string) string {
+func cachePartitionFakeCLI(t *testing.T, dir string) string {
 	t.Helper()
 	path := filepath.Join(dir, "multica-test")
-	tcCache02WriteExecutable(t, path, "#!/bin/sh\nprintf '[]\\n'\n")
+	cachePartitionWriteExecutable(t, path, "#!/bin/sh\nprintf '[]\\n'\n")
 	return path
 }
 
-func tcCache02Env(bin string, overrides map[string]string) []string {
+func cachePartitionEnv(bin string, overrides map[string]string) []string {
 	merged := map[string]string{}
 	for _, kv := range os.Environ() {
 		if i := strings.IndexByte(kv, '='); i > 0 {
@@ -137,10 +157,10 @@ func tcCache02Env(bin string, overrides map[string]string) []string {
 	return env
 }
 
-// tcCache02Run drives the carrier and returns its combined output and exit
+// cachePartitionRun drives the carrier and returns its combined output and exit
 // code. WAIT_SECONDS is zero so a case that never settles blocks immediately
 // instead of sleeping through the budget.
-func tcCache02Run(t *testing.T, bin, state string, overrides map[string]string) (string, int) {
+func cachePartitionRun(t *testing.T, bin, state string, overrides map[string]string) (string, int) {
 	t.Helper()
 	if _, err := exec.LookPath("jq"); err != nil {
 		t.Skip("jq is required to drive the carrier")
@@ -162,13 +182,13 @@ func tcCache02Run(t *testing.T, bin, state string, overrides map[string]string) 
 		"WAIT_SECONDS":           "0",
 		"POLL_SECONDS":           "0",
 		"FOREMAN_CACHE_EVIDENCE": filepath.Join(state, "evidence"),
-		"FOREMAN_MULTICA_TEST":   tcCache02FakeCLI(t, state),
+		"FOREMAN_MULTICA_TEST":   cachePartitionFakeCLI(t, state),
 	}
 	for key, value := range overrides {
 		env[key] = value
 	}
-	cmd := exec.Command("sh", tcCache02CarrierPath(t))
-	cmd.Env = tcCache02Env(bin, env)
+	cmd := exec.Command("sh", cachePartitionCarrierPath(t))
+	cmd.Env = cachePartitionEnv(bin, env)
 	out, err := cmd.CombinedOutput()
 	if err == nil {
 		return string(out), 0
@@ -181,11 +201,11 @@ func tcCache02Run(t *testing.T, bin, state string, overrides map[string]string) 
 	return "", 0
 }
 
-// tcCache02State writes the projections and the Foreman log: both tasks
+// cachePartitionState writes the projections and the Foreman log: both tasks
 // terminal on node-a, TASK1 started at 10:00:00 and settled at 10:00:20,
 // TASK2's Job created at 10:00:05 and settled at 10:00:07. The values a case
 // moves are the results and, for the failed one, the begin fact.
-func tcCache02State(t *testing.T, task2 string) string {
+func cachePartitionState(t *testing.T, task2 string) string {
 	t.Helper()
 	state := t.TempDir()
 	for _, dir := range []string{"tasks", "pods"} {
@@ -193,7 +213,7 @@ func tcCache02State(t *testing.T, task2 string) string {
 			t.Fatalf("create %s: %v", dir, err)
 		}
 	}
-	task1 := `{"task_id":"t1","agent_id":"a1","state":"terminal","result":"completed",` +
+	task1 := `{"task_id":"t1","agent_id":"a1","workspace_id":"ws","state":"terminal","result":"completed",` +
 		`"node_name":"node-a","started_at":"2026-01-01T10:00:00Z",` +
 		`"job_created_at":"2026-01-01T09:59:58Z"}`
 	if err := os.WriteFile(filepath.Join(state, "tasks", "t1.json"), []byte(task1), 0o644); err != nil {
@@ -214,20 +234,20 @@ func tcCache02State(t *testing.T, task2 string) string {
 	return state
 }
 
-// tcCache02RefusedPod is the second Job's pod: its agent container ended with
+// cachePartitionRefusedPod is the second Job's pod: its agent container ended with
 // exit 1, which is what the refused daemon leaves behind.
-const tcCache02RefusedPod = `{"items":[{"metadata":{"name":"fm-t2-abcde"},` +
+const cachePartitionRefusedPod = `{"items":[{"metadata":{"name":"fm-t2-abcde"},` +
 	`"spec":{"containers":[{"name":"agent"}]},` +
 	`"status":{"startTime":"2026-01-01T10:00:05Z","containerStatuses":[` +
 	`{"name":"agent","state":{"terminated":{"exitCode":1,"reason":"Error"}}}]}}]}`
 
-func TestCache02CarrierFailsWhenTheSecondJobIsRefused(t *testing.T) {
-	bin := tcCache02FakeBin(t)
+func TestCachePartitionCarrierFailsWhenTheSecondJobIsRefused(t *testing.T) {
+	bin := cachePartitionFakeBin(t)
 	task2 := `{"task_id":"t2","agent_id":"a1","state":"terminal","result":"failed",` +
 		`"failure_reason":"job_failed","node_name":"node-a","started_at":"",` +
 		`"job_created_at":"2026-01-01T10:00:05Z"}`
-	state := tcCache02State(t, task2)
-	if err := os.WriteFile(filepath.Join(state, "pods", "t2.json"), []byte(tcCache02RefusedPod), 0o644); err != nil {
+	state := cachePartitionState(t, task2)
+	if err := os.WriteFile(filepath.Join(state, "pods", "t2.json"), []byte(cachePartitionRefusedPod), 0o644); err != nil {
 		t.Fatalf("write the pod: %v", err)
 	}
 	// A failure Foreman judged itself is logged as task.failed_compensated,
@@ -239,7 +259,7 @@ func TestCache02CarrierFailsWhenTheSecondJobIsRefused(t *testing.T) {
 		t.Fatalf("write the compensated terminal line: %v", err)
 	}
 
-	out, code := tcCache02Run(t, bin, state, nil)
+	out, code := cachePartitionRun(t, bin, state, nil)
 	if code != 1 {
 		t.Fatalf("carrier exit = %d, want 1 (a decidable FAIL):\n%s", code, out)
 	}
@@ -262,14 +282,14 @@ func TestCache02CarrierFailsWhenTheSecondJobIsRefused(t *testing.T) {
 	}
 }
 
-func TestCache02CarrierBlocksWhenTheTasksDidNotShareANode(t *testing.T) {
-	bin := tcCache02FakeBin(t)
+func TestCachePartitionCarrierBlocksWhenTheTasksDidNotShareANode(t *testing.T) {
+	bin := cachePartitionFakeBin(t)
 	task2 := `{"task_id":"t2","agent_id":"a1","state":"terminal","result":"failed",` +
 		`"failure_reason":"job_failed","node_name":"node-b","started_at":"",` +
 		`"job_created_at":"2026-01-01T10:00:05Z"}`
-	state := tcCache02State(t, task2)
+	state := cachePartitionState(t, task2)
 
-	out, code := tcCache02Run(t, bin, state, nil)
+	out, code := cachePartitionRun(t, bin, state, nil)
 	if code != 2 {
 		t.Fatalf("carrier exit = %d, want 2 (precondition not constructed):\n%s", code, out)
 	}
@@ -278,16 +298,16 @@ func TestCache02CarrierBlocksWhenTheTasksDidNotShareANode(t *testing.T) {
 	}
 }
 
-func TestCache02CarrierBlocksWhenTheWindowsDidNotOverlap(t *testing.T) {
-	bin := tcCache02FakeBin(t)
+func TestCachePartitionCarrierBlocksWhenTheWindowsDidNotOverlap(t *testing.T) {
+	bin := cachePartitionFakeBin(t)
 	// TASK2's Job was created after TASK1 had already settled: the two were
 	// never in flight together, so a failure would not be this case's window.
 	task2 := `{"task_id":"t2","agent_id":"a1","state":"terminal","result":"failed",` +
 		`"failure_reason":"job_failed","node_name":"node-a","started_at":"",` +
 		`"job_created_at":"2026-01-01T10:00:30Z"}`
-	state := tcCache02State(t, task2)
+	state := cachePartitionState(t, task2)
 
-	out, code := tcCache02Run(t, bin, state, nil)
+	out, code := cachePartitionRun(t, bin, state, nil)
 	if code != 2 {
 		t.Fatalf("carrier exit = %d, want 2 (window never constructed):\n%s", code, out)
 	}
@@ -296,25 +316,40 @@ func TestCache02CarrierBlocksWhenTheWindowsDidNotOverlap(t *testing.T) {
 	}
 }
 
-func TestCache02CarrierPassesWhenBothCompletedAndTheCacheIsClean(t *testing.T) {
-	bin := tcCache02FakeBin(t)
+func TestCachePartitionCarrierPassesWhenBothCompletedAndTheCacheIsClean(t *testing.T) {
+	bin := cachePartitionFakeBin(t)
 	task2 := `{"task_id":"t2","agent_id":"a1","state":"terminal","result":"completed",` +
 		`"node_name":"node-a","started_at":"2026-01-01T10:00:05Z",` +
 		`"job_created_at":"2026-01-01T10:00:05Z"}`
-	state := tcCache02State(t, task2)
+	state := cachePartitionState(t, task2)
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git is required to build the fake bare cache")
 	}
+	// Both attempts' pods name the partition they projected: the case joins the
+	// two tasks by that fact, so a fixture with one side only could not tell a
+	// shared partition from a lucky path.
+	for _, id := range []string{"t1", "t2"} {
+		pod := `{"items":[{"metadata":{"name":"fm-` + id + `"},"spec":{"nodeName":"node-a","volumes":[` +
+			`{"name":"workspaces","hostPath":{"path":"/var/lib/foreman/workspaces/env=env-a+server=+workspace=ws"}}]},` +
+			`"status":{"startTime":"2026-01-01T10:00:05Z"}}]}`
+		if err := os.WriteFile(filepath.Join(state, "pods", id+".json"), []byte(pod), 0o644); err != nil {
+			t.Fatalf("write %s's pod: %v", id, err)
+		}
+	}
 	repo := filepath.Join(state, "node-a", "host", "var", "lib", "foreman",
-		"workspaces", ".repos", "ws", "repo.git")
+		"workspaces", "env=env-a+server=+workspace=ws", ".repos", "ws", "repo.git")
 	if err := os.MkdirAll(filepath.Dir(repo), 0o755); err != nil {
 		t.Fatalf("create the cache tree: %v", err)
 	}
 	if out, err := exec.Command("git", "init", "-q", "--bare", repo).CombinedOutput(); err != nil {
 		t.Fatalf("git init --bare: %v\n%s", err, out)
 	}
+	// Both attempts fetched this repository: each registration names one of the
+	// tasks the case judged, which is what attributes the object to the window.
+	linkWorktree(t, state, "fm-t1", cacheReuseDomain(state), "ws/t1", "repo.git")
+	linkWorktree(t, state, "fm-t2", cacheReuseDomain(state), "ws/t2", "repo.git")
 
-	out, code := tcCache02Run(t, bin, state, nil)
+	out, code := cachePartitionRun(t, bin, state, nil)
 	if code != 0 {
 		t.Fatalf("carrier exit = %d, want 0:\n%s", code, out)
 	}
@@ -327,12 +362,12 @@ func TestCache02CarrierPassesWhenBothCompletedAndTheCacheIsClean(t *testing.T) {
 // pod while its container has not written anything, the next one the exit code
 // and the refusal. No capture may overwrite another, or the evidence the FAIL
 // exists for would be lost to whichever look happened to be last.
-func TestCache02CarrierUnionsPodCapturesAcrossPolls(t *testing.T) {
-	bin := tcCache02FakeBin(t)
+func TestCachePartitionCarrierUnionsPodCapturesAcrossPolls(t *testing.T) {
+	bin := cachePartitionFakeBin(t)
 	task2 := `{"task_id":"t2","agent_id":"a1","state":"terminal","result":"failed",` +
 		`"failure_reason":"job_failed","node_name":"node-a","started_at":"",` +
 		`"job_created_at":"2026-01-01T10:00:05Z"}`
-	state := tcCache02State(t, task2)
+	state := cachePartitionState(t, task2)
 	evidence := filepath.Join(state, "evidence")
 	if err := os.MkdirAll(evidence, 0o755); err != nil {
 		t.Fatalf("create the evidence dir: %v", err)
@@ -351,7 +386,7 @@ func TestCache02CarrierUnionsPodCapturesAcrossPolls(t *testing.T) {
 		t.Fatalf("write the empty pod list: %v", err)
 	}
 
-	out, code := tcCache02Run(t, bin, state, nil)
+	out, code := cachePartitionRun(t, bin, state, nil)
 	if code != 1 {
 		t.Fatalf("carrier exit = %d, want 1:\n%s", code, out)
 	}
@@ -362,5 +397,82 @@ func TestCache02CarrierUnionsPodCapturesAcrossPolls(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Errorf("the FAIL lost %q from an earlier capture:\n%s", want, out)
 		}
+	}
+}
+
+// TestCachePartitionRefusesTwoAttemptsOnDifferentPartitions pins the discriminator the
+// case needs to be meaningful: two completed tasks that projected different
+// node-cache partitions did not share a cache, and judging either one would
+// report a pass for a window that never happened.
+func TestCachePartitionRefusesTwoAttemptsOnDifferentPartitions(t *testing.T) {
+	bin := cachePartitionFakeBin(t)
+	task2 := `{"task_id":"t2","agent_id":"a1","state":"terminal","result":"completed",` +
+		`"node_name":"node-a","started_at":"2026-01-01T10:00:05Z",` +
+		`"job_created_at":"2026-01-01T10:00:05Z"}`
+	state := cachePartitionState(t, task2)
+	for id, domain := range map[string]string{
+		"t1": "env=env-a+server=+workspace=ws",
+		"t2": "env=env-b+server=+workspace=ws",
+	} {
+		pod := `{"items":[{"metadata":{"name":"fm-` + id + `"},"spec":{"nodeName":"node-a","volumes":[` +
+			`{"name":"workspaces","hostPath":{"path":"/var/lib/foreman/workspaces/` + domain + `"}}]},` +
+			`"status":{"startTime":"2026-01-01T10:00:05Z"}}]}`
+		if err := os.WriteFile(filepath.Join(state, "pods", id+".json"), []byte(pod), 0o644); err != nil {
+			t.Fatalf("write %s's pod: %v", id, err)
+		}
+	}
+
+	out, code := cachePartitionRun(t, bin, state, nil)
+	if code != 2 {
+		t.Fatalf("carrier exit = %d, want 2 (different partitions):\n%s", code, out)
+	}
+	if !strings.Contains(out, "did not share one node cache partition") {
+		t.Errorf("the block does not name the partition mismatch:\n%s", out)
+	}
+}
+
+// TestCachePartitionBlocksWhenTheObjectWasFetchedByAnotherRound pins the
+// attribution rule: a clean repo this window's attempts never fetched (their
+// Pods point at another repository) must not satisfy the case, whatever its
+// directory time says.
+func TestCachePartitionBlocksWhenTheObjectWasFetchedByAnotherRound(t *testing.T) {
+	bin := cachePartitionFakeBin(t)
+	task2 := `{"task_id":"t2","agent_id":"a1","state":"terminal","result":"completed",` +
+		`"node_name":"node-a","started_at":"2026-01-01T10:00:05Z",` +
+		`"job_created_at":"2026-01-01T10:00:05Z"}`
+	state := cachePartitionState(t, task2)
+	for _, id := range []string{"t1", "t2"} {
+		pod := `{"items":[{"metadata":{"name":"fm-` + id + `"},"spec":{"nodeName":"node-a","volumes":[` +
+			`{"name":"workspaces","hostPath":{"path":"/var/lib/foreman/workspaces/env=env-a+server=+workspace=ws"}}]},` +
+			`"status":{"startTime":"2026-01-01T10:00:05Z"}}]}`
+		if err := os.WriteFile(filepath.Join(state, "pods", id+".json"), []byte(pod), 0o644); err != nil {
+			t.Fatalf("write %s's pod: %v", id, err)
+		}
+	}
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git is required to build the fake bare cache")
+	}
+	repo := filepath.Join(state, "node-a", "host", "var", "lib", "foreman",
+		"workspaces", "env=env-a+server=+workspace=ws", ".repos", "ws", "repo.git")
+	if err := os.MkdirAll(filepath.Dir(repo), 0o755); err != nil {
+		t.Fatalf("create the cache tree: %v", err)
+	}
+	if out, err := exec.Command("git", "init", "-q", "--bare", repo).CombinedOutput(); err != nil {
+		t.Fatalf("git init --bare: %v\n%s", err, out)
+	}
+	// Another round fetched this object: neither attempt of this window
+	// registered a worktree in it.
+	// Both attempts' Pods point at a repository the node does not hold: the
+	// clean repo under this partition belongs to another round.
+	// The attempts fetched a repository this node does not hold: the clean repo
+	// under the partition belongs to another round.
+	linkDetachedWorktree(t, state, "fm-t1", "t1", "other.git", ".repos/ws/other.git")
+	linkDetachedWorktree(t, state, "fm-t2", "t2", "other.git", ".repos/ws/other.git")
+	out, code := cachePartitionRun(t, bin, state, nil)
+	if code != 2 {
+		t.Fatalf("carrier exit = %d, want 2 (no object attributed to this window):\n%s", code, out)
+	}
+	if !strings.Contains(out, "match this window's observed worktrees") {
+		t.Errorf("the block does not name the unattributed object:\n%s", out)
 	}
 }

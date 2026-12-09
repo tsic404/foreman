@@ -839,12 +839,77 @@ inside the Pod's cluster, and registration fails before anything is delivered.
 tool's shell runs in the Pod, where the downloaded CLIs are on its PATH, and
 every other command it starts is still routed to the daemon.
 
-Release and rollback are the same one-step operation as before: point the
-Deployment at another `foreman` tag (and `FOREMAN_JOB_RUNTIME_IMAGE` at the
-same release); the gc DaemonSet in `40-foreman-gc.yaml` runs the Foreman image
-and pulls `Always`. Changing the rsbx carrier means changing
-`FOREMAN_JOB_IMAGE` to another verified digest and restarting Foreman —
-in-flight attempts keep the digest they froze.
+## Release, upgrade and rollback
+
+Pointing the Deployment at another `foreman` tag (and
+`FOREMAN_JOB_RUNTIME_IMAGE` at the same release) replaces the server, the node
+collector and the Job supervisor together; the gc DaemonSet in
+`40-foreman-gc.yaml` runs the Foreman image and pulls `Always`. Changing the
+rsbx carrier means changing `FOREMAN_JOB_IMAGE` to another verified digest and
+restarting Foreman — in-flight attempts keep the digest they froze.
+
+The node cache projection is a **binding schema**, not a rendering default, so
+the release that adds it is upgraded and rolled back in two steps rather than
+one:
+
+- `FOREMAN_FIXED_BINDING_SCHEMA=v1` (the scheduler default) freezes the
+  pre-upgrade binding: no `node_state_root`, no `schema_version`, no frozen
+  supervisor image. Every released renderer and supervisor accepts it.
+- `FOREMAN_FIXED_BINDING_SCHEMA=v2` freezes the projection, the schema that
+  names it and the supervisor image that honours it. The released decoder
+  refuses a schema-2 binding by field, so a supervisor from an earlier release
+  cannot run one.
+
+**Upgrade.** Deploy the new image first with `FOREMAN_FIXED_BINDING_SCHEMA=v1`
+(or leave it unset). Wait until every node runs the new supervisor — the gc
+DaemonSet and the Job init container come from the same release. Then set
+`v2` on the Deployment and restart it. Claims created before the flip keep
+rendering the pre-upgrade layout; they are not rewritten.
+
+**Rollback.** The flip and the drain are separate steps, and both are
+executable:
+
+```sh
+# 1. Stop freezing schema-2 claims. The old writer is the scheduler itself.
+kubectl -n foreman set env deploy/foreman FOREMAN_FIXED_BINDING_SCHEMA=v1
+kubectl -n foreman rollout status deploy/foreman --timeout=10m
+
+# 2. Wait until no schema-2 attempt is running or about to be created. A
+#    schema-2 binding is the only render that sets FOREMAN_JOB_GIT_PATH, so it
+#    marks the Jobs; repeat until this list is empty.
+kubectl -n multica-agents get jobs -o json \
+  | jq -r '.items[] | select(
+      .spec.template.spec.containers[0].env[]?
+      | select(.name=="FOREMAN_JOB_GIT_PATH")) | .metadata.name'
+
+# 2b. The Job list is not proof on its own: the scheduler persists a claim
+#     before it creates the Job, so a schema-2 claim can be pending with zero
+#     Jobs. Read the shared state face until it reports none. A binding the
+#     reader cannot interpret counts as undecidable and also blocks: an
+#     unknown claim is not a schema-1 one.
+kubectl -n foreman exec deploy/foreman -- foreman pending --json \
+  | jq -e '.schema2_pending == 0 and .undecidable == 0'
+
+# 3. Only then roll the image back. Both checks must agree: an empty Job list
+#    with a schema-2 pending claim is exactly the state an old renderer fails
+#    on (it refuses node_state_root when it continues the claim).
+```
+
+A schema-2 pending claim that was already persisted still renders on the
+supervisor its binding froze, so a non-empty list in step 2 means the rollback
+must wait. Rolling back while one exists strands it: the older renderer refuses
+`node_state_root` and settles the task as failed. The prior one-step rollback
+claim was wrong for this reason.
+
+Production deployments should pin `FOREMAN_JOB_RUNTIME_IMAGE` by digest. A
+movable tag is pulled on every start (so a node's cached layer cannot run a new
+spec), but only a digest keeps the supervisor the binding froze byte-identical
+for the life of the attempt.
+
+The collector's own identity follows the same release: a Job-created domain
+lock is `0600` under the carrier's UID, and the default DaemonSet collects as
+that identity with `DAC_OVERRIDE`/`FOWNER` for trees a template Job wrote under
+another user. A deployment that changes either identity must change both.
 
 Local builds are for development and staging clusters, never the release path:
 `make build-foreman-image` builds one platform's image (`linux/$(ARCH)`, the
