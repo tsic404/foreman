@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"path"
 	"strings"
 
 	"github.com/tsic404/foreman/internal/agentconfig"
@@ -11,12 +12,16 @@ import (
 	"github.com/tsic404/foreman/internal/registry"
 )
 
+// attemptBindingSchemaNodeCache is the binding schema that carries the node
+// cache projection and the frozen supervisor image (V2-C08).
+const attemptBindingSchemaNodeCache = 2
+
 // fixedAttemptSpec freezes the two-CLI/environment binding the fixed Job
 // consumes. It reports fixed=false when the binder answered only the legacy
 // ids, in which case the template path stays in force. A binder that names an
 // environment but cannot supply its complete placement becomes a claim
 // refusal: the fixed path never guesses an endpoint or an artifact.
-func fixedAttemptSpec(e registry.TaskEntry, binding EnvironmentBinding, jobImage, proxyURL string, cliBudget int64) ([]byte, bool, error) {
+func fixedAttemptSpec(e registry.TaskEntry, binding EnvironmentBinding, jobImage, runtimeImage, proxyURL string, cliBudget int64, nodeStateRoot string) ([]byte, bool, error) {
 	if binding.Endpoint == "" && binding.TLSRef == "" && binding.StateRoot == "" &&
 		binding.EnvironmentGen == "" && binding.EnvironmentIdentity == "" && binding.Platform == "" && binding.AgentBackend == "" &&
 		binding.MulticaVersion == "" && binding.MulticaDigest == "" &&
@@ -55,6 +60,29 @@ func fixedAttemptSpec(e registry.TaskEntry, binding EnvironmentBinding, jobImage
 	if !attempt.ValidDigest(multicaDigest) || !attempt.ValidDigest(agentDigest) {
 		return nil, true, fmt.Errorf("the frozen CLI digests are not sha256 digests")
 	}
+	// The fixed Job projects the node state root for its shared repo cache
+	// (V2-C31, V2-C08). The root is frozen here with the rest of the binding,
+	// so a re-render on another instance or after a deployment relocation
+	// keeps this attempt's projection.
+	//
+	// An empty root is not a default: it is the deployment saying its
+	// supervisors have not crossed the schema boundary, and the claim freezes
+	// the pre-upgrade layout both released and new components accept. A
+	// projected root freezes the supervisor image too, so a rollback cannot
+	// hand this attempt's spec to an older supervisor.
+	nodeRoot := strings.TrimSpace(nodeStateRoot)
+	schema := 0
+	frozenSupervisor := ""
+	if nodeRoot != "" {
+		if !path.IsAbs(nodeRoot) || nodeRoot != path.Clean(nodeRoot) || nodeRoot == "/" {
+			return nil, true, fmt.Errorf("the node state root %q must be a clean absolute path without a trailing slash or dot segments", nodeRoot)
+		}
+		schema = attemptBindingSchemaNodeCache
+		frozenSupervisor = strings.TrimSpace(runtimeImage)
+		if frozenSupervisor == "" {
+			return nil, true, fmt.Errorf("the node cache projection needs the supervisor image it is frozen with")
+		}
+	}
 	attemptID := registry.AttemptID(e.TaskID, e.Attempt)
 	config := attempt.Config{
 		Revision: binding.ConfigRevision,
@@ -79,6 +107,9 @@ func fixedAttemptSpec(e registry.TaskEntry, binding EnvironmentBinding, jobImage
 		JobRuntimeID: e.JobRuntimeID, EnvironmentID: binding.EnvironmentID,
 		RuntimeProfileID: runtimeProfileID,
 		Endpoint:         binding.Endpoint, TLSRef: binding.TLSRef, StateRoot: binding.StateRoot,
+		SchemaVersion:  schema,
+		NodeStateRoot:  nodeRoot,
+		RuntimeImage:   frozenSupervisor,
 		EnvironmentGen: binding.EnvironmentGen, EnvironmentIdentity: binding.EnvironmentIdentity,
 		ResumeSessionID: e.PriorSessionID,
 		SlotID:          binding.SlotID, Config: config,

@@ -3,3 +3,8 @@
 # Per-platform binaries staged as the image build context (make build-*-image)
 # and the CI release record.
 /dist/
+
+# Local build output: the release images are the only published artifacts.
+/foreman
+/foreman-gc
+/foreman-job

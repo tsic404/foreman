@@ -3,8 +3,8 @@
 // the node its terminal report taught, while a different agent's task on the
 // same issue carries no block (issue_id is not a key). The node-side cache
 // evidence — the fixture's mark inside the bare .repos object, compared with
-// the second pod's start — runs from tests/acceptance/tc09_cache_01_cluster.sh
-// and its mark/check cases live in tc09_carrier_mark_test.go.
+// the second pod's start — runs from tests/acceptance/cache_reuse_cluster.sh
+// and its mark/check cases live in cache_reuse_carrier_test.go.
 package acceptance
 
 import (
@@ -13,7 +13,7 @@ import (
 	"github.com/tsic404/foreman/internal/scheduler"
 )
 
-func TestCache01ReuseAffinityAndIssueKeyRemoval(t *testing.T) {
+func TestCacheReuseReuseAffinityAndIssueKeyRemoval(t *testing.T) {
 	h := newHarness(t, false)
 	h.useRealBuilder(t)
 	tcPrepareRuntimes(t, h)

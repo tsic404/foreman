@@ -21,6 +21,11 @@ func fixedEntry(t *testing.T) TaskEntry {
 	return fixedEntryWith(t, entry, "build-a.example.test:7443", "ref/build-a")
 }
 
+// fixedRuntimeTestImage is a digest-pinned supervisor image: a schema-2
+// binding freezes one, and what it names decides which supervisor runs a spec
+// that an older supervisor rejects.
+var fixedRuntimeTestImage = "ghcr.io/tsic404/foreman@sha256:" + strings.Repeat("4", 64)
+
 // fixedEntryWith freezes the carrier endpoint under test.
 func fixedEntryWith(t *testing.T, entry TaskEntry, endpoint, tlsRef string) TaskEntry {
 	t.Helper()
@@ -35,6 +40,9 @@ func fixedEntryWith(t *testing.T, entry TaskEntry, endpoint, tlsRef string) Task
 		JobRuntimeID: entry.JobRuntimeID, EnvironmentID: entry.EnvironmentID,
 		Endpoint: endpoint, TLSRef: tlsRef,
 		StateRoot: "/srv/rsbx/build-a", EnvironmentGen: "tree-1",
+		// A binding that projects the node cache carries the projection's
+		// schema and the supervisor image it was frozen with (V2-C08).
+		SchemaVersion: 2, NodeStateRoot: "/var/lib/foreman", RuntimeImage: fixedRuntimeTestImage,
 		SlotID: entry.EnvironmentSlotID,
 		Image:  "ghcr.io/tsic404/rsbx", ImageDigest: "sha256:" + strings.Repeat("1", 64),
 		Platform: "linux/amd64", ProxyURL: "http://foreman.foreman.svc.cluster.local:8080",
@@ -659,11 +667,16 @@ func TestFixedRuntimeMountMatchesScriptAndEntrypoint(t *testing.T) {
 	}
 
 	script := strings.Join(carrier.Args, "\n")
-	if !strings.Contains(script, `"`+fixedRuntimeDir+`/$name"`) {
-		t.Errorf("init script does not copy to %q: %s", fixedRuntimeDir, script)
+	// The script's default is the shared volume; the environment seams exist so
+	// the same rendered script can be executed in a test root.
+	if !strings.Contains(script, `RUNTIME="${FOREMAN_RUNTIME_DIR:-`+fixedRuntimeDir+`}"`) {
+		t.Errorf("init script does not default to %q: %s", fixedRuntimeDir, script)
 	}
-	if !strings.Contains(script, `"`+fixedRuntimeDir+`/foreman-job"`) {
-		t.Errorf("init script does not require %q: %s", fixedRuntimeDir+"/foreman-job", script)
+	if !strings.Contains(script, `"$RUNTIME/$name"`) {
+		t.Errorf("init script does not copy into the runtime volume: %s", script)
+	}
+	if !strings.Contains(script, `test -x "$RUNTIME/foreman-job"`) {
+		t.Errorf("init script does not require the supervisor: %s", script)
 	}
 	target := carrierMount.MountPath + "/foreman-job"
 	if got := strings.Join(agent.Command, " "); got != target {

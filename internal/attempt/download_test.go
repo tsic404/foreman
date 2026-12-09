@@ -31,6 +31,7 @@ func testBinding(proxy string, multica, agent []byte) Binding {
 		JobRuntimeID: "runtime-1", EnvironmentID: "env-1",
 		Endpoint: "env.example.test:7443", TLSRef: "ref/env-1",
 		StateRoot: "/srv/rsbx/env-1", EnvironmentGen: "generation-1",
+		SchemaVersion: 2, NodeStateRoot: "/var/lib/foreman", RuntimeImage: "ghcr.io/tsic404/foreman@sha256:" + strings.Repeat("5", 64),
 		SlotID: "slot-1", Image: "ghcr.io/tsic404/rsbx",
 		ImageDigest: "sha256:" + strings.Repeat("a", 64),
 		Platform:    "linux/amd64", ProxyURL: proxy,
