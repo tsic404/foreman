@@ -1,4 +1,4 @@
-// The remote reclamation race: a candidate that became stale is re-read under
+// TC11: the remote reclamation race — a candidate that became stale is re-read
 // the domain lock before deletion; any re-appearing Nix root, open session,
 // slot, owner/generation/path disagreement or unreadable fact skips it. An
 // isolated slot returns only after the remote close is proven.

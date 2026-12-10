@@ -11,12 +11,20 @@ package testinfra
 import (
 	"bufio"
 	"fmt"
+	"go/ast"
+	"go/build"
+	"go/parser"
+	"go/token"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sort"
+	"strconv"
 	"strings"
 	"testing"
+	"unicode"
+	"unicode/utf8"
 )
 
 // acceptanceCases is the implementation side of the matrix, relative to this
@@ -91,12 +99,12 @@ var (
 	designTechTCID = regexp.MustCompile(`^TC(?:[0-9]{2}|-[A-Z]+(?:-[A-Z]+)*-[0-9]{2})$`)
 	// designUATTCID is a UAT number: TC-uat- followed by lowercase segments.
 	designUATTCID = regexp.MustCompile(`^TC-uat(?:-[a-z]+)+$`)
-	// anyTCToken finds every identity token a case header may use, current
-	// or retired; the census then requires exactly one and requires it to be
-	// current. The trailing guard keeps a descriptor such as `TC04-extra`
-	// from reading as a second number instead of a malformed claim.
-	anyTCToken = regexp.MustCompile(`\bTC(?:[0-9]{2}|-uat(?:-[a-z]+)+|-[A-Z]+(?:-[A-Z]+)*-[0-9]{2}|-tech-[a-z0-9]+(?:-[a-z0-9]+)*-[0-9]{2})\b`)
-	designACID = regexp.MustCompile(`^V2-AC[0-9]{2}$`)
+	// declarationPrefix matches a leading comment line's first word when it
+	// begins with a design number. The number has to be the whole word: a
+	// suffix such as `TC05-extra` is reported as a malformed claim instead of
+	// being truncated to TC05.
+	declarationPrefix = regexp.MustCompile(`^(TC(?:[0-9]{2}|-uat(?:-[a-z]+)+|-[A-Z]+(?:-[A-Z]+)*-[0-9]{2}|-tech-[a-z0-9]+(?:-[a-z0-9]+)*-[0-9]{2}))(.*)$`)
+	designACID        = regexp.MustCompile(`^V2-AC[0-9]{2}$`)
 	// designDeclaration is the single line that states both the affiliation
 	// and the priority inside a TC section. A trailing `；说明` is allowed
 	// after the priority and before the full stop.
@@ -273,29 +281,294 @@ func isDigits(s string) bool {
 	return true
 }
 
-// leadingTCTokens reads the identity tokens a Go case declares in its leading
-// comment block. The block is the only place the census reads prose, so a
-// stale old number cannot hide in it.
-func leadingTCTokens(path string) ([]string, error) {
+// leadingTCDeclarations reads the formal affiliations a Go case declares. Only
+// the first word of a leading comment line can declare a number (`// TC05
+// ...`); a number mentioned inside a sentence is prose, not a claim. A first
+// word that starts with a number but carries a suffix (`TC05-extra`) is
+// reported as malformed, so it can never be truncated into a valid one.
+func leadingTCDeclarations(path string) (declared, malformed []string, err error) {
 	file, err := os.Open(path)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer func() { _ = file.Close() }()
-	var block strings.Builder
 	scanner := bufio.NewScanner(file)
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		if !strings.HasPrefix(line, "//") {
 			break
 		}
-		block.WriteString(line)
-		block.WriteByte('\n')
+		fields := strings.Fields(strings.TrimPrefix(line, "//"))
+		if len(fields) == 0 || !strings.HasPrefix(fields[0], "TC") {
+			continue
+		}
+		match := declarationPrefix.FindStringSubmatch(fields[0])
+		if match == nil || continuation(match[2]) {
+			malformed = append(malformed, fields[0])
+			continue
+		}
+		declared = append(declared, match[1])
 	}
 	if err := scanner.Err(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return anyTCToken.FindAllString(block.String(), -1), nil
+	return declared, malformed, nil
+}
+
+// continuation reports whether the text right after a matched number makes it
+// part of a longer word instead of a complete design number.
+func continuation(rest string) bool {
+	if rest == "" {
+		return false
+	}
+	switch c := rest[0]; {
+	case c >= '0' && c <= '9', c >= 'A' && c <= 'Z', c >= 'a' && c <= 'z', c == '_' || c == '-':
+		return true
+	}
+	return false
+}
+
+// fileHasExecutableTest reports whether `go test` would discover a test in the
+// file the required CI entry compiles: the file must be selected by that
+// entry's build, and it must declare a top-level `func TestXxx(t *testing.T)`.
+// Comments, the TestMain entry point (the *testing.M signature), files the
+// race build excludes and names the go command does not discover carry no case.
+func fileHasExecutableTest(path string) (bool, error) {
+	dir, name := filepath.Split(path)
+	dir = strings.TrimSuffix(dir, string(filepath.Separator))
+	if dir == "" {
+		dir = "."
+	}
+	ctxt := ciTestBuildContext()
+	selected, err := ctxt.MatchFile(dir, name)
+	if err != nil {
+		return false, err
+	}
+	if !selected {
+		return false, nil
+	}
+	file, err := parser.ParseFile(token.NewFileSet(), path, nil, 0)
+	if err != nil {
+		return false, err
+	}
+	scope := testingScopeOf(file)
+	for _, decl := range file.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Recv != nil || !isDiscoveredTest(fn, scope) {
+			continue
+		}
+		return true, nil
+	}
+	return false, nil
+}
+
+// ciTestBuildContext mirrors the file selection of the required CI entry:
+// .github/workflows/pr-check.yml runs `go test -race ./...`, and the go
+// command adds `race` as a tool tag for that run. A file guarded by
+// `//go:build !race` therefore never runs in CI and cannot carry a case here.
+func ciTestBuildContext() build.Context {
+	ctxt := build.Default
+	ctxt.ToolTags = append(append([]string{}, ctxt.ToolTags...), "race")
+	return ctxt
+}
+
+// testingScope is how one file reaches the standard library's testing package:
+// the identifier bound by each plain or aliased import, and whether a dot
+// import brings T into scope unqualified. The census resolves the selector
+// through this scope instead of matching the literal name "testing", so
+// `import tstd "testing"` still yields a valid `func TestXxx(t *tstd.T)`.
+type testingScope struct {
+	names map[string]bool
+	dot   bool
+}
+
+// testingScopeOf reads the file's imports. A selector whose package is not the
+// standard testing package cannot be the type the generated test main passes,
+// so it never counts as a test.
+func testingScopeOf(file *ast.File) testingScope {
+	scope := testingScope{names: map[string]bool{}}
+	for _, spec := range file.Imports {
+		path, err := strconv.Unquote(spec.Path.Value)
+		if err != nil || path != "testing" {
+			continue
+		}
+		switch {
+		case spec.Name == nil:
+			scope.names["testing"] = true
+		case spec.Name.Name == ".":
+			scope.dot = true
+		case spec.Name.Name == "_":
+			// A blank import binds no identifier, so it names no type.
+		default:
+			scope.names[spec.Name.Name] = true
+		}
+	}
+	return scope
+}
+
+// isDiscoveredTest matches the go command's test discovery (isTest and
+// checkTestFunc in cmd/go/internal/load): the rune after "Test" must not be a
+// Unicode lowercase letter, which is why a compiling `Testé` is not a test,
+// and the signature must be `func TestXxx(t *testing.T)` — no results, no type
+// parameters, exactly one parameter of that pointer type, resolved through the
+// file's imports. TestMain is special only through that signature: with
+// *testing.M it is the package entry point and carries no case, while
+// `func TestMain(t *testing.T)` is discovered and run as an ordinary test.
+func isDiscoveredTest(fn *ast.FuncDecl, scope testingScope) bool {
+	name := fn.Name.Name
+	if !strings.HasPrefix(name, "Test") {
+		return false
+	}
+	if rest := name[len("Test"):]; rest != "" {
+		first, _ := utf8.DecodeRuneInString(rest)
+		if unicode.IsLower(first) {
+			return false
+		}
+	}
+	if fn.Type.TypeParams != nil && len(fn.Type.TypeParams.List) > 0 {
+		return false
+	}
+	if fn.Type.Results != nil && len(fn.Type.Results.List) > 0 {
+		return false
+	}
+	params := fn.Type.Params
+	if params == nil || len(params.List) != 1 || len(params.List[0].Names) > 1 {
+		return false
+	}
+	star, ok := params.List[0].Type.(*ast.StarExpr)
+	if !ok {
+		return false
+	}
+	switch typed := star.X.(type) {
+	case *ast.SelectorExpr:
+		pkg, ok := typed.X.(*ast.Ident)
+		return ok && typed.Sel.Name == "T" && scope.names[pkg.Name]
+	case *ast.Ident:
+		return scope.dot && typed.Name == "T"
+	default:
+		return false
+	}
+}
+
+// acceptanceScan is the implementation side of the census over one case
+// directory: the design numbers with executable evidence and the reverse drift.
+type acceptanceScan struct {
+	covered   map[string]bool
+	reverse   []string
+	caseFiles int
+}
+
+// scanAcceptanceCases decides, from the files themselves, which design TCs
+// have executable evidence and which files drift. A behavior-named test takes
+// the one number its leading declaration names; a numbered filename stays a
+// redundant claim that has to agree. Only a `_test.go` with a discoverable
+// test can carry a case, so a helper file never clears a gap.
+func scanAcceptanceCases(dir string, defined map[string]bool) (acceptanceScan, error) {
+	scan := acceptanceScan{covered: map[string]bool{}}
+	dirEntries, err := os.ReadDir(dir)
+	if err != nil {
+		return scan, err
+	}
+	for _, entry := range dirEntries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if acceptanceFixtures[name] || acceptanceRegression[name] {
+			continue
+		}
+		// The UAT suite is a real-deployment journey, not a technical
+		// case: its carriers are out of this census.
+		if strings.HasPrefix(name, "uat-") || strings.HasPrefix(name, "uat_") {
+			continue
+		}
+		testFile := strings.HasSuffix(name, "_test.go")
+		script := strings.HasSuffix(name, ".sh")
+		if !testFile && !script {
+			if strings.HasSuffix(name, ".go") {
+				scan.reverse = append(scan.reverse, name+" is not a _test.go file, so a helper cannot carry a case")
+			}
+			continue
+		}
+		fileID, numbered := caseTCID(name)
+		var id string
+		if testFile {
+			declared, malformed, err := leadingTCDeclarations(filepath.Join(dir, name))
+			if err != nil {
+				return scan, fmt.Errorf("read %s: %w", name, err)
+			}
+			if len(malformed) > 0 {
+				scan.reverse = append(scan.reverse,
+					name+" declares "+strings.Join(malformed, ", ")+", which is not a complete design number")
+				continue
+			}
+			unique := uniqueStrings(declared)
+			switch {
+			case len(unique) > 1:
+				scan.reverse = append(scan.reverse,
+					name+" declares more than one affiliation: "+strings.Join(unique, ", "))
+				continue
+			case len(unique) == 1 && numbered && unique[0] != fileID:
+				scan.reverse = append(scan.reverse,
+					name+" declares "+unique[0]+", but its filename claims "+fileID)
+				continue
+			case len(unique) == 1:
+				id = unique[0]
+			case numbered:
+				// A numbered filename is not evidence on its own: the old
+				// format stays valid only with a matching header declaration.
+				scan.reverse = append(scan.reverse, name+" declares no TC in its leading comment")
+				continue
+			default:
+				scan.reverse = append(scan.reverse, name+" names no TC")
+				continue
+			}
+			hasTest, err := fileHasExecutableTest(filepath.Join(dir, name))
+			if err != nil {
+				return scan, fmt.Errorf("read %s: %w", name, err)
+			}
+			if !hasTest {
+				scan.reverse = append(scan.reverse, name+" has no executable Go test")
+				continue
+			}
+		} else {
+			if !numbered {
+				scan.reverse = append(scan.reverse, name+" names no TC")
+				continue
+			}
+			id = fileID
+		}
+		scan.caseFiles++
+		if designUATTCID.MatchString(id) {
+			scan.reverse = append(scan.reverse,
+				name+" is a technical case associated with the UAT number "+id)
+			continue
+		}
+		if !defined[id] {
+			scan.reverse = append(scan.reverse, name+" declares "+id+", which the design does not define")
+			continue
+		}
+		if testFile {
+			scan.covered[id] = true
+		}
+	}
+	return scan, nil
+}
+
+// uniqueStrings returns the distinct values in order, sorted for a stable
+// diagnostic.
+func uniqueStrings(values []string) []string {
+	seen := make(map[string]bool, len(values))
+	out := make([]string, 0, len(values))
+	for _, value := range values {
+		if seen[value] {
+			continue
+		}
+		seen[value] = true
+		out = append(out, value)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // acceptanceMatrixBundlePath names the carried design snapshot.
@@ -426,80 +699,17 @@ func TestAcceptanceMatrixIsBidirectionallyClosed(t *testing.T) {
 		t.Fatalf("no technical P0 entries in %s: the priority field no longer parses", designPath)
 	}
 
-	dirEntries, err := os.ReadDir(acceptanceCases)
+	defined := make(map[string]bool, len(entries))
+	for id := range entries {
+		defined[id] = true
+	}
+	scan, err := scanAcceptanceCases(acceptanceCases, defined)
 	if err != nil {
-		t.Fatalf("read %s: %v", acceptanceCases, err)
+		t.Fatalf("scan %s: %v", acceptanceCases, err)
 	}
-
-	covered := map[string]bool{}
-	var reverse []string
-	var caseFiles int
-	for _, entry := range dirEntries {
-		if entry.IsDir() {
-			continue
-		}
-		name := entry.Name()
-		if acceptanceFixtures[name] || acceptanceRegression[name] {
-			continue
-		}
-		// The UAT suite is a real-deployment journey, not a technical
-		// case: its carriers are out of this census.
-		if strings.HasPrefix(name, "uat-") || strings.HasPrefix(name, "uat_") {
-			continue
-		}
-		if !strings.HasSuffix(name, ".go") && !strings.HasSuffix(name, ".sh") {
-			continue
-		}
-		id, numbered := caseTCID(name)
-		if !numbered {
-			reverse = append(reverse, name+" names no TC")
-			continue
-		}
-		caseFiles++
-		if designUATTCID.MatchString(id) {
-			reverse = append(reverse, name+" is a technical case associated with the UAT number "+id)
-			continue
-		}
-		if _, defined := entries[id]; !defined {
-			reverse = append(reverse, name+" is named after "+id+", which the design does not define")
-			continue
-		}
-		if strings.HasSuffix(name, ".go") {
-			tokens, err := leadingTCTokens(filepath.Join(acceptanceCases, name))
-			if err != nil {
-				t.Fatalf("read %s: %v", name, err)
-			}
-			declared := map[string]bool{}
-			for _, token := range tokens {
-				declared[token] = true
-			}
-			switch len(declared) {
-			case 0:
-				reverse = append(reverse, name+" declares no TC in its leading comment")
-				continue
-			case 1:
-			default:
-				ids := make([]string, 0, len(declared))
-				for token := range declared {
-					ids = append(ids, token)
-				}
-				reverse = append(reverse, name+" declares more than one affiliation: "+strings.Join(ids, ", "))
-				continue
-			}
-			for token := range declared {
-				if token != id {
-					reverse = append(reverse, name+" declares "+token+", but its filename claims "+id)
-					continue
-				}
-			}
-			if _, defined := entries[id]; !defined {
-				continue
-			}
-			covered[id] = true
-		}
-		// An observation script supplements a judgement; it does not build
-		// the scenario, so it never counts as the evidence a TC needs.
-	}
+	covered := scan.covered
+	reverse := scan.reverse
+	caseFiles := scan.caseFiles
 
 	var blockingTCs, recordedTCs []string
 	for _, id := range designOrder {

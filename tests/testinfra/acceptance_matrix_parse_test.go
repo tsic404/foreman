@@ -41,41 +41,48 @@ func TestCaseTCID(t *testing.T) {
 	}
 }
 
-func TestLeadingTCTokens(t *testing.T) {
+func TestACaseHeader__DeclaresOnlyALineInitialWholeNumber(t *testing.T) {
 	cases := []struct {
-		name    string
-		content string
-		want    []string
+		name      string
+		content   string
+		declared  []string
+		malformed []string
 	}{
 		{
-			name:    "one declared number",
-			content: "// TC01 covers the readiness face.\npackage acceptance\n",
-			want:    []string{"TC01"},
+			name:     "a line that starts with the number declares it",
+			content:  "// TC01 covers the readiness face.\npackage acceptance\n",
+			declared: []string{"TC01"},
 		},
 		{
-			name:    "several declared numbers are reported for the gate to reject",
-			content: "// TC-JOB-08 and TC-AUTH-11 share the window.\n// A second line may add TC09.\npackage acceptance\n",
-			want:    []string{"TC-JOB-08", "TC-AUTH-11", "TC09"},
+			name:    "a mention inside a sentence is prose, not a declaration",
+			content: "// See TC05 for the related behavior.\npackage acceptance\n",
 		},
 		{
-			name:    "a stale old number is still read",
-			content: "// TC-tech-auth-01 covers the routing face.\npackage acceptance\n",
-			want:    []string{"TC-tech-auth-01"},
+			name:      "a suffixed number is reported instead of truncated",
+			content:   "// TC05-extra covers another face.\npackage acceptance\n",
+			malformed: []string{"TC05-extra"},
+		},
+		{
+			name:      "a run-together suffix is reported too",
+			content:   "// TC05extra covers another face.\npackage acceptance\n",
+			malformed: []string{"TC05extra"},
+		},
+		{
+			name:     "punctuation after the number keeps it whole",
+			content:  "// TC09's carrier marks the face.\n// TC06: a colon form.\npackage acceptance\n",
+			declared: []string{"TC09", "TC06"},
 		},
 		{
 			name:    "numbers outside the leading block do not count",
 			content: "package acceptance\n\n// TC01 appears too late.\n",
-			want:    nil,
 		},
 		{
 			name:    "AC references are not TC numbers",
 			content: "// Assembly evidence for V2-AC01 and V2-AC12.\npackage acceptance\n",
-			want:    nil,
 		},
 		{
 			name:    "a blank first line ends the block",
 			content: "\n// TC01\npackage acceptance\n",
-			want:    nil,
 		},
 	}
 	for _, tc := range cases {
@@ -84,14 +91,139 @@ func TestLeadingTCTokens(t *testing.T) {
 			if err := os.WriteFile(path, []byte(tc.content), 0o600); err != nil {
 				t.Fatalf("write fixture: %v", err)
 			}
-			got, err := leadingTCTokens(path)
+			declared, malformed, err := leadingTCDeclarations(path)
 			if err != nil {
-				t.Fatalf("leadingTCTokens: %v", err)
+				t.Fatalf("leadingTCDeclarations: %v", err)
 			}
-			if !slices.Equal(got, tc.want) {
-				t.Errorf("leadingTCTokens = %v, want %v", got, tc.want)
+			if !slices.Equal(declared, tc.declared) {
+				t.Errorf("declared = %v, want %v", declared, tc.declared)
+			}
+			if !slices.Equal(malformed, tc.malformed) {
+				t.Errorf("malformed = %v, want %v", malformed, tc.malformed)
 			}
 		})
+	}
+}
+
+// TestTheCensusScan__RequiresAFormalDeclarationAndADiscoverableTest pins the
+// census verdicts with compilable source fixtures: a real test counts, while a
+// name the go command does not discover (a Unicode lowercase suffix), a file
+// the CI entry's race build excludes, the TestMain entry point, a
+// commented-out function, a signature the go command rejects and a non-test
+// file do not clear a gap. An import alias for the standard testing package is
+// still a real test, and `func TestMain(t *testing.T)` is an ordinary test.
+func TestTheCensusScan__RequiresAFormalDeclarationAndADiscoverableTest(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, content string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+	}
+	// Every fixture is a compilable Go file: the header declares the number,
+	// then the package and the testing import the test itself needs.
+	const testingImport = "package acceptance\n\nimport \"testing\"\n\n"
+	// A behavior-named case with a discoverable test declares its number.
+	write("release_impact_test.go", "// TC05 the impact face.\n"+testingImport+"func TestImpact(t *testing.T) {}\n")
+	// The numbered filename is a legal old claim only when the header agrees.
+	write("tc07_old_format_test.go", "// TC07 the old numbered form.\n"+testingImport+"func TestOld(t *testing.T) {}\n")
+	// A test only the race build selects still runs in CI: the required entry
+	// is `go test -race ./...`.
+	write("race_only_test.go", "// TC06 the race-only face.\n//go:build race\n\n"+testingImport+"func TestRacing(t *testing.T) {}\n")
+	// The numbered filename alone is not evidence.
+	write("tc08_no_header_test.go", "// The old numbered form without a declaration.\n"+testingImport+"func TestNoHeader(t *testing.T) {}\n")
+	// A numbered filename whose header only mentions another number declares nothing.
+	write("tc09_mention_test.go", "// Covers TC12 in prose only.\n"+testingImport+"func TestMention(t *testing.T) {}\n")
+	// A mention in a behavior-named file is prose.
+	write("mention_only_test.go", "// See TC12 for the related behavior.\n"+testingImport+"func TestProse(t *testing.T) {}\n")
+	// A suffixed number must not be truncated into a claim.
+	write("bad_suffix_test.go", "// TC05-extra is a malformed claim.\n"+testingImport+"func TestSuffix(t *testing.T) {}\n")
+	// TestMain(*testing.M) is the package entry point, not a case.
+	write("entry_only_test.go", "// TC09 the entry point only.\n"+testingImport+"func TestMain(m *testing.M) { m.Run() }\n")
+	// Only TestMain(*testing.M) is the package entry point. With the ordinary
+	// *testing.T signature the go command discovers TestMain as a test, so it
+	// must carry a case. The external test package keeps both fixtures
+	// buildable in one directory.
+	write("testmain_as_test_test.go", "// TC20 TestMain with the ordinary test signature.\npackage acceptance_test\n\nimport \"testing\"\n\nfunc TestMain(t *testing.T) {}\n")
+	// A function shape inside a comment is not a test.
+	write("comment_shape_test.go", "// TC09 a comment only.\npackage acceptance\n\n/*\nfunc TestFake(t *testing.T) {}\n*/\n")
+	// A file excluded by a build tag the current build sets carries no case.
+	write("excluded_test.go", "// TC09 build-excluded\n//go:build ignore\n\n"+testingImport+"func TestExcluded(t *testing.T) {}\n")
+	// "é" is a Unicode lowercase letter to the go command's isTest, so this
+	// compiling function is not discovered as a test.
+	write("unicode_lowercase_test.go", "// TC09 the Unicode lowercase suffix.\n"+testingImport+"func Testé(t *testing.T) {}\n")
+	// The required CI entry runs with the race tool tag, so a `!race` file is
+	// never compiled there and its test carries no case.
+	write("race_excluded_test.go", "// TC09 the race-excluded face.\n//go:build !race\n\n"+testingImport+"func TestNotRacing(t *testing.T) {}\n")
+	// An alias for the standard testing package is the same type: this test
+	// is valid and must count.
+	write("alias_import_test.go", "// TC14 the aliased testing import.\npackage acceptance\n\nimport tstd \"testing\"\n\nfunc TestAliased(t *tstd.T) {}\n")
+	// A dot import brings T into scope unqualified; the signature is still
+	// `func TestXxx(t *testing.T)`.
+	write("dot_import_test.go", "// TC15 the dot-imported testing package.\npackage acceptance\n\nimport . \"testing\"\n\nfunc TestDotImported(t *T) {}\n")
+	// A result value is not the signature the go command runs.
+	write("result_signature_test.go", "// TC16 the result-bearing signature.\n"+testingImport+"func TestResult(t *testing.T) error { return nil }\n")
+	// The one parameter must be the T type, not another testing type.
+	write("wrong_signature_test.go", "// TC17 the wrong parameter type.\n"+testingImport+"func TestMainEntry(t *testing.M) {}\n")
+	// Two parameters are rejected as well.
+	write("extra_parameter_test.go", "// TC18 two parameters.\n"+testingImport+"func TestTwo(t *testing.T, u *testing.T) {}\n")
+	// The go command does not run a generic test.
+	write("generic_signature_test.go", "// TC19 a type parameter.\n"+testingImport+"func TestGeneric[T any](t *testing.T) {}\n")
+	// A header without a discoverable test is not evidence.
+	write("helper_only_test.go", "// TC09 a header without an executable test.\npackage acceptance\n\nfunc helper() {}\n")
+	// A numbered filename that disagrees with its header drifts.
+	write("tc10_mismatch_test.go", "// TC11 the header disagrees with the filename.\n"+testingImport+"func TestMismatch(t *testing.T) {}\n")
+	// Two formal declarations in one file are ambiguous.
+	write("multi_test.go", "// TC05 first claim.\n// TC12 second claim.\n"+testingImport+"func TestMulti(t *testing.T) {}\n")
+	// A number the design does not define drifts.
+	write("unknown_test.go", "// TC99 not defined by the design.\n"+testingImport+"func TestUnknown(t *testing.T) {}\n")
+	// A UAT number cannot carry a technical case.
+	write("claimed_uat_test.go", "// TC-uat-close a UAT number.\n"+testingImport+"func TestUAT(t *testing.T) {}\n")
+	// A plain helper outside the fixture list cannot carry a case.
+	write("helpers.go", "// TC05 a plain helper, not a test.\npackage acceptance\n")
+	// An observation script still counts as a case file, never as evidence.
+	write("tc13_script.sh", "#!/bin/sh\n")
+
+	defined := map[string]bool{"TC05": true, "TC06": true, "TC07": true, "TC09": true, "TC11": true, "TC12": true, "TC14": true, "TC15": true, "TC20": true}
+	scan, err := scanAcceptanceCases(dir, defined)
+	if err != nil {
+		t.Fatalf("scanAcceptanceCases: %v", err)
+	}
+	for _, id := range []string{"TC05", "TC06", "TC07", "TC14", "TC15", "TC20"} {
+		if !scan.covered[id] {
+			t.Errorf("covered = %v, want %s from the discoverable tests", scan.covered, id)
+		}
+	}
+	if scan.covered["TC09"] {
+		t.Error("TC09 is covered by a file with no discoverable test")
+	}
+	for _, want := range []string{
+		"tc08_no_header_test.go declares no TC in its leading comment",
+		"tc09_mention_test.go declares no TC in its leading comment",
+		"mention_only_test.go names no TC",
+		"bad_suffix_test.go declares TC05-extra, which is not a complete design number",
+		"entry_only_test.go has no executable Go test",
+		"comment_shape_test.go has no executable Go test",
+		"excluded_test.go has no executable Go test",
+		"unicode_lowercase_test.go has no executable Go test",
+		"race_excluded_test.go has no executable Go test",
+		"result_signature_test.go has no executable Go test",
+		"wrong_signature_test.go has no executable Go test",
+		"extra_parameter_test.go has no executable Go test",
+		"generic_signature_test.go has no executable Go test",
+		"helper_only_test.go has no executable Go test",
+		"tc10_mismatch_test.go declares TC11, but its filename claims TC10",
+		"multi_test.go declares more than one affiliation: TC05, TC12",
+		"unknown_test.go declares TC99, which the design does not define",
+		"claimed_uat_test.go is a technical case associated with the UAT number TC-uat-close",
+		"helpers.go is not a _test.go file, so a helper cannot carry a case",
+	} {
+		if !slices.Contains(scan.reverse, want) {
+			t.Errorf("reverse drift lacks %q; got %v", want, scan.reverse)
+		}
+	}
+	if scan.caseFiles != 9 {
+		t.Errorf("caseFiles = %d, want 9 (TC05, TC06, TC07, TC14, TC15, TC20, TC99, the UAT claim and the script)", scan.caseFiles)
 	}
 }
 
