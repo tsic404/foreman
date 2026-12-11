@@ -362,6 +362,7 @@ func (s *Supervisor) recoverPrior(ctx context.Context, store Store, binding Bind
 	}
 	if started {
 		if out.Close.Confirmed && record.Delivered {
+			out.Delivered = record.Delivered
 			return *out, nil
 		}
 		return *out, interrupted(StageDispatching, "already_started", errors.New("the attempt already dispatched business work"))
