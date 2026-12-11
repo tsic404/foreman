@@ -61,6 +61,7 @@ type boundTrustedAdapter struct {
 	trustedAdapter
 	boundErr error
 	version  string
+	payload  string
 	probed   []byte
 }
 
@@ -73,7 +74,11 @@ func (a *boundTrustedAdapter) ProbeBound(_ context.Context, binaryPath string) (
 	if a.boundErr != nil {
 		return "", a.boundErr
 	}
-	if string(body) != "verified-omp-binary" {
+	want := a.payload
+	if want == "" {
+		want = "verified-omp-binary"
+	}
+	if string(body) != want {
 		return "", errors.New("the bound probe did not receive the verified payload")
 	}
 	if a.version == "" {
@@ -138,18 +143,37 @@ func verifiedReleaseService(t *testing.T, serverID, adapter string, body []byte,
 // candidate version.
 func verifiedReleaseServiceVersion(t *testing.T, serverID, adapter, version string, body []byte, verified bool) *release.Service {
 	t.Helper()
+	return verifiedReleaseServiceOn(t, serverID, adapter, version,
+		release.Platform{OS: runtime.GOOS, Arch: runtime.GOARCH}, nil, body, verified)
+}
+
+// verifiedLibcReleaseService publishes an Agent CLI release that carries only
+// a libc-qualified artifact, and configures the deployment's carrier to
+// provide that runtime family.
+func verifiedLibcReleaseService(t *testing.T, serverID, adapter, version, libc string, body []byte) *release.Service {
+	t.Helper()
+	return verifiedReleaseServiceOn(t, serverID, adapter, version,
+		release.Platform{OS: runtime.GOOS, Arch: runtime.GOARCH, Libc: libc},
+		[]string{libc}, body, true)
+}
+
+// verifiedReleaseServiceOn publishes one Agent CLI release for one exact
+// platform and, when named, the runtime families the deployment's carrier
+// provides. The required platform and the verification record carry the same
+// key, so the release is verified for exactly that platform.
+func verifiedReleaseServiceOn(t *testing.T, serverID, adapter, version string, platform release.Platform, libcs []string, body []byte, verified bool) *release.Service {
+	t.Helper()
 	cache := release.NewMemoryArtifactCache()
 	store := release.NewMemoryStore()
 	service, err := release.New(release.Config{
 		Store: store, Verifier: release.Verifier{Fetcher: release.NewHTTPFetcher()},
-		Artifacts: cache, TickInterval: time.Hour,
+		Artifacts: cache, TickInterval: time.Hour, ClientLibcs: libcs,
 	})
 	if err != nil {
 		t.Fatalf("release.New: %v", err)
 	}
 	sum := sha256.Sum256(body)
 	digest := hex.EncodeToString(sum[:])
-	platform := release.Platform{OS: runtime.GOOS, Arch: runtime.GOARCH}
 	artifact := release.Artifact{
 		Platform: platform, URL: "https://mirror.test/omp",
 		Digest: digest, Size: int64(len(body)),

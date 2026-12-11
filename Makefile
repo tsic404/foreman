@@ -14,7 +14,9 @@ CONTAINER_TOOL ?= $(shell command -v podman 2>/dev/null || command -v docker 2>/
 # Platform of the local image builds (CI builds both); the Containerfile picks
 # its per-arch artifact by buildx's TARGETARCH.
 ARCH ?= $(shell go env GOARCH)
-BASE_IMAGE ?= alpine:3.20
+# Must match the Containerfile's default: the control-plane image executes the
+# published Agent CLI, so it needs both the glibc and musl runtime families.
+BASE_IMAGE ?= debian:trixie-slim
 
 GOFLAGS ?= -trimpath
 LDFLAGS := -s -w -X main.version=$(VERSION)

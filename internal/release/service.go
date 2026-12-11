@@ -771,6 +771,13 @@ func (s *Service) Get(ctx context.Context, id string) (DefinitionView, bool, err
 	return definitionView(definition), true, nil
 }
 
+// ClientLibcs answers the runtime families the Job carrier provides, in
+// preference order. A caller that already holds an artifact set resolves the
+// payload through SelectDigest with this same preference.
+func (s *Service) ClientLibcs() []string {
+	return s.cfg.ClientLibcs
+}
+
 // Adapter returns the adapter and current artifact digest an Agent CLI
 // definition declares. It is the discovery service's lookup seam.
 func (s *Service) Adapter(ctx context.Context, serverID, cliID string) (adapter, digest string, ok bool) {
@@ -1118,17 +1125,6 @@ func artifactByDigest(definition Definition, digest string) (Artifact, bool) {
 			if strings.EqualFold(artifact.Digest, digest) {
 				return artifact, true
 			}
-		}
-	}
-	return Artifact{}, false
-}
-
-// ArtifactFor answers one platform's entry in an artifact set.
-func ArtifactFor(artifacts []Artifact, platform string) (Artifact, bool) {
-	key := strings.ToLower(strings.TrimSpace(platform))
-	for _, artifact := range artifacts {
-		if strings.EqualFold(artifact.Platform.Key(), key) {
-			return artifact, true
 		}
 	}
 	return Artifact{}, false

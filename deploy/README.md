@@ -1334,10 +1334,13 @@ Foreman declares to the server; it also doubles as the template preflight.
   shipped manifest points it at `/tmp` with a `2Gi` limit, the same provision
   the Job template gives its carrier. Dropping either half fails every bound
   verification with `read-only file system` and leaves the adapter untrusted.
-  The control-plane image must also carry the runtime the payload links:
-  `images/foreman.Containerfile` installs `libstdc++`, because the bound probe
-  executes the same omp binary the Job runs (ADR-033 puts the same requirement
-  on the Job image). An image without it writes the artifact and then fails at
+  The control-plane image must also carry every runtime family the published
+  payload can link: `images/foreman.Containerfile` builds on Debian (like the
+  rsbx carrier) for the glibc loader and C++ runtime, and copies the musl
+  loader, libc and C++ runtime from an Alpine stage, because the bound probe
+  executes the same omp binary the Job runs and a published release selects its
+  artifact by libc (V2-C20; ADR-033 puts the same requirement on the Job
+  image). An image without one of them writes that artifact and then fails at
   the dynamic loader, so the adapter never reaches `trusted`.
 - The advertised model catalog is discovered **at startup, on the single node
   the probe landed on, and replayed from cache** for later server commands

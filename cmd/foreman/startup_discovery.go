@@ -410,14 +410,22 @@ func declaresAdapter(declaration registry.Discovery, adapter string) bool {
 
 // verifyBound probes the exact published payload on the platform the
 // restricted adapter executes on. A global adapter probe cannot authorize a
-// different release's digest.
+// different release's digest. The artifact is the one this deployment's
+// carrier would actually run: the platform resolves through the declared
+// artifact keys with the deployment's libc preference, because a release that
+// publishes per-runtime entries carries no bare os/arch entry to match
+// (V2-C20).
 func (d *controlPlaneDiscovery) verifyBound(ctx context.Context, serverID string, candidate release.VerifiedAgentRelease) error {
 	platform := runtime.GOOS + "/" + runtime.GOARCH
-	artifact, ok := release.ArtifactFor(candidate.Artifacts, platform)
+	digests := make(map[string]string, len(candidate.Artifacts))
+	for _, artifact := range candidate.Artifacts {
+		digests[artifact.Platform.Key()] = artifact.Digest
+	}
+	digest, _, ok := release.SelectDigest(digests, platform, d.releases.ClientLibcs())
 	if !ok {
 		return fmt.Errorf("no verified artifact for %s", platform)
 	}
-	body, err := d.releases.VerifiedArtifactByDomain(ctx, serverID, artifact.Digest)
+	body, err := d.releases.VerifiedArtifactByDomain(ctx, serverID, digest)
 	if err != nil {
 		return fmt.Errorf("read the verified artifact: %w", err)
 	}
