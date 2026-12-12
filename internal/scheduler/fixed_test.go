@@ -11,11 +11,15 @@ import (
 )
 
 const (
-	fixedTestImage  = "ghcr.io/tsic404/rsbx@sha256:" + "1111111111111111111111111111111111111111111111111111111111111111"
-	fixedTestProxy  = "http://foreman.foreman.svc.cluster.local:8080"
-	fixedTestBudget = int64(64 << 20)
-	fixedMultica    = "sha256:2222222222222222222222222222222222222222222222222222222222222222"
-	fixedAgent      = "sha256:3333333333333333333333333333333333333333333333333333333333333333"
+	fixedTestImage = "ghcr.io/tsic404/rsbx@sha256:" + "1111111111111111111111111111111111111111111111111111111111111111"
+	// fixedTestRuntimeImage is the Foreman-owned supervisor, a different
+	// artifact from the rsbx carrier: a claim freezes both separately.
+	fixedTestRuntimeImage = "ghcr.io/tsic404/foreman@sha256:" + "4444444444444444444444444444444444444444444444444444444444444444"
+	fixedTestProxy        = "http://foreman.foreman.svc.cluster.local:8080"
+	fixedTestBudget       = int64(64 << 20)
+	fixedMultica          = "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+	fixedAgent            = "sha256:3333333333333333333333333333333333333333333333333333333333333333"
+	testNodeStateRoot     = "/var/lib/foreman"
 )
 
 func fixedRegistryEntry() registry.TaskEntry {
@@ -41,7 +45,7 @@ func completeEnvironmentBinding() EnvironmentBinding {
 // TestFixedAttemptSpecFreezesTheBinderFacts pins V2-C03/§6: the claim turns
 // the placement into the fixed Job's exact two-CLI/environment snapshot.
 func TestFixedAttemptSpecFreezesTheBinderFacts(t *testing.T) {
-	raw, fixed, err := fixedAttemptSpec(fixedRegistryEntry(), completeEnvironmentBinding(), fixedTestImage, fixedTestProxy, fixedTestBudget)
+	raw, fixed, err := fixedAttemptSpec(fixedRegistryEntry(), completeEnvironmentBinding(), fixedTestImage, fixedTestRuntimeImage, fixedTestProxy, fixedTestBudget, testNodeStateRoot)
 	if err != nil {
 		t.Fatalf("fixedAttemptSpec: %v", err)
 	}
@@ -74,6 +78,9 @@ func TestFixedAttemptSpecFreezesTheBinderFacts(t *testing.T) {
 	if binding.CLIBudgetBytes != fixedTestBudget {
 		t.Errorf("CLI budget = %d, want %d", binding.CLIBudgetBytes, fixedTestBudget)
 	}
+	if binding.NodeStateRoot != testNodeStateRoot {
+		t.Errorf("node state root = %q, want the claim's frozen %q", binding.NodeStateRoot, testNodeStateRoot)
+	}
 	for _, cli := range binding.CLIs {
 		if !strings.HasPrefix(cli.DownloadURL, fixedTestProxy+"/cli/") {
 			t.Errorf("%s CLI download URL %q is not on the Foreman proxy", cli.Kind, cli.DownloadURL)
@@ -96,7 +103,7 @@ func TestFixedAttemptSpecFreezesTheBinderFacts(t *testing.T) {
 func TestFixedAttemptSpecKeepsLegacyBinderOnTemplate(t *testing.T) {
 	raw, fixed, err := fixedAttemptSpec(fixedRegistryEntry(), EnvironmentBinding{
 		EnvironmentID: "build-a", SlotID: "task-v2-1", RuleID: "rule-1",
-	}, fixedTestImage, fixedTestProxy, fixedTestBudget)
+	}, fixedTestImage, fixedTestRuntimeImage, fixedTestProxy, fixedTestBudget, testNodeStateRoot)
 	if err != nil {
 		t.Fatalf("legacy binder: %v", err)
 	}
@@ -110,7 +117,7 @@ func TestFixedAttemptSpecKeepsLegacyBinderOnTemplate(t *testing.T) {
 func TestFixedAttemptSpecRefusesPartialPlacement(t *testing.T) {
 	partial := completeEnvironmentBinding()
 	partial.Endpoint = ""
-	_, fixed, err := fixedAttemptSpec(fixedRegistryEntry(), partial, fixedTestImage, fixedTestProxy, fixedTestBudget)
+	_, fixed, err := fixedAttemptSpec(fixedRegistryEntry(), partial, fixedTestImage, fixedTestRuntimeImage, fixedTestProxy, fixedTestBudget, testNodeStateRoot)
 	if err == nil {
 		t.Fatal("partial placement was accepted")
 	}
@@ -130,7 +137,7 @@ func TestFixedAttemptSpecNamesTheAttemptConfigSecret(t *testing.T) {
 	binding.ConfigSecretRef = "ref/agent-config"
 	binding.ConfigFileName = "config.toml"
 	binding.ConfigDigest = "sha256:config"
-	raw, fixed, err := fixedAttemptSpec(fixedRegistryEntry(), binding, fixedTestImage, fixedTestProxy, fixedTestBudget)
+	raw, fixed, err := fixedAttemptSpec(fixedRegistryEntry(), binding, fixedTestImage, fixedTestRuntimeImage, fixedTestProxy, fixedTestBudget, testNodeStateRoot)
 	if err != nil || !fixed {
 		t.Fatalf("fixedAttemptSpec = (fixed=%v, err=%v)", fixed, err)
 	}
@@ -158,7 +165,7 @@ func TestFixedAttemptSpecCarriesTheRuntimeProfile(t *testing.T) {
 	entry.RealRuntimeID = "runtime-profile-1"
 	entry.RuntimeIdentity = registry.RuntimeIdentityKey("omp", profileID)
 
-	raw, fixed, err := fixedAttemptSpec(entry, completeEnvironmentBinding(), fixedTestImage, fixedTestProxy, fixedTestBudget)
+	raw, fixed, err := fixedAttemptSpec(entry, completeEnvironmentBinding(), fixedTestImage, fixedTestRuntimeImage, fixedTestProxy, fixedTestBudget, testNodeStateRoot)
 	if err != nil || !fixed {
 		t.Fatalf("fixedAttemptSpec = (fixed=%v, err=%v)", fixed, err)
 	}
@@ -176,7 +183,7 @@ func TestFixedAttemptSpecCarriesTheRuntimeProfile(t *testing.T) {
 	builtin := fixedRegistryEntry()
 	builtin.RealRuntimeID = "runtime-builtin-1"
 	builtin.RuntimeIdentity = registry.RuntimeIdentityKey("omp", "")
-	raw, fixed, err = fixedAttemptSpec(builtin, completeEnvironmentBinding(), fixedTestImage, fixedTestProxy, fixedTestBudget)
+	raw, fixed, err = fixedAttemptSpec(builtin, completeEnvironmentBinding(), fixedTestImage, fixedTestRuntimeImage, fixedTestProxy, fixedTestBudget, testNodeStateRoot)
 	if err != nil || !fixed {
 		t.Fatalf("builtin fixedAttemptSpec = (fixed=%v, err=%v)", fixed, err)
 	}
@@ -186,5 +193,25 @@ func TestFixedAttemptSpecCarriesTheRuntimeProfile(t *testing.T) {
 	}
 	if builtinSpec.RuntimeProfileID != "" || builtinSpec.ProfileBound() {
 		t.Errorf("builtin dispatch carries runtime profile %q", builtinSpec.RuntimeProfileID)
+	}
+}
+
+// TestFixedAttemptSpecFreezesTheConfiguredNodeStateRoot__RelocationReachesOnlyNewAttempts
+// pins V2-C08's freeze at the claim boundary: a relocated deployment's root is
+// written into the new attempt's binding. A persisted attempt's binding is
+// immutable, so a re-render keeps that value even after the deployment moves.
+func TestFixedAttemptSpecFreezesTheConfiguredNodeStateRoot__RelocationReachesOnlyNewAttempts(t *testing.T) {
+	const relocated = "/srv/foreman-relocated"
+	raw, fixed, err := fixedAttemptSpec(fixedRegistryEntry(), completeEnvironmentBinding(),
+		fixedTestImage, fixedTestRuntimeImage, fixedTestProxy, fixedTestBudget, relocated)
+	if err != nil || !fixed {
+		t.Fatalf("fixedAttemptSpec = (fixed=%v, err=%v)", fixed, err)
+	}
+	var binding attempt.Binding
+	if err := json.Unmarshal(raw, &binding); err != nil {
+		t.Fatalf("decode the frozen binding: %v", err)
+	}
+	if binding.NodeStateRoot != relocated {
+		t.Errorf("frozen node state root = %q, want the configured %q", binding.NodeStateRoot, relocated)
 	}
 }

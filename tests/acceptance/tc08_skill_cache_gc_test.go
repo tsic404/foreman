@@ -69,8 +69,10 @@ func tcCache08Build(t *testing.T) string {
 
 func TestCache08SkillCacheReclaim(t *testing.T) {
 	root := tcCache08Build(t)
+	sealNodeRoot(t, root)
 	cfg := gc.Config{
 		StateRoot:     root,
+		Node:          "node-1",
 		CacheTTL:      720 * time.Hour,
 		TaskDirTTL:    168 * time.Hour,
 		CacheMaxBytes: gc.DefaultCacheMaxBytes,

@@ -69,6 +69,9 @@ echo "GOARCH=$GOARCH $*" >>"$STUB_GO_LOG"
 		"foreman", "foreman-job", "foreman-gc",
 		"foreman-job-cli", "rsbx-remote", "foreman-job-register",
 		"foreman-job-runner", "foreman-job-slots",
+		// The Job's own git entry point: the pinned carrier has no git, so the
+		// image ships the wrapper (and the git tree stage beside it).
+		"foreman-job-git",
 	}
 	if len(copies) != len(want) {
 		t.Fatalf("Containerfile carries %d per-arch COPY inputs, want %v", len(copies), want)

@@ -18,18 +18,21 @@ import (
 
 	"github.com/tsic404/foreman/internal/agentconfig"
 	"github.com/tsic404/foreman/internal/attempt"
+	"github.com/tsic404/foreman/internal/nodecache"
 	"github.com/tsic404/foreman/internal/rsbxendpoint"
 )
 
 // The fixed foreman-job's paths. The render is one platform-published
 // document: these names are not deployer placeholders (V2-C08).
 const (
-	fixedWorkDir   = "/run/foreman"
-	fixedCredDir   = fixedWorkDir + "/cred"
-	fixedCLIDir    = fixedWorkDir + "/clis"
-	fixedHomeDir   = fixedWorkDir + "/home"
-	fixedSpecFile  = fixedCredDir + "/" + attemptSpecKey
-	fixedConfigDir = fixedWorkDir + "/agent-config"
+	fixedWorkDir          = "/run/foreman"
+	fixedWorkspacesDir    = fixedWorkDir + "/workspaces"
+	fixedWorkspacesVolume = "workspaces"
+	fixedCredDir          = fixedWorkDir + "/cred"
+	fixedCLIDir           = fixedWorkDir + "/clis"
+	fixedHomeDir          = fixedWorkDir + "/home"
+	fixedSpecFile         = fixedCredDir + "/" + attemptSpecKey
+	fixedConfigDir        = fixedWorkDir + "/agent-config"
 	// fixedOMPModelsFile is where the omp Agent resolves its model
 	// registration from its own HOME. The daemon starts omp with HOME on this
 	// Job's emptyDir, so the frozen projection has to be mounted at exactly
@@ -40,8 +43,22 @@ const (
 	fixedServiceAccount = "multica-omp"
 	fixedRuntimeDir     = fixedWorkDir + "/runtime"
 	fixedRuntimeBin     = fixedRuntimeDir + "/foreman-job"
-	fixedTLSDir         = fixedWorkDir + "/tls"
-	fixedTLSServerDir   = fixedTLSDir + "/ref"
+	// fixedGitTreeDir is the Job's own git tree inside the runtime volume:
+	// bin/git (the wrapper), bin/git.real, libexec/git-core and lib. The
+	// pinned carrier image carries no git, so the render provides it and the
+	// daemon's PATH resolves git here (V2-C31).
+	fixedGitTreeDir = fixedRuntimeDir + "/git"
+	// fixedRuntimeGitTree is where the runtime image installs that tree for
+	// the init container to copy.
+	fixedRuntimeGitTree = "/usr/local/lib/foreman-git"
+	// fixedGitPathEnv is the daemon's PATH while a node cache is projected:
+	// the wrapper's directory first, then the carrier image's own. The
+	// carrier resolves a program by its absolute path, so these two entries
+	// are what separates the daemon's fetch (local, node cache) from a
+	// business command's git (carrier image, routed to the remote tree).
+	fixedGitPathEnv   = fixedGitTreeDir + "/bin:/usr/local/bin:/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin"
+	fixedTLSDir       = fixedWorkDir + "/tls"
+	fixedTLSServerDir = fixedTLSDir + "/ref"
 
 	// fixedAttemptStateFloor is the attempt-state volume's budget. It is not a
 	// record-only bound: the carrier keeps its sandbox and its verified
@@ -72,11 +89,31 @@ const (
 // supervisor is Foreman's own code, not an artifact the carrier must embed.
 // Its destination is fixedRuntimeDir, the path both containers mount the same
 // "runtime" volume at; the agent entrypoint below is fixedRuntimeBin there.
+//
+// When the attempt projects a node cache domain, the same script installs the
+// Job's own git tree and the attempt's domain record. The pinned carrier
+// image carries no git, so without this step the daemon could not write the
+// node cache at all (V2-C31); the record is the identity the node collector
+// rechecks before it reclaims anything (V2-C07). It runs before either
+// container starts, so a Pod that ever runs a session always left a record.
 const fixedRuntimeScript = `set -eu
-for name in foreman-job foreman-job-cli rsbx-remote foreman-job-register foreman-job-runner foreman-job-slots; do
-  if [ -x "/usr/local/bin/$name" ]; then cp "/usr/local/bin/$name" "` + fixedRuntimeDir + `/$name"; fi
+RUNTIME="${FOREMAN_RUNTIME_DIR:-` + fixedRuntimeDir + `}"
+BIN="${FOREMAN_RUNTIME_IMAGE_BIN:-/usr/local/bin}"
+GIT_TREE="${FOREMAN_RUNTIME_IMAGE_GIT:-` + fixedRuntimeGitTree + `}"
+mkdir -p "$RUNTIME"
+for name in foreman-job foreman-job-cli rsbx-remote foreman-job-register foreman-job-runner foreman-job-slots foreman-job-git; do
+  if [ -x "$BIN/$name" ]; then cp "$BIN/$name" "$RUNTIME/$name"; fi
 done
-test -x "` + fixedRuntimeDir + `/foreman-job"
+test -x "$RUNTIME/foreman-job"
+if [ -n "${FOREMAN_DOMAIN_ROOT:-}" ]; then
+  test -x "$RUNTIME/foreman-job-git"
+  rm -rf "$RUNTIME/git"
+  mkdir -p "$RUNTIME/git"
+  cp -a "$GIT_TREE/." "$RUNTIME/git/"
+  cp "$RUNTIME/foreman-job-git" "$RUNTIME/git/bin/git"
+  chmod 0755 "$RUNTIME/git/bin/git" "$RUNTIME/git/bin/git.real"
+  "$RUNTIME/foreman-job-git" record
+fi
 `
 
 // renderFixed builds the fixed foreman-job. It is reached only when the claim
@@ -192,6 +229,14 @@ func (b *Builder) fixedPodSpec(binding attempt.Binding, arch string) (corev1.Pod
 	if err != nil {
 		return corev1.PodSpec{}, fmt.Errorf("the frozen endpoint is not a carrier transport: %w", err)
 	}
+	nodeCacheDir, err := fixedNodeCacheDir(binding)
+	if err != nil {
+		return corev1.PodSpec{}, err
+	}
+	if nodeCacheDir != "" && endpoint.Transport == rsbxendpoint.TransportUnix && pathsOverlap(nodeCacheDir, endpoint.Socket) {
+		return corev1.PodSpec{}, fmt.Errorf("the projected node cache root %q overlaps the frozen socket %q: the attempt could replace the socket it connects to",
+			nodeCacheDir, endpoint.Socket)
+	}
 	attemptState, err := fixedAttemptStateBudget(binding)
 	if err != nil {
 		return corev1.PodSpec{}, err
@@ -210,7 +255,7 @@ func (b *Builder) fixedPodSpec(binding attempt.Binding, arch string) (corev1.Pod
 		{Name: "home", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{SizeLimit: ptrQuantity("512Mi")}}},
 		{Name: "tmp", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{SizeLimit: ptrQuantity("2Gi")}}},
 		{Name: "attempt-state", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{SizeLimit: attemptState}}},
-		{Name: "runtime", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{SizeLimit: ptrQuantity("64Mi")}}},
+		{Name: "runtime", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{SizeLimit: ptrQuantity("256Mi")}}},
 		// The carrier client mounts its sandbox with FUSE; without the device
 		// the session cannot start at all.
 		{Name: "fuse", VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/dev/fuse", Type: hostPathType(corev1.HostPathCharDev)}}},
@@ -223,6 +268,52 @@ func (b *Builder) fixedPodSpec(binding attempt.Binding, arch string) (corev1.Pod
 		{Name: "attempt-state", MountPath: fixedStateDir},
 		{Name: "runtime", MountPath: fixedRuntimeDir},
 		{Name: "fuse", MountPath: "/dev/fuse"},
+	}
+	// The node's own authorized state root, projected for one cache partition
+	// (ADR-065 option A, V2-C31): the mount is the domain's own subtree under
+	// <node root>/workspaces, keyed by the stable environment, server and
+	// workspace identities, so two domains never share a writable neighbour.
+	// The repo cache and this attempt's worktree both sit inside the tree the
+	// node collector reclaims by TTL and size cap, so a cross-attempt cache is
+	// neither an orphan nor Job-local. This is a separate authorization from
+	// the binding's registered remote environment state root; the remote root
+	// is never projected here. A binding frozen before this projection existed
+	// names no root and keeps the pre-upgrade layout.
+	if nodeCacheDir != "" {
+		volumes = append(volumes, corev1.Volume{
+			Name: fixedWorkspacesVolume,
+			VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{
+				Path: nodeCacheDir,
+				Type: hostPathType(corev1.HostPathDirectoryOrCreate),
+			}},
+		})
+		mounts = append(mounts, corev1.VolumeMount{Name: fixedWorkspacesVolume, MountPath: fixedWorkspacesDir})
+	}
+
+	// The init step installs the runtime image's contents into the volume the
+	// session runs from. A projected domain is also written by it: the git
+	// tree and the domain record both live on the node hostPath, and the
+	// record must exist before any session can be judged reclaimable
+	// (V2-C07).
+	initMounts := []corev1.VolumeMount{{Name: "runtime", MountPath: fixedRuntimeDir}}
+	var initEnv []corev1.EnvVar
+	if nodeCacheDir != "" {
+		initMounts = append(initMounts, corev1.VolumeMount{Name: fixedWorkspacesVolume, MountPath: fixedWorkspacesDir})
+		initEnv = []corev1.EnvVar{
+			{Name: "FOREMAN_DOMAIN_ROOT", Value: fixedWorkspacesDir},
+			// The mount path is not the partition name, so the name travels
+			// beside it; the record writer validates the record against it.
+			{Name: "FOREMAN_DOMAIN_NAME", Value: nodecache.DomainKey(binding.EnvironmentID, binding.SourceID, binding.WorkspaceID)},
+			{Name: "FOREMAN_DOMAIN_ENVIRONMENT_ID", Value: binding.EnvironmentID},
+			{Name: "FOREMAN_DOMAIN_SERVER_ID", Value: binding.SourceID},
+			{Name: "FOREMAN_DOMAIN_WORKSPACE_ID", Value: binding.WorkspaceID},
+			{Name: "FOREMAN_DOMAIN_GENERATION", Value: binding.EnvironmentGen},
+			{Name: "FOREMAN_DOMAIN_OWNER_ATTEMPT", Value: binding.AttemptID},
+			// The identity the deployment gave this Job. The node's effective
+			// record lists which identities may use the root; the collector
+			// keeps every object whose record names another one (V2-C31).
+			{Name: "FOREMAN_JOB_IDENTITY", Value: fixedServiceAccount},
+		}
 	}
 	env := []corev1.EnvVar{
 		{Name: "MULTICA_SERVER_URL", Value: b.cfg.JobServerURL()},
@@ -248,6 +339,37 @@ func (b *Builder) fixedPodSpec(binding attempt.Binding, arch string) (corev1.Pod
 		{Name: "TMPDIR", Value: "/tmp"},
 		{Name: "TMP", Value: "/tmp"},
 		{Name: "TEMP", Value: "/tmp"},
+	}
+	if nodeCacheDir != "" {
+		// The daemon's repository cache root: its workspaces tree, projected
+		// from the node's own authorized root, so the shared bare-repo cache a
+		// second attempt reuses falls inside the collector's reclamation
+		// boundary (ADR-065 option A, V2-C31) and is addressable across
+		// attempts on one node.
+		//
+		// PATH names the Job's git wrapper first. The daemon resolves "git"
+		// from PATH for its fetch and worktree calls, and the wrapper runs the
+		// node-side git under the domain's writer mutex; a business command's
+		// git resolves to the carrier image's own path through the rest of
+		// PATH, which the wrapper sends back to the remote tree (V2-C10).
+		//
+		// The upstream daemon's own repo eviction and maintenance run on its
+		// schedule under no node cache lock, so they are turned off here: a
+		// shared bare repo is reclaimed only by the node collector, in the
+		// lock, under the domain record (V2-C07).
+		env = append(env,
+			corev1.EnvVar{Name: "MULTICA_WORKSPACES_ROOT", Value: fixedWorkspacesDir},
+			corev1.EnvVar{Name: "PATH", Value: fixedGitPathEnv},
+			corev1.EnvVar{Name: "FOREMAN_JOB_GIT_PATH", Value: fixedGitTreeDir + "/bin/git"},
+			corev1.EnvVar{Name: "FOREMAN_JOB_GIT_TREE", Value: fixedGitTreeDir},
+			corev1.EnvVar{Name: "FOREMAN_JOB_GIT_REAL", Value: fixedGitTreeDir + "/bin/git.real"},
+			corev1.EnvVar{Name: "FOREMAN_JOB_GIT_REMOTE", Value: "/usr/bin/git"},
+			corev1.EnvVar{Name: "FOREMAN_JOB_GIT_EXEC_PATH", Value: fixedGitTreeDir + "/libexec/git-core"},
+			corev1.EnvVar{Name: "FOREMAN_JOB_GIT_LIBDIR", Value: fixedGitTreeDir + "/lib"},
+			corev1.EnvVar{Name: "FOREMAN_JOB_GIT_DAEMON_COMM", Value: "foreman-job"},
+			corev1.EnvVar{Name: "MULTICA_GC_REPO_TTL", Value: "0"},
+			corev1.EnvVar{Name: "MULTICA_GC_REPO_MAINTENANCE_ENABLED", Value: "false"},
+		)
 	}
 	if binding.Config.Revision > 0 {
 		volumes = append(volumes, corev1.Volume{
@@ -333,7 +455,14 @@ func (b *Builder) fixedPodSpec(binding attempt.Binding, arch string) (corev1.Pod
 		env = append(env, corev1.EnvVar{Name: "FOREMAN_JOB_TLS_DIR", Value: fixedTLSDir})
 	}
 
-	runtimeImage := b.cfg.JobRuntimeImage
+	// The supervisor image is a frozen input when the binding projects the
+	// node cache (V2-C08): a rollback that repoints the deployment cannot hand
+	// this attempt to an older supervisor. A pre-upgrade binding names none
+	// and keeps the deployment's image.
+	runtimeImage := strings.TrimSpace(binding.RuntimeImage)
+	if runtimeImage == "" {
+		runtimeImage = b.cfg.JobRuntimeImage
+	}
 	if strings.TrimSpace(runtimeImage) == "" {
 		runtimeImage = DefaultJobRuntimeImage
 	}
@@ -356,13 +485,20 @@ func (b *Builder) fixedPodSpec(binding attempt.Binding, arch string) (corev1.Pod
 		InitContainers: []corev1.Container{{
 			Name:            "job-runtime",
 			Image:           runtimeImage,
-			ImagePullPolicy: corev1.PullIfNotPresent,
+			ImagePullPolicy: fixedRuntimePullPolicy(runtimeImage),
 			Command:         []string{"/bin/sh", "-ec"},
 			Args:            []string{fixedRuntimeScript},
-			VolumeMounts:    []corev1.VolumeMount{{Name: "runtime", MountPath: fixedRuntimeDir}},
+			VolumeMounts:    initMounts,
+			Env:             initEnv,
 			SecurityContext: &corev1.SecurityContext{
-				RunAsUser:                ptrInt64(1000),
-				RunAsNonRoot:             ptrBool(true),
+				// The init step publishes content into a hostPath the kubelet
+				// creates as root: the runtime volume it fills, and, when a
+				// node cache is projected, the attempt's domain (the git tree
+				// and the domain record). The session container runs as UID 0
+				// for the same reason, so a non-root init container would make
+				// the projection unusable instead of safer.
+				RunAsUser:                ptrInt64(0),
+				RunAsNonRoot:             ptrBool(false),
 				AllowPrivilegeEscalation: ptrBool(false),
 				ReadOnlyRootFilesystem:   ptrBool(true),
 				Capabilities:             &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}},
@@ -459,6 +595,60 @@ func fixedAttemptStateBudget(binding attempt.Binding) (*resource.Quantity, error
 		return &floor, nil
 	}
 	return need, nil
+}
+
+// fixedNodeCacheDir is the node directory one fixed attempt projects: the
+// node state root frozen with the binding (V2-C08) plus this attempt's domain
+// partition (V2-C31). The root is read from the binding, never from the
+// rendering instance's current configuration, so a persisted attempt keeps
+// its projection when another instance or a relocated deployment re-renders
+// it; only a new attempt takes a new root.
+//
+// An empty root is a binding frozen before the projection existed (V2-C08: a
+// frozen input is never backfilled from the rendering instance). It renders the
+// pre-upgrade layout, which keeps the cache in the Pod's own volumes.
+func fixedNodeCacheDir(binding attempt.Binding) (string, error) {
+	root := strings.TrimSpace(binding.NodeStateRoot)
+	if root == "" {
+		return "", nil
+	}
+	if !path.IsAbs(root) || root != path.Clean(root) || root == "/" {
+		return "", fmt.Errorf("the frozen node state root %q must be a clean absolute path without a trailing slash or dot segments", root)
+	}
+	return path.Join(root, nodecache.WorkspacesSegment,
+		nodecache.DomainKey(binding.EnvironmentID, binding.SourceID, binding.WorkspaceID)), nil
+}
+
+// pathsOverlap reports whether one projected path is the other or lives under
+// it. A string comparison is not enough on either side: the same name on two
+// hosts is two filesystems, but a socket inside the writable cache tree is one
+// actual overlap and must be refused.
+func pathsOverlap(a, b string) bool {
+	for _, pair := range [][2]string{{a, b}, {b, a}} {
+		rel, err := filepath.Rel(pair[0], pair[1])
+		if err != nil {
+			continue
+		}
+		if rel == "." {
+			return true
+		}
+		if rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return true
+		}
+	}
+	return false
+}
+
+// fixedRuntimePullPolicy keeps the Job supervisor and the frozen spec in one
+// release. A movable tag may already be cached on the node from an earlier
+// release, and an older supervisor rejects a spec it does not know; a tag is
+// therefore pulled on every start. A digest-pinned reference is immutable and
+// stays IfNotPresent.
+func fixedRuntimePullPolicy(image string) corev1.PullPolicy {
+	if strings.Contains(image, "@") {
+		return corev1.PullIfNotPresent
+	}
+	return corev1.PullAlways
 }
 
 // platformArch extracts the arch from an os/arch platform.

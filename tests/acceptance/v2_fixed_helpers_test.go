@@ -280,8 +280,12 @@ func v2FixedBinding() attempt.Binding {
 		JobRuntimeID: "runtime-job-1", EnvironmentID: "build-a",
 		Endpoint: "build-a.example.test:7443", TLSRef: "ref/build-a",
 		StateRoot: "/srv/rsbx/build-a", EnvironmentGen: "tree-1",
-		SlotID: "task-v2-1",
-		Image:  "ghcr.io/tsic404/rsbx", ImageDigest: "sha256:" + strings.Repeat("1", 64),
+		// A binding that projects the node cache carries the schema and the
+		// supervisor image it was frozen with (V2-C08).
+		SchemaVersion: 2, NodeStateRoot: "/var/lib/foreman",
+		RuntimeImage: "ghcr.io/tsic404/foreman@sha256:" + strings.Repeat("4", 64),
+		SlotID:       "task-v2-1",
+		Image:        "ghcr.io/tsic404/rsbx", ImageDigest: "sha256:" + strings.Repeat("1", 64),
 		Platform: "linux/amd64", ProxyURL: "http://foreman.foreman.svc.cluster.local:8080",
 		CLIs: []attempt.CLI{
 			{Kind: attempt.KindMultica, Version: "0.6.1", Platform: "linux/amd64",

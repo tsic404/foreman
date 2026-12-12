@@ -839,12 +839,131 @@ inside the Pod's cluster, and registration fails before anything is delivered.
 tool's shell runs in the Pod, where the downloaded CLIs are on its PATH, and
 every other command it starts is still routed to the daemon.
 
-Release and rollback are the same one-step operation as before: point the
-Deployment at another `foreman` tag (and `FOREMAN_JOB_RUNTIME_IMAGE` at the
-same release); the gc DaemonSet in `40-foreman-gc.yaml` runs the Foreman image
-and pulls `Always`. Changing the rsbx carrier means changing
-`FOREMAN_JOB_IMAGE` to another verified digest and restarting Foreman —
-in-flight attempts keep the digest they froze.
+## Release, upgrade and rollback
+
+Pointing the Deployment at another `foreman` tag (and
+`FOREMAN_JOB_RUNTIME_IMAGE` at the same release) replaces the server, the node
+collector and the Job supervisor together; the gc DaemonSet in
+`40-foreman-gc.yaml` runs the Foreman image and pulls `Always`. Changing the
+rsbx carrier means changing `FOREMAN_JOB_IMAGE` to another verified digest and
+restarting Foreman — in-flight attempts keep the digest they froze.
+
+The node cache projection is a **binding schema**, not a rendering default, so
+the release that adds it is upgraded and rolled back in two steps rather than
+one:
+
+- `FOREMAN_FIXED_BINDING_SCHEMA=v1` (the scheduler default) freezes the
+  pre-upgrade binding: no `node_state_root`, no `schema_version`, no frozen
+  supervisor image. Every released renderer and supervisor accepts it.
+- `FOREMAN_FIXED_BINDING_SCHEMA=v2` freezes the projection, the schema that
+  names it and the supervisor image that honours it. The released decoder
+  refuses a schema-2 binding by field, so a supervisor from an earlier release
+  cannot run one.
+
+**Upgrade.** Deploy the new image first with `FOREMAN_FIXED_BINDING_SCHEMA=v1`
+(or leave it unset). Wait until every node runs the new supervisor — the gc
+DaemonSet and the Job init container come from the same release. Then set
+`v2` on the Deployment and restart it. Claims created before the flip keep
+rendering the pre-upgrade layout; they are not rewritten.
+
+**Rollback.** The flip and the drain are separate steps, and both are
+executable:
+
+```sh
+# 1. Stop freezing schema-2 claims. The old writer is the scheduler itself.
+kubectl -n foreman set env deploy/foreman FOREMAN_FIXED_BINDING_SCHEMA=v1
+kubectl -n foreman rollout status deploy/foreman --timeout=10m
+
+# 2. Wait until no schema-2 attempt is running or about to be created. A
+#    schema-2 binding is the only render that sets FOREMAN_JOB_GIT_PATH, so it
+#    marks the Jobs; repeat until this list is empty.
+kubectl -n multica-agents get jobs -o json \
+  | jq -r '.items[] | select(
+      .spec.template.spec.containers[0].env[]?
+      | select(.name=="FOREMAN_JOB_GIT_PATH")) | .metadata.name'
+
+# 2b. The Job list is not proof on its own: the scheduler persists a claim
+#     before it creates the Job, so a schema-2 claim can be pending with zero
+#     Jobs. Read the shared state face until it reports none. A binding the
+#     reader cannot interpret counts as undecidable and also blocks: an
+#     unknown claim is not a schema-1 one.
+kubectl -n foreman exec deploy/foreman -- foreman pending --json \
+  | jq -e '.schema2_pending == 0 and .undecidable == 0'
+
+# 3. Only then roll the image back. Both checks must agree: an empty Job list
+#    with a schema-2 pending claim is exactly the state an old renderer fails
+#    on (it refuses node_state_root when it continues the claim).
+```
+
+A schema-2 pending claim that was already persisted still renders on the
+supervisor its binding froze, so a non-empty list in step 2 means the rollback
+must wait. Rolling back while one exists strands it: the older renderer refuses
+`node_state_root` and settles the task as failed. The prior one-step rollback
+claim was wrong for this reason.
+
+Production deployments should pin `FOREMAN_JOB_RUNTIME_IMAGE` by digest. A
+movable tag is pulled on every start (so a node's cached layer cannot run a new
+spec), but only a digest keeps the supervisor the binding froze byte-identical
+for the life of the attempt.
+
+The collector's own identity follows the same release: a Job-created domain
+lock is `0600` under the carrier's UID, and the default DaemonSet collects as
+that identity with `DAC_OVERRIDE`/`FOWNER` for trees a template Job wrote under
+another user. A deployment that changes either identity must change both.
+
+### Publishing the node's deployment-effective record
+
+The collector deletes nothing until the node's authorized configuration side has
+published a deployment-effective record at `${FOREMAN_STATE_ROOT}` (V2-C31
+"节点部署生效证据"): a collector without a readable record for the root it
+observes reports the round as unauthorized and keeps every object. That is the
+fail-closed default, so a deployment that expects reclamation must publish the
+record after it has verified the root, the Job identities and the exposure
+boundary — and re-publish it whenever any of those facts changes:
+
+```bash
+kubectl -n multica-agents run foreman-node-record --rm -it --restart=Never \
+  --image ghcr.io/tsic404/foreman:latest \
+  --overrides '{"spec":{"nodeName":"<node>","hostNetwork":false,
+    "containers":[{"name":"record","image":"ghcr.io/tsic404/foreman:latest",
+      "command":["/usr/local/bin/foreman-job-git","deployment"],
+      "env":[
+        {"name":"FOREMAN_STATE_ROOT","value":"/state"},
+        {"name":"FOREMAN_DEPLOYMENT_NODE","value":"<node>"},
+        {"name":"FOREMAN_DEPLOYMENT_REVISION","value":"<monotonic revision>"},
+        {"name":"FOREMAN_COLLECTOR_IDENTITY","value":"<gc identity>"},
+        {"name":"FOREMAN_JOB_IDENTITIES","value":"multica-omp"},
+        {"name":"FOREMAN_EXPOSURE_VERIFIED","value":"true"},
+        {"name":"FOREMAN_EXPOSURE_REVISION","value":"<exposure revision>"}],
+      "volumeMounts":[{"name":"state","mountPath":"/state"}]}],
+    "volumes":[{"name":"state","hostPath":{"path":"/var/lib/foreman"}}]}}'
+```
+
+The record is not the desired configuration: `FOREMAN_EXPOSURE_VERIFIED` is the
+deployment side's statement that it has checked the effective mount/export
+boundary and that sandbox access delivers no independent remote handle. A
+deployment that cannot verify that keeps the value false — the collector then
+treats remote applicability as unknown, keeps the objects and leaves the remote
+slots and sessions to their own maintenance. The revision is what the collector
+records with each decision; reuse it only for an unchanged configuration.
+
+Two columns of the record bind the collector's own observations, and a mismatch
+in either keeps every object:
+
+- `FOREMAN_DEPLOYMENT_NODE` must be the node the collector itself is running on
+  (its `NODE_NAME`). The record is for one node and one root; a record copied
+  from another node authorizes nothing here.
+- `FOREMAN_JOB_IDENTITIES` lists the identities the deployment gave its Jobs —
+  the fixed render runs them under the `multica-omp` service account and freezes
+  that value into the Job's domain and ownership records. A domain or object
+  whose recorded identity is not in this list is not judged, and an empty list
+  makes the record invalid rather than permissive.
+
+The collector also keeps a bare repository while the object still carries a
+linked-worktree registration: the registration lives inside the object, so
+deleting the object would strand the checkout that names it. A Worktree removed
+or pruned by the Job takes its registration (and record) with it, and the object
+becomes reclaimable on a later round.
 
 Local builds are for development and staging clusters, never the release path:
 `make build-foreman-image` builds one platform's image (`linux/$(ARCH)`, the

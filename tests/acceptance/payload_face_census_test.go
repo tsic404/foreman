@@ -332,7 +332,7 @@ var tcPayloadLogKeys = []string{
 	"confirmed", "credential_scope", "daemon_id", "dead_definitions", "decision",
 	"declaration", "deliver_latency_ms", "delivered_at", "deliveries", "digest",
 	"declared_runtimes", "detail", "drain_seconds", "duration_ms", "duration_seconds",
-	"dir", "effect", "endpoint", "entries", "entry_state", "environment_id", "err",
+	"dir", "domain", "effect", "endpoint", "entries", "entry_state", "environment_id", "err",
 	"error_source", "excluded", "fact_source", "failed_profiles",
 	"failure_reason", "fallback", "file", "freed_bytes",
 	"generation", "identity", "idle_secrets", "image", "import_id", "instance_id", "interval",

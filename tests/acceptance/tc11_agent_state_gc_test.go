@@ -93,6 +93,7 @@ func tcCache04Build(t *testing.T) string {
 func tcCache04Config(root string, stateTTL, memoryTTL time.Duration) gc.Config {
 	return gc.Config{
 		StateRoot:      root,
+		Node:           "node-1",
 		CacheTTL:       720 * time.Hour,
 		TaskDirTTL:     168 * time.Hour,
 		CacheMaxBytes:  gc.DefaultCacheMaxBytes,
@@ -105,6 +106,7 @@ func tcCache04Config(root string, stateTTL, memoryTTL time.Duration) gc.Config {
 
 func TestCache04AgentStateAndMemoryReclaim(t *testing.T) {
 	root := tcCache04Build(t)
+	sealNodeRoot(t, root)
 	collector := gc.New(tcCache04Config(root, gc.DefaultAgentStateTTL, gc.DefaultAgentMemoryTTL),
 		slog.New(slog.NewJSONHandler(io.Discard, nil)))
 	stats, err := collector.RunOnce(t.Context())
@@ -148,6 +150,7 @@ func TestCache04AgentStateAndMemoryReclaim(t *testing.T) {
 	// The zero-TTL face: both rules are off and the same tree survives a
 	// round untouched.
 	zeroRoot := tcCache04Build(t)
+	sealNodeRoot(t, zeroRoot)
 	zero := gc.New(tcCache04Config(zeroRoot, 0, 0), slog.New(slog.NewJSONHandler(io.Discard, nil)))
 	zeroStats, err := zero.RunOnce(t.Context())
 	if err != nil {
