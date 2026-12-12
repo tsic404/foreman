@@ -15,12 +15,12 @@
 | `TC-tech-auth-05` | `tech_auth_05_prepare_self_heal_test.go` | 迁移到 `TC-JOB-11` | `tc_job_11_prepare_self_heal_test.go` |
 | `TC-tech-auth-06` | `tech_auth_06_token_lifecycle_test.go` | 迁移到 `TC-AUTH-11` | `tc_auth_11_token_lifecycle_test.go` |
 | `TC-tech-auth-07` | `tech_auth_07_unserved_workspace_test.go` | 迁移到 `TC-MODEL-09` | `tc_model_09_unserved_workspace_test.go` |
-| `TC-tech-cache-01` | `tech-cache-01-cluster.sh` | 迁移到 `TC09` | `tc09_cache_01_cluster.sh` |
-| `TC-tech-cache-01` | `tech_cache_01_carrier_mark_test.go` | 迁移到 `TC09` | `tc09_carrier_mark_test.go` |
-| `TC-tech-cache-01` | `tech_cache_01_reuse_affinity_test.go` | 迁移到 `TC09` | `tc09_reuse_affinity_test.go` |
-| `TC-tech-cache-02` | `tech-cache-02-cluster.sh` | 迁移到 `TC11` | `tc11_cache_02_cluster.sh` |
-| `TC-tech-cache-02` | `tech_cache_02_carrier_verdict_test.go` | 迁移到 `TC11` | `tc11_carrier_verdict_test.go` |
-| `TC-tech-cache-02` | `tech_cache_02_concurrent_checkout_test.go` | 迁移到 `TC11` | `tc11_concurrent_checkout_test.go` |
+| `TC-tech-cache-01` | `tech-cache-01-cluster.sh` | 迁移到 `TC09` | `cache_reuse_cluster.sh` |
+| `TC-tech-cache-01` | `tech_cache_01_carrier_mark_test.go` | 迁移到 `TC09` | `cache_reuse_carrier_test.go` |
+| `TC-tech-cache-01` | `tech_cache_01_reuse_affinity_test.go` | 迁移到 `TC09` | `cache_reuse_affinity_test.go` |
+| `TC-tech-cache-02` | `tech-cache-02-cluster.sh` | 迁移到 `TC11` | `cache_partition_fsck_cluster.sh` |
+| `TC-tech-cache-02` | `tech_cache_02_carrier_verdict_test.go` | 迁移到 `TC11` | `cache_partition_carrier_test.go` |
+| `TC-tech-cache-02` | `tech_cache_02_concurrent_checkout_test.go` | 迁移到 `TC11` | `cache_partition_checkout_test.go` |
 | `TC-tech-cache-03` | `tech-cache-03-cluster.sh` | 迁移到 `TC11` | `tc11_cache_03_cluster.sh` |
 | `TC-tech-cache-03` | `tech_cache_03_cluster_carrier_test.go` | 迁移到 `TC11` | `tc11_cluster_carrier_test.go` |
 | `TC-tech-cache-03` | `tech_cache_03_isolated_test.go` | 迁移到 `TC11` | `tc11_isolated_test.go` |
@@ -55,7 +55,7 @@
 | `TC-tech-forbidden-01` | `tech_forbidden_01_upstream_artifact_test.go` | 迁移到 `TC-JOB-10` | `tc_job_10_upstream_artifact_test.go` |
 | `TC-tech-forbidden-02` | `tech_forbidden_02_identity_uniqueness_test.go` | 迁移到 `TC-JOB-10` | `tc_job_10_identity_uniqueness_test.go` |
 | `TC-tech-forbidden-03` | `tech_forbidden_03_no_server_credentials_test.go` | 迁移到 `TC07` | `tc07_no_server_credentials_test.go` |
-| `TC-tech-forbidden-03` | `tech_forbidden_03_payload_face_census_test.go` | 迁移到 `TC07` | `tc07_payload_face_census_test.go` |
+| `TC-tech-forbidden-03` | `tech_forbidden_03_payload_face_census_test.go` | 迁移到 `TC07` | `payload_face_census_test.go` |
 | `TC-tech-forbidden-04` | `tech_forbidden_04_reference_template_privilege_test.go` | 迁移到 `TC-JOB-11` | `tc_job_11_reference_template_privilege_test.go` |
 | `TC-tech-forbidden-05` | `tech_forbidden_05_job_server_address_test.go` | 迁移到 `TC03` | `tc03_job_server_address_test.go` |
 | `TC-tech-forbidden-06` | `tech_forbidden_06_protocol_fields_test.go` | 迁移到 `TC10` | `tc10_protocol_fields_test.go` |
@@ -136,7 +136,7 @@
 | `TC-tech-recovery-05` | `tech_recovery_05_degraded_release_test.go` | 迁移到 `TC10` | `tc10_degraded_release_test.go` |
 | `TC-tech-restart-01` | `tech_restart_01_adoption_test.go` | 迁移到 `TC06` | `tc06_adoption_test.go` |
 | `TC-tech-restart-01` | `tech_restart_01_projection_test.go` | 迁移到 `TC06` | `tc06_restart_01_projection_test.go` |
-| `TC-tech-restart-01` | `tech_restart_01_resume_claim_test.go` | 迁移到 `TC06` | `tc06_resume_claim_test.go` |
+| `TC-tech-restart-01` | `tech_restart_01_resume_claim_test.go` | 迁移到 `TC06` | `resume_claim_test.go` |
 | `TC-tech-runtime-profile-01` | `tech_runtime_profile_01_test.go` | 迁移到 `TC03` | `tc03_runtime_profile_test.go` |
 | `TC-tech-security-01` | `tech-security-01-cluster.sh` | 迁移到 `TC-JOB-11` | `tc_job_11_security_01_cluster.sh` |
 | `TC-tech-security-01` | `tech_security_01_permission_boundary_test.go` | 迁移到 `TC-JOB-11` | `tc_job_11_permission_boundary_test.go` |

@@ -1,12 +1,14 @@
 package scheduler
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"testing"
 	"time"
 
+	"github.com/tsic404/foreman/internal/jobbuilder"
 	"github.com/tsic404/foreman/internal/registry"
 )
 
@@ -299,5 +301,40 @@ func TestClaimForwardsTheDispatchRuntimeIdentityToPlacement(t *testing.T) {
 	}
 	if got := binder.requests[0].RuntimeIdentity; got != registry.RuntimeIdentityKey("omp", "prof-a") {
 		t.Fatalf("bind runtime identity = %q, want the claim's frozen identity", got)
+	}
+}
+
+// TestContinuedClaimKeepsItsFrozenBinding__NoBackfillFromTheRunningConfig pins
+// the continuation boundary V2-C08 requires: a row restored from the shared
+// snapshot already carries the binding it froze. The continuation must render
+// those bytes, not re-derive them from this instance's current node state root;
+// otherwise a relocation would silently move a persisted attempt's projection.
+func TestContinuedClaimKeepsItsFrozenBinding__NoBackfillFromTheRunningConfig(t *testing.T) {
+	f := newFixture(t)
+	entry := fixedRegistryEntry()
+	binding := completeEnvironmentBinding()
+	frozen, fixed, err := fixedAttemptSpec(entry, binding,
+		fixedTestImage, fixedTestRuntimeImage, fixedTestProxy, fixedTestBudget, "/var/lib/foreman")
+	if err != nil || !fixed {
+		t.Fatalf("freeze the original binding: fixed=%v err=%v", fixed, err)
+	}
+
+	// The instance that continues the claim now declares a different root.
+	f.sched.cfg.NodeStateRoot = "/var/lib/foreman-moved"
+	f.sched.cfg.EnvironmentBinder = &fakeEnvironmentBinder{binding: binding}
+	entry.State = registry.StatePending
+	entry.ClaimedAt = testNow
+	entry.Payload = claimPayload(entry.TaskID)
+	entry.JobName = jobbuilder.DaemonIDForInScope(entry.TaskID, entry.SourceID, entry.WorkspaceID)
+	entry.FixedAttempt = frozen
+	if err := f.reg.Put(entry); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+
+	if err := f.sched.ContinueClaimInScope(context.Background(), entry.TaskID, entry.ScopeKey()); err != nil {
+		t.Fatalf("ContinueClaim: %v", err)
+	}
+	if !bytes.Equal(f.builder.got.FixedAttempt, frozen) {
+		t.Fatalf("the continuation re-rendered the frozen binding:\n got %s\nwant %s", f.builder.got.FixedAttempt, frozen)
 	}
 }

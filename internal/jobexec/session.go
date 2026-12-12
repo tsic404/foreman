@@ -397,8 +397,11 @@ func renderSessionConfig(binding attempt.Binding, settings Settings, target sess
 	// The daemon runs as the local entry, but the profile tree it writes —
 	// the Job token included — is local, so it dies with the Pod and is never
 	// left on the deployer's tree. The downloaded CLIs and the name-resolution
-	// files are readable from both sides and never writable.
-	fmt.Fprintf(&b, "paths = [%q]\n", settings.Home)
+	// files are readable from both sides and never writable. The projected
+	// node cache domain is writable on the client side as well: the daemon's
+	// worktree and .repos cache belong to the node root (V2-C31), and a path
+	// left out of this set would be created on the remote host instead.
+	fmt.Fprintf(&b, "paths = %s\n", tomlStrings(localWritablePaths(settings)))
 	fmt.Fprintf(&b, "read_only_paths = %s\n", tomlStrings(localReadOnlyPaths(settings)))
 	b.WriteString("\n[sandbox]\n")
 	dir := settings.attemptDir(binding.AttemptID)
@@ -406,6 +409,18 @@ func renderSessionConfig(binding attempt.Binding, settings Settings, target sess
 	fmt.Fprintf(&b, "cache = %q\n", settings.sessionCacheDir(binding.AttemptID))
 	b.WriteString("unshare_user = false\n")
 	return b.String()
+}
+
+// localWritablePaths is the client-side writable set. HOME carries the
+// daemon's profile; the projected node cache domain carries the repo cache and
+// this attempt's worktree (V2-C31). Business commands are not named here and
+// stay routed to the selected remote tree, as they were before.
+func localWritablePaths(settings Settings) []string {
+	paths := []string{settings.Home}
+	if root := strings.TrimSpace(settings.WorkspacesRoot); root != "" && root != settings.Home {
+		paths = append(paths, root)
+	}
+	return paths
 }
 
 // localResolutionFiles are the host files a locally started program reads to
@@ -428,25 +443,43 @@ var localResolutionFiles = []string{
 var localShells = []string{"/bin/sh", "/bin/bash"}
 
 // localReadOnlyPaths is the readable local set: the downloaded CLI tree, whose
-// artifacts the local programs execute, plus the resolution files they need.
+// artifacts the local programs execute, the Job's own git tree (the wrapper
+// and the subcommands it runs, V2-C31), plus the resolution files they need.
 func localReadOnlyPaths(settings Settings) []string {
-	paths := make([]string, 0, 1+len(localResolutionFiles))
+	paths := make([]string, 0, 2+len(localResolutionFiles))
 	paths = append(paths, settings.CLIDir)
+	if settings.GitTree != "" {
+		paths = append(paths, settings.GitTree)
+	}
 	return append(paths, localResolutionFiles...)
 }
 
 // localPrograms is the exact set of programs this session runs on the client
 // side: the daemon entry, the Agent artifact the daemon starts when the
-// binding selects one, and the shells a tool invocation starts. The carrier
-// compiles each entry into a startup snapshot, so these are files, never a
-// directory that would carry its neighbours in with it. A path named here must
-// exist: the snapshot is taken at session start.
+// binding selects one, the Job's git entry point and its tree, and the shells
+// a tool invocation starts. The carrier resolves an entry into a startup
+// snapshot: a file is one program, and a directory (the git tree) is expanded
+// once into the executables that exist then. Git needs the directory form
+// because its subcommands are separate executables, and an unlisted one is
+// routed to the remote host, where it cannot write the node cache.
+//
+// The entry point is the Job's wrapper, never the carrier image's git. A
+// business command's git resolves to the carrier image's path through
+// PATH=…/git/bin, so the wrapper can send it back to the remote tree
+// (V2-C10) while the daemon's own calls write the node cache (V2-C31).
 func localPrograms(binding attempt.Binding, settings Settings) []string {
 	entry := settings.Entry()
 	programs := []string{entry[0]}
 	if _, ok := binding.Agent(); ok {
 		if path := settings.AgentPath(); path != entry[0] {
 			programs = append(programs, path)
+		}
+	}
+	if settings.WorkspacesRoot != "" {
+		for _, path := range []string{settings.GitPath, settings.GitTree} {
+			if path != "" && !slices.Contains(programs, path) {
+				programs = append(programs, path)
+			}
 		}
 	}
 	for _, shell := range localShells {
@@ -594,6 +627,13 @@ func (s Settings) tokenFile() string {
 // session" from "unknown".
 func startSession(binding attempt.Binding, settings Settings, target sessionTarget, observedGeneration string) (SessionRecord, bool, error) {
 	dir := settings.attemptDir(binding.AttemptID)
+	if settings.WorkspacesRoot != "" {
+		if settings.GitPath == "" || settings.GitTree == "" {
+			return SessionRecord{}, false, fmt.Errorf(
+				"the projected node cache %q needs the Job's own git entry point and tree (%s, %s): the render must provide them (V2-C31)",
+				settings.WorkspacesRoot, EnvGitPath, EnvGitTree)
+		}
+	}
 	config := renderSessionConfig(binding, settings, target)
 	if err := checkRenderedSocketBudget(config); err != nil {
 		return SessionRecord{}, false, err
@@ -622,6 +662,18 @@ func startSession(binding attempt.Binding, settings Settings, target sessionTarg
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	// The session process inherits the domain's lock descriptor and holds the
+	// flock for its whole lifetime; the kernel releases it when rsbx exits, so
+	// a crashed Pod never leaves a stale reference. The parent's copy is
+	// closed when this short-lived adapter returns.
+	lease, err := holdNodeCacheLease(settings.WorkspacesRoot)
+	if err != nil {
+		return SessionRecord{}, false, err
+	}
+	if lease != nil {
+		cmd.ExtraFiles = append(cmd.ExtraFiles, lease)
+		defer func() { _ = lease.Close() }()
+	}
 	if err := cmd.Start(); err != nil {
 		return SessionRecord{}, false, fmt.Errorf("start the rsbx session: %w", err)
 	}

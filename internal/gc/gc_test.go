@@ -2,13 +2,18 @@ package gc
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
+
+	"github.com/tsic404/foreman/internal/nodecache"
 )
 
 // envFrom turns a map into a getenv func.
@@ -19,6 +24,7 @@ func envFrom(kv map[string]string) func(string) string {
 func testConfig(root string) Config {
 	return Config{
 		StateRoot:      root,
+		Node:           "test-node",
 		CacheTTL:       720 * time.Hour,
 		TaskDirTTL:     168 * time.Hour,
 		CacheMaxBytes:  DefaultCacheMaxBytes,
@@ -32,11 +38,120 @@ func testConfig(root string) Config {
 	}
 }
 
+// sealNode writes the deployment-effective record and, for every existing bare
+// repo of every domain, the ownership record an M-3 publisher would have left.
+// A fixture that expects a deletion starts from a node that is authorized and
+// owned; the cases that study the missing or mismatched record build their
+// collector without it.
+func sealNode(t *testing.T, root string) {
+	t.Helper()
+	info, err := os.Stat(root)
+	if err != nil {
+		return
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return
+	}
+	record := nodecache.Deployment{
+		Schema:                 nodecache.DeploymentSchema,
+		Node:                   "test-node",
+		Root:                   root,
+		RootDevice:             uint64(stat.Dev),
+		RootInode:              stat.Ino,
+		Revision:               "rev-1",
+		JobIdentities:          []string{"multica-omp"},
+		CollectorIdentity:      "collector-test",
+		RemoteExposureVerified: true,
+		ExposureRevision:       "exp-1",
+	}
+	raw, err := json.Marshal(record)
+	if err != nil {
+		t.Fatalf("encode the deployment record: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(root, nodecache.DeploymentFile), raw, 0o644); err != nil {
+		t.Fatalf("write the deployment record: %v", err)
+	}
+	domains, err := os.ReadDir(filepath.Join(root, "workspaces"))
+	if err != nil {
+		return
+	}
+	for _, domainEntry := range domains {
+		if !domainEntry.IsDir() || !nodecache.IsDomain(domainEntry.Name()) {
+			continue
+		}
+		domain := filepath.Join(root, "workspaces", domainEntry.Name())
+		domainRecord, err := readDomainRecord(domain)
+		if err != nil {
+			continue
+		}
+		owners := nodecache.Owners{Schema: nodecache.OwnerSchema}
+		spaces, err := os.ReadDir(filepath.Join(domain, ".repos"))
+		if err != nil {
+			continue
+		}
+		for _, space := range spaces {
+			repos, err := os.ReadDir(filepath.Join(domain, ".repos", space.Name()))
+			if err != nil {
+				continue
+			}
+			for _, repo := range repos {
+				path := filepath.Join(domain, ".repos", space.Name(), repo.Name())
+				repoInfo, err := os.Stat(path)
+				if err != nil {
+					continue
+				}
+				repoStat, ok := repoInfo.Sys().(*syscall.Stat_t)
+				if !ok {
+					continue
+				}
+				rel, err := filepath.Rel(domain, path)
+				if err != nil {
+					continue
+				}
+				owners.Objects = append(owners.Objects, nodecache.Owner{
+					Instance:    fmt.Sprintf("%d:%d", repoStat.Dev, repoStat.Ino),
+					Type:        "bare",
+					Path:        filepath.ToSlash(rel),
+					Generation:  domainRecord.EnvironmentGeneration,
+					Owner:       domainRecord.OwnerAttempt,
+					Identity:    "multica-omp",
+					Witness:     "pod-uid-test",
+					UseRevision: 1,
+					// The publisher records a use end; the fixture's objects
+					// are old, so their confirmed use is outside the window.
+					LastUsed: time.Now().Add(-1000 * time.Hour).Unix(),
+				})
+			}
+		}
+		if err := nodecache.WriteOwners(domain, owners); err != nil {
+			t.Fatalf("write the ownership record: %v", err)
+		}
+	}
+}
+
+// deploymentFor reads the effective record the fixture sealed, through the
+// collector's own authorization, for the cases that drive a reclamation entry
+// point directly instead of a whole round.
+func deploymentFor(t *testing.T, c *Collector, root string) nodecache.Deployment {
+	t.Helper()
+	deployment, authorized, err := c.authorizeRoot(root)
+	if err != nil || !authorized {
+		t.Fatalf("the fixture's deployment record does not authorize %s: %v", root, err)
+	}
+	return deployment
+}
+
 func newTestCollector(t *testing.T, cfg Config) *Collector {
 	t.Helper()
+	sealNode(t, cfg.StateRoot)
 	// Discard log output: the rounds are asserted through Stats and the
 	// resulting file tree, not through log scraping.
-	return New(cfg, slog.New(slog.NewJSONHandler(io.Discard, nil)))
+	var w io.Writer = io.Discard
+	if os.Getenv("GC_TEST_LOG") != "" {
+		w = os.Stderr
+	}
+	return New(cfg, slog.New(slog.NewJSONHandler(w, nil)))
 }
 
 // makeTree creates files (relative to root) and returns root.
@@ -881,5 +996,134 @@ func TestLoadConfigRejectsBadValues(t *testing.T) {
 		if _, err := LoadConfig(envFrom(env)); err == nil {
 			t.Errorf("%s: LoadConfig accepted %v", name, env)
 		}
+	}
+}
+
+// TestRemoveSnapshotEvictsTheRecoveryCopyWithItsRepo pins the single lifecycle:
+// the published name and the store entry that holds the object go together, and
+// a path outside the domain has no entry at all.
+func TestRemoveSnapshotEvictsTheRecoveryCopyWithItsRepo(t *testing.T) {
+	c := newTestCollector(t, testConfig(t.TempDir()))
+	domain := t.TempDir()
+	repo := filepath.Join(domain, ".repos", "ws", "repo.git")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatalf("create the repo: %v", err)
+	}
+	snapshot, ok := nodecache.StorePath(domain, repo)
+	if !ok {
+		t.Fatalf("the published repo has no snapshot entry")
+	}
+	if err := os.MkdirAll(snapshot, 0o755); err != nil {
+		t.Fatalf("create the snapshot: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(snapshot, "HEAD"), []byte("ref: refs/heads/main\n"), 0o644); err != nil {
+		t.Fatalf("write the snapshot: %v", err)
+	}
+	if _, err := c.removeRepoObject(domain, filepath.Join(domain, ".repos", "ws"), repo, repo, "bare-cache"); err != nil {
+		t.Fatalf("removeRepoObject: %v", err)
+	}
+	if _, err := os.Stat(snapshot); !os.IsNotExist(err) {
+		t.Errorf("the snapshot survived its repository's eviction (stat: %v)", err)
+	}
+	// A path outside the domain has no entry: the snapshot is scoped to the one
+	// partition the repository belongs to.
+	if _, ok := nodecache.StorePath(domain, filepath.Join(t.TempDir(), "repo.git")); ok {
+		t.Error("a repository outside the domain was given a snapshot entry")
+	}
+}
+
+// TestTaskTTLDoesNotReclaimTheSnapshotStore pins the two lifecycles apart: the
+// task-directory rule expires what an attempt worked in, and the bare-repo rule
+// alone owns the recovery copy. With the task TTL shorter than the cache TTL,
+// the snapshot must not disappear while its repository is still live.
+func TestTaskTTLDoesNotReclaimTheSnapshotStore(t *testing.T) {
+	root := t.TempDir()
+	domain := filepath.Join(root, "workspaces", "env=env-a+server=+workspace=ws")
+	repo := filepath.Join(domain, ".repos", "ws", "repo.git")
+	snapshot, ok := nodecache.StorePath(domain, repo)
+	if !ok {
+		t.Fatalf("the published repo has no snapshot entry")
+	}
+	makeTree(t, snapshot, map[string]string{"HEAD": "ref: refs/heads/main\n"})
+	old := time.Now().Add(-30 * 24 * time.Hour)
+	if err := os.Chtimes(filepath.Join(domain, ".repo-store"), old, old); err != nil {
+		t.Fatalf("age the snapshot store: %v", err)
+	}
+	c := newTestCollector(t, testConfig(root))
+	// The pass that owns task directories runs over the workspaces root and
+	// expires each domain's children; the snapshot store is one of them.
+	if _, _, err := c.expireChildren(context.Background(), root, filepath.Join(root, "workspaces"), time.Hour, nil); err != nil {
+		t.Fatalf("expireChildren: %v", err)
+	}
+	if _, err := os.Stat(snapshot); err != nil {
+		t.Errorf("the task-directory pass removed the snapshot store: %v", err)
+	}
+}
+
+// TestOrphanSnapshotsAreSweptAndNotRestorable pins the sweep's positive side at
+// its own entry point: an object whose published name is gone, whose ownership
+// record matches its instance and the domain's generation/owner/identity, and
+// which is silent and unreferenced, is reclaimed; an entry a surviving
+// repository owns keeps its place.
+func TestOrphanSnapshotsAreSweptAndNotRestorable(t *testing.T) {
+	root := t.TempDir()
+	domain := domainRoot(t, root)
+	live := filepath.Join(domain, reposDir, "ws-1", "live.git")
+	if err := os.MkdirAll(live, 0o755); err != nil {
+		t.Fatalf("create the live repo: %v", err)
+	}
+	liveStore, ok := nodecache.StorePath(domain, live)
+	if !ok {
+		t.Fatalf("the live repo has no snapshot entry")
+	}
+	makeTree(t, root, map[string]string{relTo(t, root, filepath.Join(liveStore, "HEAD")): "ref: refs/heads/main\n"})
+	orphanRel := filepath.Join(reposDir, "ws-1", "gone.git")
+	orphan, ok := nodecache.StorePath(domain, filepath.Join(domain, orphanRel))
+	if !ok {
+		t.Fatalf("the orphan has no store entry")
+	}
+	makeTree(t, root, map[string]string{relTo(t, root, filepath.Join(orphan, "HEAD")): "ref: refs/heads/main\n"})
+	sealNode(t, root)
+	writeStoreOwner(t, domain, orphanRel, orphan, nil)
+	ageTree(t, root, 800*time.Hour)
+	c := newUnsealedCollector(t, testConfig(root))
+	freed, err := c.orphanSnapshots(context.Background(), domain, deploymentFor(t, c, root))
+	if err != nil {
+		t.Fatalf("orphanSnapshots: %v", err)
+	}
+	if freed <= 0 {
+		t.Errorf("freed = %d, want the orphan's bytes counted", freed)
+	}
+	if _, err := os.Stat(orphan); !os.IsNotExist(err) {
+		t.Errorf("the orphan entry survived the sweep (stat: %v): a later call could restore it", err)
+	}
+	if _, err := os.Stat(liveStore); err != nil {
+		t.Errorf("the sweep removed the entry of a surviving repository: %v", err)
+	}
+}
+
+// TestRemoveSnapshotReportsAFailureItCannotComplete pins the error path: a copy
+// that cannot be removed is reported, and the entry stays visible so the caller
+// can keep the repository and the next pass can retry.
+func TestRemoveSnapshotReportsAFailureItCannotComplete(t *testing.T) {
+	domain := t.TempDir()
+	repo := filepath.Join(domain, ".repos", "ws", "repo.git")
+	makeTree(t, repo, map[string]string{"HEAD": "ref: refs/heads/main\n"})
+	store, ok := nodecache.StorePath(domain, repo)
+	if !ok {
+		t.Fatalf("the repo has no snapshot entry")
+	}
+	makeTree(t, store, map[string]string{"HEAD": "ref: refs/heads/main\n"})
+	storeDir := filepath.Join(domain, nodecache.StoreDir)
+	if err := os.Chmod(storeDir, 0o500); err != nil {
+		t.Fatalf("make the store read-only: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(storeDir, 0o700) })
+	c := newTestCollector(t, testConfig(domain))
+	if _, err := c.removeRepoObject(domain, filepath.Join(domain, ".repos", "ws"), repo, repo, "bare-cache"); err == nil {
+		t.Fatalf("removeRepoObject reported success although the entry could not be removed")
+	}
+	if _, err := os.Stat(store); err != nil {
+		t.Errorf("the entry vanished without a reported removal: %v", err)
 	}
 }

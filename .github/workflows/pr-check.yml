@@ -184,7 +184,7 @@ jobs:
           set -euo pipefail
           mkdir -p dist
           for arch in amd64 arm64; do
-            for cmd in foreman foreman-job foreman-gc foreman-job-cli rsbx-remote foreman-job-register foreman-job-runner foreman-job-slots; do
+            for cmd in foreman foreman-job foreman-gc foreman-job-cli rsbx-remote foreman-job-register foreman-job-runner foreman-job-slots foreman-job-git; do
               CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath \
                 -ldflags "-s -w -X main.version=dev" \
                 -o "dist/${cmd}-linux-${arch}" "./cmd/${cmd}"
@@ -263,4 +263,23 @@ jobs:
             listing=$(/lib/ld-musl-x86_64.so.1 --list /usr/lib/libstdc++.so.6)
             printf "%s\n" "$listing" | grep -q "libc.musl-x86_64.so.1"
             printf "%s\n" "$listing" | grep -q "libgcc_s.so.1"
+          '
+
+      - name: The carrier carries no git and the Job provides its own
+        # V2-C31 makes the Job's fetch and worktree writes land on the node
+        # root. The carrier image cannot be relied on for that: it has no git
+        # on PATH, which is why the Job renders its own tree
+        # (images/foreman.Containerfile jobgit stage) and routes the daemon's
+        # calls through internal/jobgit. If a future carrier digest starts
+        # shipping git, the render's explicit PATH still wins; this check
+        # records the artifact fact the route is built on.
+        run: |
+          set -euo pipefail
+          docker run --rm --entrypoint /bin/bash "$carrier" -c '
+            set -e
+            if command -v git >/dev/null 2>&1; then
+              echo "::error title=Carrier has git::the pinned carrier now ships git; re-check the Job git route in internal/jobgit"
+              exit 1
+            fi
+            test -x /lib/ld-musl-x86_64.so.1
           '

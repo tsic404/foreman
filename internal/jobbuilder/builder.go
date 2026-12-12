@@ -51,6 +51,9 @@ type TaskEntry struct {
 	RuntimeProfileID string
 	ClaimedAt        time.Time
 	Attempt          int
+	// JobName is the name the claim's row already holds. A continuation renders
+	// this name; only a fresh claim has none and composes one.
+	JobName string
 	// PriorSessionID is the claim payload's session-resume path; its session
 	// key is the only soft-affinity key (ADR-015).
 	PriorSessionID string
@@ -160,8 +163,33 @@ func NewBuilder(cfg Config) (*Builder, error) {
 // Token, the Secret and the daemon-id faces derive from (ADR-034 decision 8).
 // An invalid task id, or a name that leaves the name face, fails before any
 // object is produced.
+// frozenDaemonID reads the daemon id a persisted fixed binding froze. An empty
+// value (no fixed attempt, or an unreadable binding) leaves the derivation to
+// the caller; the binding is decoded again with the full checks by the fixed
+// renderer.
+func frozenDaemonID(raw []byte) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var probe struct {
+		DaemonID string `json:"daemon_id"`
+	}
+	if err := json.Unmarshal(raw, &probe); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(probe.DaemonID)
+}
+
 func (b *Builder) Build(e TaskEntry) (*batchv1.Job, *corev1.Secret, string, error) {
 	daemonID := DaemonIDForInScope(e.TaskID, e.SourceID, e.WorkspaceID)
+	// A persisted fixed attempt carries the daemon id it froze with its
+	// binding. Re-deriving it here would rename an old pending claim: the Job
+	// name, the identity labels and the registration the binding expects all
+	// have to stay the values the claim was created with, or the new renderer
+	// refuses a claim every released instance accepts (V2-C08).
+	if frozen := frozenDaemonID(e.FixedAttempt); frozen != "" {
+		daemonID = frozen
+	}
 	if len(daemonID) > maxJobNameLength || !dns1123Label.MatchString(daemonID) {
 		return nil, nil, "", fmt.Errorf("%w: %q does not yield a valid daemon id %q", ErrInvalidTaskID, e.TaskID, daemonID)
 	}
@@ -178,14 +206,23 @@ func (b *Builder) Build(e TaskEntry) (*batchv1.Job, *corev1.Secret, string, erro
 	if b.cfg.Issuer == nil {
 		return nil, nil, "", fmt.Errorf("Config.Issuer is required")
 	}
+	frozen := hasFixedAttempt(e.FixedAttempt)
 	e.NameSource = b.nameSource()
 	name, err := b.ResolveName(e)
 	if err != nil {
 		return nil, nil, "", err
 	}
+	// A restored claim already holds the full name it was indexed under. The
+	// scheduler compares the rendered name with that persisted name
+	// (createClaim), so a continuation must render the row's name rather than
+	// compose one this revision would choose — the two revisions' name sources
+	// differ, and neither object may be placed under another name.
+	if frozen && e.JobName != "" {
+		name = e.JobName
+	}
 	fixedSpec := []byte(nil)
 	var job *batchv1.Job
-	if hasFixedAttempt(e.FixedAttempt) {
+	if frozen {
 		job, err = b.renderFixed(name, daemonID, e)
 		if err != nil {
 			return nil, nil, "", err
