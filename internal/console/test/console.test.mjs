@@ -5,7 +5,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { overviewModel, renderOverview, sandboxPosture } from "../assets/lib/overview.mjs";
+import { attemptDetail, overviewModel, renderOverview, sandboxPosture } from "../assets/lib/overview.mjs";
 import {
   agentKey,
   bindingEditor,
@@ -82,7 +82,9 @@ const OVERVIEW = {
         agent_name: "开发 Agent",
         issue_id: "iss-21",
         issue_identifier: "M-21",
+        issue_title: "Retire the old deploy path",
         environment: "build-a",
+        node: "node-a",
         status: "running",
         started_at: "2026-11-20T12:00:00Z",
         sandbox_posture: { known: true, privileged: true, run_as_user: 0, run_as_user_set: true, run_as_non_root: false },
@@ -248,15 +250,49 @@ test("UI-01 counts in-flight agents by identity and rows by attempt", () => {
   assert.match(html, /3 条尝试/);
 });
 
-test("UI-01 exposes Server, Workspace, Issue and environment on hover, focus and click", () => {
+// A static render assertion: it checks the detail markup and the attempt
+// button's relation to it, not a pointer or keyboard interaction.
+test("the attempt row renders an addressable detail block with its source, issue and remote facts", () => {
   const html = renderOverview(OVERVIEW, SOURCES);
   const detail = html.match(/id="run-detail-0"[\s\S]*?<\/dl>/);
   assert.ok(detail, "the first attempt has no addressable detail block");
-  for (const value of ["atlas", "core", "M-21", "build-a"]) {
+  for (const value of ["atlas", "core", "M-21", "Retire the old deploy path", "build-a", "node-a"]) {
     assert.ok(detail[0].includes(value), `the detail block omits ${value}`);
   }
+  assert.doesNotMatch(detail[0], /iss-21/, "the stable ID displaced the readable short identifier");
   assert.match(html, /<button[^>]*data-act="run-detail"[^>]*aria-describedby="run-detail-0"/);
   assert.match(html, /class="run-detail"/, "the detail block must be reachable from CSS hover/focus");
+});
+
+test("an unread Issue title or remote node renders as unrecorded, never as a guess", () => {
+  const html = renderOverview(OVERVIEW, SOURCES);
+  const detail = html.match(/id="run-detail-1"[\s\S]*?<\/dl>/);
+  assert.ok(detail, "the second attempt has no addressable detail block");
+  // The claim carried no title: the Issue face keeps the identifier it does
+  // have and invents no title.
+  assert.match(detail[0], /<dt>Issue<\/dt><dd>M-22<\/dd>/, "an absent title was invented or dropped the identifier");
+  // No verified remote identity was recorded: unrecorded, not the environment
+  // standing in for the node.
+  assert.match(detail[0], /<dt>远程执行节点<\/dt><dd>未记录<\/dd>/);
+  assert.doesNotMatch(detail[0], /远程执行节点<\/dt><dd>build-b<\/dd>/, "the environment was passed off as the remote node");
+});
+
+test("an Issue without a short identifier keeps its stable ID on the row and in the detail", () => {
+  const row = { ...OVERVIEW.in_progress.rows[1], issue_identifier: "" };
+  const view = { counts: OVERVIEW.counts, in_progress: { ...OVERVIEW.in_progress, rows: [row] } };
+  const html = renderOverview(view);
+  const detail = html.match(/id="run-detail-0"[\s\S]*?<\/dl>/);
+  assert.ok(detail, "the attempt has no addressable detail block");
+  assert.match(detail[0], /<dt>Issue<\/dt><dd>iss-22<\/dd>/, "a missing short identifier dropped the recorded Issue ID");
+  assert.doesNotMatch(detail[0], /<dt>Issue<\/dt><dd>未记录<\/dd>/, "a recorded Issue ID was reported as unrecorded");
+  assert.match(html, /<td>iss-22/, "the row lost the only Issue identity the claim carried");
+});
+
+test("an Issue with a title and no short identifier shows its stable ID beside the title", () => {
+  // The claim froze a title and the stable ID but no short identifier: the
+  // detail keeps the ID and adds the title instead of trading one for the other.
+  const detail = attemptDetail({ issue_id: "iss-41", issue_title: "Retire the old deploy path" });
+  assert.match(detail, /<dt>Issue<\/dt><dd>iss-41 · Retire the old deploy path<\/dd>/);
 });
 
 test("UI-01 states the sandbox posture the attempt's Job actually runs with", () => {

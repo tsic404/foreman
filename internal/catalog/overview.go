@@ -121,7 +121,9 @@ func attemptView(attempt RunAttempt) AttemptView {
 		AgentName:       attempt.AgentName,
 		IssueID:         attempt.IssueID,
 		IssueIdentifier: attempt.IssueIdentifier,
+		IssueTitle:      attempt.IssueTitle,
 		Environment:     attempt.Environment,
+		Node:            attempt.Node,
 		Status:          attempt.Status,
 		StartedAt:       stamp(attempt.StartedAt),
 		SandboxPosture: PostureView{

@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+
 	"log/slog"
 	"net/http"
 	"os"
@@ -180,6 +182,24 @@ type catalogRunIndex struct {
 	sourceID func(context.Context, string) (catalog.ServerID, bool)
 }
 
+// frozenRemoteIdentity answers the remote identity the claim froze in the
+// attempt's binding. The binding is a binding-time snapshot: a later
+// re-verification, a failed probe or a drained environment cannot rewrite the
+// row. A missing or unreadable binding is unrecorded; the carrier Pod's
+// landing node is never used as the remote execution node.
+func frozenRemoteIdentity(fixed json.RawMessage) string {
+	if len(fixed) == 0 {
+		return ""
+	}
+	var binding struct {
+		EnvironmentIdentity string `json:"environment_identity"`
+	}
+	if err := json.Unmarshal(fixed, &binding); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(binding.EnvironmentIdentity)
+}
+
 // RunningAttempts answers the attempts that are actually executing.
 func (i *catalogRunIndex) RunningAttempts() []catalog.RunAttempt {
 	if i == nil || i.registry == nil {
@@ -209,6 +229,9 @@ func (i *catalogRunIndex) RunningAttempts() []catalog.RunAttempt {
 			AgentName:           entry.AgentName,
 			IssueID:             entry.IssueID,
 			IssueIdentifier:     entry.IssueIdentifier,
+			IssueTitle:          attemptIssueTitle(entry.Payload),
+			Environment:         entry.EnvironmentID,
+			Node:                frozenRemoteIdentity(entry.FixedAttempt),
 			Status:              string(entry.State),
 			StartedAt:           entry.StartedAt,
 			PostureKnown:        entry.SandboxPosture.Known,
@@ -219,6 +242,24 @@ func (i *catalogRunIndex) RunningAttempts() []catalog.RunAttempt {
 		})
 	}
 	return out
+}
+
+// attemptIssueTitle reads the Issue title the claim froze. The claim payload is
+// the binding-time snapshot (§2 运行绑定使用当时快照), so a later upstream rename
+// does not rewrite a running row. Only this one key leaves the payload: the
+// body itself never reaches a projection (F3). A missing or malformed title is
+// unrecorded, never an invented one.
+func attemptIssueTitle(payload json.RawMessage) string {
+	if len(payload) == 0 {
+		return ""
+	}
+	var head struct {
+		IssueTitle string `json:"issue_title"`
+	}
+	if err := json.Unmarshal(payload, &head); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(head.IssueTitle)
 }
 
 // newOpsRoot composes the management table and the console beside the ops

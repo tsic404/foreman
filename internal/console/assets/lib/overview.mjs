@@ -123,18 +123,32 @@ export function sandboxPosture(posture) {
   return `${posture.privileged ? "特权" : "非特权"} · ${user}`;
 }
 
+// issueIdentity is the Issue the claim actually froze: the short identifier
+// reads best, the stable ID is what remains when it is absent, and a title is
+// an addition to either. A missing part stays missing, never invented.
+function issueIdentity(attempt) {
+  const key = attempt.issue_identifier || attempt.issue_id || "";
+  return { key, title: attempt.issue_title || "" };
+}
+
 export function attemptDetail(attempt) {
+  const { key, title } = issueIdentity(attempt);
+  const issue = [key, title].filter(Boolean).join(" · ");
   const facts = [
     ["Multica Server", attempt.server_id],
     ["Workspace", attempt.workspace_id],
     ["Agent", `${attempt.agent_name ?? ""} / ${attempt.agent_id ?? ""}`],
-    ["Issue", `${attempt.issue_identifier ?? ""} · ${attempt.issue_id ?? ""}`],
-    ["远程执行节点", attempt.environment || "未记录"],
+    ["Issue", issue || "未记录"],
+    ["执行环境", attempt.environment || "未记录"],
+    // The environment is chosen before dispatch; the node is the remote
+    // identity the attempt binding froze at dispatch. Neither may be inferred
+    // from the other, and a binding without that fact stays unrecorded.
+    ["远程执行节点", attempt.node || "未记录"],
     ["沙箱执行姿态", sandboxPosture(attempt.sandbox_posture)],
     ["状态", attempt.status],
     ["开始", stamp(attempt.started_at)],
   ];
-  return `<dl>${facts.map(([key, value]) => `<dt>${esc(key)}</dt><dd>${esc(value)}</dd>`).join("")}</dl>`;
+  return `<dl>${facts.map(([name, value]) => `<dt>${esc(name)}</dt><dd>${esc(value)}</dd>`).join("")}</dl>`;
 }
 
 function attemptsHTML(inProgress) {
@@ -145,17 +159,23 @@ function attemptsHTML(inProgress) {
     return emptyState("当前没有进行中的任务。");
   }
   const rows = inProgress.rows
-    .map(
-      (attempt, index) => `<tr class="run-row">
+    .map((attempt, index) => {
+      const { key, title } = issueIdentity(attempt);
+      const issueName = title || key;
+      // A title takes the top line, so the identity moves below it; without a
+      // title the identifier stays on top and the stable ID below it.
+      const issueSub = title ? key : attempt.issue_id !== issueName ? attempt.issue_id || "" : "";
+      return `<tr class="run-row">
         <td><button type="button" class="who" data-act="run-detail" data-id="${index}" aria-describedby="run-detail-${index}">${esc(attempt.agent_name || attempt.agent_id)}</button><small>${esc(attempt.agent_id)}</small></td>
-        <td>${esc(attempt.issue_identifier)}<small>${esc(attempt.issue_id)}</small></td>
+        <td>${esc(issueName)}<small>${esc(issueSub)}</small></td>
         <td>${esc(attempt.environment || "未记录")}</td>
         <td>${badge(attempt.status || "state")}</td>
         <td>${stamp(attempt.started_at)}</td>
       </tr>
-      <tr class="run-detail-row"><td colspan="5"><div class="run-detail" id="run-detail-${index}">${attemptDetail(attempt)}</div></td></tr>`,
-    )
+      <tr class="run-detail-row"><td colspan="5"><div class="run-detail" id="run-detail-${index}">${attemptDetail(attempt)}</div></td></tr>`;
+    })
     .join("");
+
   return `<div class="scroll"><table class="runs"><thead><tr><th>Agent</th><th>当前 Issue</th><th>执行环境</th><th>状态</th><th>开始</th></tr></thead><tbody>${rows}</tbody></table></div>`;
 }
 
@@ -172,7 +192,7 @@ export function renderOverview(view) {
     tilesHTML(model.tiles) +
     panel(
       `正在进行 · ${header}`,
-      `<p class="sub">悬停、键盘聚焦或点选 Agent，查看来源、Workspace、Issue 与执行环境。结束后从首页移出。</p>${attemptsHTML(inProgress)}`,
+      `<p class="sub">悬停、键盘聚焦或点选 Agent，查看来源、Workspace、Issue 标识/标题与远程执行节点。结束后从首页移出。</p>${attemptsHTML(inProgress)}`,
       `<button type="button" data-act="refresh-overview">刷新</button>`,
     )
   );

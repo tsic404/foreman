@@ -208,9 +208,15 @@ type AttemptView struct {
 	AgentName       string `json:"agent_name"`
 	IssueID         string `json:"issue_id"`
 	IssueIdentifier string `json:"issue_identifier"`
-	Environment     string `json:"environment,omitempty"`
-	Status          string `json:"status"`
-	StartedAt       string `json:"started_at,omitempty"`
+	// IssueTitle and Node complete the run detail V2-C14 names: the Issue
+	// identity with its title, and the remote identity the attempt binding
+	// froze. The carrier Pod's landing node is not the remote execution node.
+	// Empty is unrecorded, rendered as such rather than guessed.
+	IssueTitle  string `json:"issue_title,omitempty"`
+	Environment string `json:"environment,omitempty"`
+	Node        string `json:"node,omitempty"`
+	Status      string `json:"status"`
+	StartedAt   string `json:"started_at,omitempty"`
 	// SandboxPosture is the run detail's posture fact: privilege and the user
 	// the sandbox client container runs as. Known=false renders as "not
 	// recorded" rather than as a non-privileged default (ADR-002).

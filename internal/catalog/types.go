@@ -324,9 +324,19 @@ type RunAttempt struct {
 	AgentName       string
 	IssueID         string
 	IssueIdentifier string
-	Environment     string
-	Status          string
-	StartedAt       time.Time
+	// IssueTitle is the title the claim's frozen payload carried. It is part
+	// of the row's binding-time identity, so a later rename does not rewrite
+	// it; empty is an unrecorded title, never an invented one.
+	IssueTitle string
+	// Environment is the registered execution environment the attempt was
+	// dispatched to. Node is the remote identity the attempt binding froze for
+	// that environment; a later re-verification cannot rewrite it. A carrier
+	// Pod's landing node is not the remote execution node (the Pod can move
+	// while the session stays), so it is never used; empty is unrecorded.
+	Environment string
+	Node        string
+	Status      string
+	StartedAt   time.Time
 	// SandboxPosture is what the attempt's Job actually gives its sandbox
 	// client container. PostureKnown=false is an unrecorded fact, never a
 	// non-privileged default (ADR-002 consequence 1).
