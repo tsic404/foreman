@@ -117,7 +117,7 @@ jobs:
         env:
           VERSION: ${{ steps.version.outputs.version }}
           REGISTRY: ${{ vars.FOREMAN_REGISTRY || 'ghcr.io/tsic404' }}
-          BASE_IMAGE: ${{ vars.FOREMAN_BASE_IMAGE || 'alpine:3.20' }}
+          BASE_IMAGE: ${{ vars.FOREMAN_BASE_IMAGE || 'debian:trixie-slim' }}
         run: |
           set -euo pipefail
           ref="$REGISTRY/foreman:$VERSION"

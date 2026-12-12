@@ -1,3 +1,5 @@
+# syntax=docker/dockerfile:1
+
 # Foreman image (deploy/30-foreman.yaml and deploy/40-foreman-gc.yaml). The
 # build stages static binaries per platform and buildx sets TARGETARCH for each
 # platform of the manifest list. Besides the server it carries the Job-side
@@ -8,21 +10,74 @@
 # deployment that supplies its own adapters replaces this image. The Job
 # carrier itself is ghcr.io/tsic404/rsbx and carries none of them.
 #
-# CGO_ENABLED=0: the Go binaries carry no runtime libraries. The one library
-# this image installs is libstdc++, because the control plane executes the
-# verified omp payload itself during bound verification (it is a C++ binary
-# linked against the musl libstdc++ that Alpine ships; ADR-033 lists the same
-# requirement for the Job image).
-ARG BASE_IMAGE=alpine:3.20
+# CGO_ENABLED=0: the Go binaries carry no runtime libraries. The bound probe
+# does execute the verified Agent CLI payload itself, so the image must carry
+# every runtime family a published CLI can link: the client platform includes
+# libc, and FOREMAN_JOB_CLIENT_LIBCS defaults to glibc,musl (V2-C20). The base
+# is Debian like the pinned rsbx carrier, so a glibc payload runs on the same
+# glibc and glibc libstdc++ the Job carrier provides. The musl loader, libc
+# and musl libstdc++/libgcc come from an Alpine stage and are placed where
+# musl's own search path (/lib, /usr/lib) finds them; Debian's glibc keeps its
+# multiarch libraries, which glibc resolves first. A musl-keyed payload still
+# runs exactly as it did on the previous Alpine base.
+ARG BASE_IMAGE=debian:trixie-slim
+
+FROM alpine:3.20 AS musl-runtime
+RUN apk add --no-cache libstdc++
+
+# glibc-cxx-probe compiles a C++ payload against the same Debian base the final
+# image uses. The RUN below executes it there, so a final image that lost the
+# glibc loader or libstdc++ fails the build instead of failing bound
+# verification in production. The probe stage is discarded; only its binary is
+# bind-mounted for that one check.
+FROM ${BASE_IMAGE} AS glibc-cxx-probe
+RUN set -eux; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends g++; \
+    rm -rf /var/lib/apt/lists/*; \
+    printf '%s\n' \
+        '#include <iostream>' \
+        '#include <string>' \
+        'int main(int argc, char** argv) {' \
+        '    std::string arg = argc > 1 ? argv[1] : "";' \
+        '    if (arg == "--version") { std::cout << "omp/1.0.0" << std::endl; return 0; }' \
+        '    if (arg == "models") { std::cout << "--json --no-extensions" << std::endl; return 0; }' \
+        '    return 1;' \
+        '}' > /probe.cc; \
+    g++ -O2 -o /probe /probe.cc; \
+    /probe --version
+
 FROM ${BASE_IMAGE}
 
 ARG TARGETARCH
 
 RUN set -eux; \
     case "$TARGETARCH" in amd64 | arm64) ;; *) echo "unsupported TARGETARCH=$TARGETARCH" >&2; exit 1 ;; esac; \
-    apk add --no-cache ca-certificates libstdc++; \
-    addgroup -g 1000 foreman; \
-    adduser -D -u 1000 -G foreman foreman
+    apt-get update; \
+    apt-get install -y --no-install-recommends ca-certificates libstdc++6; \
+    rm -rf /var/lib/apt/lists/*; \
+    groupadd -g 1000 foreman; \
+    useradd -u 1000 -g 1000 -M -d /home/foreman -s /usr/sbin/nologin foreman
+
+# The musl runtime goes to musl's search path; the glibc loader never reads
+# those directories before its own multiarch entries.
+COPY --from=musl-runtime /lib/ld-musl-*.so.1 /lib/
+COPY --from=musl-runtime /lib/libc.musl-*.so.1 /lib/
+COPY --from=musl-runtime /usr/lib/libstdc++* /usr/lib/
+COPY --from=musl-runtime /usr/lib/libgcc_s.so.1 /usr/lib/
+
+# The final image executes the glibc C++ command surface the bound probe reads
+# (the exact version and the listing flags), and the musl loader resolves the
+# musl C++ runtime: both published runtime families are proven in the image
+# that will run the bound probe, on every target platform.
+RUN --mount=type=bind,from=glibc-cxx-probe,source=/probe,target=/tmp/glibc-cxx-probe \
+    set -eux; \
+    /tmp/glibc-cxx-probe --version | grep -qx 'omp/1.0.0'; \
+    /tmp/glibc-cxx-probe models ls --help | grep -q -- '--json'; \
+    /tmp/glibc-cxx-probe models ls --help | grep -q -- '--no-extensions'
+
+RUN set -eux; \
+    /lib/ld-musl-*.so.1 --list /usr/lib/libstdc++.so.6 | grep -q 'libc.musl-'
 
 COPY foreman-linux-${TARGETARCH} /usr/local/bin/foreman
 COPY foreman-job-linux-${TARGETARCH} /usr/local/bin/foreman-job
