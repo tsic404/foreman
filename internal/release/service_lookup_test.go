@@ -216,8 +216,13 @@ func TestVerifiedArtifactByDomain__AnswersOnlyInsideTheNamedDomain(t *testing.T)
 	if _, err := service.VerifiedArtifactByDomain(context.Background(), "atlas", digestOf([]byte("unknown"))); !errors.Is(err, ErrArtifactNotFound) {
 		t.Fatalf("unknown digest err = %v, want ErrArtifactNotFound", err)
 	}
-	if artifact, ok := ArtifactFor(viewArtifacts(outcome), " Linux/AMD64 "); !ok || artifact.Digest != digestOf(amd64) {
-		t.Fatalf("ArtifactFor = %+v %v", artifact, ok)
+	published := viewArtifacts(outcome)
+	digests := make(map[string]string, len(published))
+	for _, artifact := range published {
+		digests[artifact.Platform.Key()] = artifact.Digest
+	}
+	if digest, libc, ok := SelectDigest(digests, " Linux/AMD64 ", service.ClientLibcs()); !ok || digest != digestOf(amd64) || libc != "" {
+		t.Fatalf("SelectDigest = %q %q %v, want %q with no runtime", digest, libc, ok, digestOf(amd64))
 	}
 }
 
