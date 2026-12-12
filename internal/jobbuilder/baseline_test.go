@@ -59,7 +59,7 @@ func TestReferenceTemplateMatchesBaseline(t *testing.T) {
 
 	// apiVersion/kind come from the client-go scheme when the object is
 	// created, status is never rendered: the baseline comparison covers
-	// metadata + spec, the same projection TC-tech-job-01 diffs.
+	// metadata + spec, the same projection the acceptance baseline regression diffs.
 	if wantJob.APIVersion != "batch/v1" || wantJob.Kind != "Job" {
 		t.Fatalf("baseline must declare the batch/v1 Job, got %s/%s", wantJob.APIVersion, wantJob.Kind)
 	}
@@ -86,8 +86,8 @@ func TestReferenceTemplateMatchesBaseline(t *testing.T) {
 
 // jobProjection is the baseline view of a Job: metadata + spec with the
 // conditional blocks removed — the trigger-context annotations and the
-// node-reuse affinity — the same normalization TC-tech-job-01 performs with its
-// normalize.jq before the diff. Both shapes are asserted on their own
+// node-reuse affinity — the same normalization the acceptance baseline regression
+// performs before the diff. Both shapes are asserted on their own
 // (TestBuildPreferredNodeAffinity, TestBuildTriggerContextAnnotations).
 func jobProjection(job *batchv1.Job) map[string]any {
 	metadata := *job.ObjectMeta.DeepCopy()

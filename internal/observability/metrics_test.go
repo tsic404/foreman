@@ -23,9 +23,8 @@ func scrape(t *testing.T, m *Metrics) string {
 	return string(body)
 }
 
-// TestMetricsExposeAllDesignedNames is TC-tech-observability-01 step 3 at
-// process start: every metric name from §9.2 must appear even before any
-// recording.
+// TestMetricsExposeAllDesignedNames pins every designed metric name at
+// process start: it must appear even before any recording.
 func TestMetricsExposeAllDesignedNames(t *testing.T) {
 	out := scrape(t, NewMetrics())
 	for _, name := range []string{
@@ -47,7 +46,8 @@ func TestMetricsExposeAllDesignedNames(t *testing.T) {
 	}
 }
 
-// TestMetricsCardinalityDiscipline is TC-tech-observability-01 step 5.
+// TestMetricsCardinalityDiscipline pins the low-cardinality label rule: no
+// task, issue, Job or node identity reaches the exposition.
 func TestMetricsCardinalityDiscipline(t *testing.T) {
 	m := NewMetrics()
 	m.TaskClaimed()

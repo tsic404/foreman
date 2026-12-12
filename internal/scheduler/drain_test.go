@@ -577,7 +577,7 @@ func TestSweepOrphanSecretsLogsLockFailureSeparately(t *testing.T) {
 // A Secret whose name and task-id label disagree is not a design product:
 // the creation path writes both from one task id. Deleting by label would hit
 // a same-named in-flight credential, so both positive criteria hold and the
-// Secret still survives (TC-tech-auth-06 负向).
+// Secret still survives (TC07 / V2-AC07: only the owning Secret is reclaimed).
 func TestSweepOrphanSecretsSkipsNameLabelMismatch(t *testing.T) {
 	f := newFixture(t)
 

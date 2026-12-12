@@ -11,7 +11,7 @@ import (
 )
 
 // inflightGauge is what a /metrics scrape reads: the last value written to
-// the gauge (TC-tech-observability-01 step 4).
+// the gauge.
 func (f *fixture) inflightGauge(t *testing.T) int {
 	t.Helper()
 	if len(f.metrics.inflight) == 0 {

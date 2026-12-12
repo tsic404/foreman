@@ -30,7 +30,7 @@ const TemplatePath = "/etc/foreman/job-template/job-overlay.yaml"
 
 // The startup log carries fixed literals from two places: the risk
 // declaration (§8.7) and the hash line plus effect statement (§8.1). The
-// declaration and the hash line are greped verbatim by AC-29 / TC-tech-job-07;
+// declaration and the hash line are greped verbatim by tests/acceptance/regression_job_07_risk_disclosure_test.go;
 // the effect statement rests on design text only — no AC or TC protects it.
 // They stay constants so call sites cannot drift from the contract text.
 

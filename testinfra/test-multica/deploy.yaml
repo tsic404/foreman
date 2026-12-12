@@ -1,4 +1,4 @@
-# Test multica cluster — the execution environment of the TC-tech cases
+# Test multica cluster — the execution environment of the technical acceptance cases
 # (see `README.md`).
 #
 # One complete multica deployment: server (backend) + its persistence

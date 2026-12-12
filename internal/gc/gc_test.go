@@ -307,7 +307,7 @@ func TestRunOnceCacheLimitLRU(t *testing.T) {
 // A cache written after the TTL scan (an in-flight fetch/clone) must not be
 // the LRU victim: the eviction pass re-reads its mtime and size, skips it for
 // that round, and keeps evicting next-oldest caches until the true total fits.
-// This is the degradation face of AC-12 / TC-tech-cache-01: an in-flight cache
+// This is the degradation face of TC09: an in-flight cache
 // is never deleted and the reported remaining bytes stay truthful.
 func TestRunOnceCacheLimitSkipsRefreshedCache(t *testing.T) {
 	root := t.TempDir()

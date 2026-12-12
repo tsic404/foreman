@@ -1,4 +1,4 @@
-// Daemon-face protocol integrity: TC-tech-protocol-02 (AC-59).
+// Daemon-face protocol integrity: TC10.
 //
 // Foreman is a middle layer, so the Job daemon's daemon-API traffic never
 // leaves the Job (§1.2 rule 1). Every route the real server serves on that
@@ -30,7 +30,7 @@
 //
 // Out of scope here: the ops endpoints (S25 /metrics, S31 /foreman/*) live on
 // a separate mux mounted by cmd/foreman, and S29 itself is dispatched in
-// ServeHTTP rather than registered — its fidelity is TC-tech-forward-03/04
+// ServeHTTP rather than registered — its fidelity is TC10
 // (fakeserver_test.go's TestPassthrough* family).
 package proxy
 

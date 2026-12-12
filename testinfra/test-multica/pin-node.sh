@@ -1,6 +1,6 @@
 #!/bin/sh
-# Pin the test agent's Jobs to one node — the same-node window tech-cache-02
-# needs (README §Same-node window).
+# Pin the test agent's Jobs to one node — the same-node window
+# tc11_cache_02_cluster.sh needs (README §Same-node window).
 #
 #   ./pin-node.sh <node>    # job policy: a hard hostname nodeSelector for the
 #                           # test agent, loaded by a roll of the instance
@@ -184,7 +184,7 @@ if [ "$pin" -eq 1 ]; then
 	if restart_instance; then
 		check_loaded "sha256=$sum"
 		rm -f "$POLICY_WITNESS"
-		info "next: trigger two independent long tasks (both land on $node), then run tech-cache-02-cluster.sh with their ids right away — it waits for both and captures the failing Job's pod"
+		info "next: trigger two independent long tasks (both land on $node), then run ../../tests/acceptance/tc11_cache_02_cluster.sh with their ids right away — it waits for both and captures the failing Job's pod"
 		exit 0
 	fi
 	# The file is read at startup: a pin written while the instance is stopped
@@ -194,7 +194,7 @@ if [ "$pin" -eq 1 ]; then
 	printf 'expect=sha256=%s\nnode=%s\nwritten_at=%s\n' "$sum" "$node" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >"$POLICY_WITNESS" ||
 		die "cannot write the policy witness at $POLICY_WITNESS"
 	info "policy written; the instance is stopped, so the pin is not verified yet — ./wire.sh will compare the startup log against $POLICY_WITNESS"
-	info "next: ./wire.sh starts the instance with the pin loaded; then trigger two independent long tasks and run tech-cache-02-cluster.sh right away — it waits and captures the failing Job's pod"
+	info "next: ./wire.sh starts the instance with the pin loaded; then trigger two independent long tasks and run ../../tests/acceptance/tc11_cache_02_cluster.sh right away — it waits and captures the failing Job's pod"
 	exit 3
 fi
 

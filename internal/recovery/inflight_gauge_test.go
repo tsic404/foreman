@@ -29,7 +29,7 @@ func claimFor(t *testing.T, sched *scheduler.Scheduler, taskID string) {
 	}
 }
 
-// AC-10 / TC-tech-observability-01 step 4 on the job_failed path: after the
+// The job_failed path on the gauge: after the
 // compensation converges, the gauge, the index, the task snapshot and the K8s
 // objects all read zero.
 func TestIntegrationJobFailedCompensationResetsInflightGauge(t *testing.T) {

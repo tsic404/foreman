@@ -165,7 +165,7 @@ spec:
 // templateConfig writes manifest where the Deployment mounts the template and
 // returns the config plus the captured startup log. The log runs through the
 // production chain (observability.NewLogger: JSON plus redaction, the handler
-// main installs at the Deployment's info level): AC-29 / TC-tech-job-07 judge
+// main installs at the Deployment's info level): tests/acceptance/regression_job_07_risk_disclosure_test.go judges
 // the deployed log text, so a redaction rule that rewrote a fixed literal must
 // fail here rather than only in the cluster.
 func templateConfig(t *testing.T, manifest string) (Config, *bytes.Buffer) {
@@ -197,7 +197,7 @@ func mustBuildTemplate(t *testing.T, manifest string, e TaskEntry, mutate func(*
 
 // The startup log's fixed literals, pinned as text and not read from the
 // production constants: the acceptance test greps them verbatim
-// (TC-tech-job-07, AC-29), so a typo inside a constant is exactly the defect
+// (tests/acceptance/regression_job_07_risk_disclosure_test.go), so a typo inside a constant is exactly the defect
 // these assertions have to catch.
 const (
 	wantDeclaration = "Foreman 不对 Job 模板做任何校验，模板内容不构成安全边界"

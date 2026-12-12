@@ -1,7 +1,7 @@
 // Package state implements Foreman's shared state face (阶段一 of
 // ADR-046): the Job Token entries, the revocation set and the task mapping
 // records live in a shared, persistent store instead of process memory
-// alone. 02-contracts.md §6.1/§7, §4.3; AC-73/TC-tech-multi-08.
+// alone. 02-contracts.md §6.1/§7, §4.3; AC-73/TC06.
 //
 // Stage one keeps the single-instance form: the shared store is the
 // persistence face the instance restores from on restart, and the K8s Job

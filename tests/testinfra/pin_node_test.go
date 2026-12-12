@@ -1,4 +1,4 @@
-// pin-node.sh is the fixture's placement lever: tech-cache-02 judges two
+// pin-node.sh is the fixture's placement lever: the same-node cache case judges two
 // independent tasks that ran concurrently on one node, and the Job template
 // cannot build that window (its preferred node is soft and session-only, its
 // spread constraint keeps independent pods apart). The entry writes the job

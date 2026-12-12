@@ -1,6 +1,6 @@
 # Test multica cluster
 
-The execution environment of the TC-tech cases: one complete, isolated,
+The execution environment of the technical acceptance cases: one complete, isolated,
 resettable multica deployment — server, persistence and frontend entry. It is
 **not** part of the Foreman deployment: `deploy/` stays the product's
 manifests, this component is the test environment the acceptance runs
@@ -22,7 +22,7 @@ itself, one face per consumer (see §Addresses).
 | `reset.sh` | Reset entry: stops the instance under test, wipes runtime/task rows, rebuilds the test objects, drops a stale pin and its witness, binds the test agent's model source (endpoint triple when supplied, else the selected local source), runs the environment gate |
 | `wire.sh` | Wiring entry: points the instance under test at the access point and starts it |
 | `bind-agent.sh` | Binds the test agent to the runtime the instance registers (the step between "the instance is up" and "tasks can be dispatched") |
-| `pin-node.sh` | Placement entry: writes the job policy's nodeSelector axis so the test agent's Jobs land on one node (the same-node window cache-02 needs), rolls the instance and verifies the loaded file's hash; when the instance is stopped it records the expected startup line as a witness and exits 3, and `./wire.sh` (or `./pin-node.sh --verify`) checks it after start; `--off` restores the no-axis deployment |
+| `pin-node.sh` | Placement entry: writes the job policy's nodeSelector axis so the test agent's Jobs land on one node (the same-node window the TC11 cache case needs), rolls the instance and verifies the loaded file's hash; when the instance is stopped it records the expected startup line as a witness and exits 3, and `./wire.sh` (or `./pin-node.sh --verify`) checks it after start; `--off` restores the no-axis deployment |
 | `recycle.sh` | Recycle entry: deletes the namespace, nothing else |
 | `selfcheck.sh` | The environment gate ①②③④⑤ — `reset.sh` and `wire.sh` run it at the pre-start moment |
 | `multica-test` | CLI wrapper — the profile, with the platform's task environment cleared |
@@ -164,7 +164,7 @@ agent to the `provider=omp` runtime it registers. The full round is:
 ./reset.sh                     # stop, wipe, rebuild objects, gate ①②③④⑤
 ./wire.sh                      # MULTICA_SERVER_URL → the access point, start
 ./bind-agent.sh                # agent ← the omp runtime the instance registered
-<TC-tech cases>
+<technical acceptance cases>
 ```
 
 `reset.sh` and `wire.sh` both run `./selfcheck.sh` — the environment gate
@@ -176,7 +176,7 @@ supplied endpoint, or the local backend and the model it serves), ⑤ the Job
 image's daemon can start `omp` (the gate runs the image's own `multica
 version`, because a tag is not evidence). Any failure is `QA_BLOCKED` (exit 2);
 once the instance runs, ②'s assertion becomes "exactly one `provider=omp`
-runtime", which TC-tech-protocol-01 judges.
+runtime", which TC03 judges.
 
 On a fresh environment the first `reset.sh` stops at ① — the Deployment still
 carries the production address from `deploy/` — and `./wire.sh` is what fixes
@@ -369,9 +369,9 @@ The long shape is also the in-flight set of the recovery case: trigger N long
 tasks, inject the fault (`kubectl -n foreman rollout restart` or a Job pod
 deletion), then judge the tasks that were live across the window.
 
-### Same-node window (cache-02)
+### Same-node window (TC11)
 
-`TC-tech-cache-02` judges two **independent** tasks that ran concurrently on
+`TC11` judges two **independent** tasks that ran concurrently on
 **one** node. Nothing in the fixture builds that by default, and the template
 deliberately does not: the preferred-node item is soft and only a continuation
 has one (the node its chat session learned), while `topologySpreadConstraints`
@@ -403,7 +403,7 @@ kubectl get nodes                                  # the node both tasks should 
 ./pin-node.sh <node>                               # hard nodeSelector on the test agent's policy row
 ./multica-test autopilot trigger <long-id>         # two independent tasks (two issues, or two triggers)
 ./multica-test autopilot trigger <long-id>
-TASK1=<id> TASK2=<id> tests/acceptance/tech-cache-02-cluster.sh
+TASK1=<id> TASK2=<id> ../../tests/acceptance/tc11_cache_02_cluster.sh
 # the carrier waits for both tasks and captures the failing Job's pod; start it
 # right after the second trigger, while the window is still open
 ./pin-node.sh --off                                # restore the no-axis policy
@@ -428,7 +428,7 @@ fix, never an unconstructible window: the window was constructed (both Jobs on
 the pinned node, in flight together) and the case's own criterion —
 任务全部成功 — failed.
 
-`tech-cache-02-cluster.sh` therefore waits for both tasks to settle and reports
+`tc11_cache_02_cluster.sh` (at `../../tests/acceptance/`) therefore waits for both tasks to settle and reports
 **FAIL** with the failed task's projection, its Job pod's container exit code
 and its pod log (the refusal line), plus the server-side run record. It blocks
 only when the precondition itself is missing: different nodes, no overlap, or a

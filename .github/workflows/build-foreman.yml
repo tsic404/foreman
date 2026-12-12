@@ -27,7 +27,7 @@
 # signal this workflow produces — non-zero means the push did not complete, and
 # a partial push may have landed (check the registry before re-running). What
 # the published image contains is judged by the design's acceptance cases
-# (TC-tech-job-08 / TC-tech-provenance-01), not here.
+# (TC-JOB-08 / TC-JOB-10), not here.
 name: build-foreman
 
 on:

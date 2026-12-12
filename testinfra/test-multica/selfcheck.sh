@@ -7,7 +7,7 @@
 #      the production address);
 #   ② the runtime list is the pre-start state, asserted *before* the instance
 #      starts (the AC-01 premise; once it runs the assertion becomes "exactly
-#      one provider=omp runtime", judged by TC-tech-protocol-01). A cold round
+#      one provider=omp runtime", judged by TC03). A cold round
 #      requires an empty list; a rerun in the same environment may carry only
 #      the one row this fixture left, never another daemon's or a second one;
 #   ③ the running server is one artifact: `/api/config`'s `server_version` and

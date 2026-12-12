@@ -403,11 +403,10 @@ func TestConvergeLeaseRefused(t *testing.T) {
 	})
 }
 
-// TestConvergeLeaseRefusedTerminalRecordsTheVerdict (AC-10,
-// TC-tech-observability-01): C13 is the only writer of a verdict it converges
-// on, so that write must count foreman_tasks_total by result and emit
-// task.terminal with the task identity — a settle observed on neither face
-// leaves the result invisible (§9.1, §9.2).
+// TestConvergeLeaseRefusedTerminalRecordsTheVerdict: C13 is the only writer
+// of a verdict it converges on, so that write must count foreman_tasks_total
+// by result and emit task.terminal with the task identity — a settle observed
+// on neither face leaves the result invisible.
 func TestConvergeLeaseRefusedTerminalRecordsTheVerdict(t *testing.T) {
 	for _, result := range []registry.Result{registry.ResultCompleted, registry.ResultFailed} {
 		t.Run(string(result), func(t *testing.T) {
@@ -449,12 +448,11 @@ func TestConvergeLeaseRefusedTerminalRecordsTheVerdict(t *testing.T) {
 	}
 }
 
-// TestSettleReplayedTerminalRecordsTheVerdict (AC-10,
-// TC-tech-observability-02): the recovery drain is a terminal writer of its
-// own — a rebuilt entry carries no verdict, so the replayed report is the only
-// source of one. That settle must reach both observation faces like every
-// other terminal write; counted but unlogged, the replayed result sits off the
-// single-task log chain (§9.1).
+// TestSettleReplayedTerminalRecordsTheVerdict: the recovery drain is a
+// terminal writer of its own — a rebuilt entry carries no verdict, so the
+// replayed report is the only source of one. That settle must reach both
+// observation faces like every other terminal write; counted but unlogged, the
+// replayed result sits off the single-task log chain.
 func TestSettleReplayedTerminalRecordsTheVerdict(t *testing.T) {
 	for _, ep := range []Endpoint{EPComplete, EPFail, EPCancelAck} {
 		t.Run(string(ep), func(t *testing.T) {

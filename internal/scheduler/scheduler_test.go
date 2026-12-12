@@ -819,8 +819,7 @@ func TestOnClaimCreatesSecretJobAndEntry(t *testing.T) {
 // TestClaimKeepsLeaseRenewedDuringJobCreate guards the claim path's second
 // registry write against a lost update: the claim's snapshot predates the Job
 // create, so re-Putting that snapshot wholesale would revert lease_keep_until
-// behind the LeaseKeeper's last renewal, i.e. behind exactly the advance
-// TC-tech-lease-01 asserts.
+// behind the LeaseKeeper's last renewal.
 func TestClaimKeepsLeaseRenewedDuringJobCreate(t *testing.T) {
 	f := newFixture(t)
 	renewed := testNow.Add(2 * time.Minute)
@@ -2950,7 +2949,7 @@ func newLogScheduler(t *testing.T, f *fixture, level slog.Level) *bytes.Buffer {
 	return buf
 }
 
-// TestJobCreateFailedLogsPhaseForSecretStep (AC-10, TC-tech-observability-03):
+// TestJobCreateFailedLogsPhaseForSecretStep:
 // a claim whose CreateSecret fails records job.create_failed with
 // phase=secret, and the task keeps its settlement event
 // task.failed_compensated on the same chain (ADR-027: the two coexist). The
@@ -2993,7 +2992,7 @@ func TestJobCreateFailedLogsPhaseForSecretStep(t *testing.T) {
 	}
 }
 
-// TestJobCreateFailedLogsPhaseForJobStep (AC-10, TC-tech-observability-03): a
+// TestJobCreateFailedLogsPhaseForJobStep: a
 // claim whose CreateJob fails records phase=job — the credential Secret was
 // created, the Job object was not — with the same settlement event alongside.
 func TestJobCreateFailedLogsPhaseForJobStep(t *testing.T) {
@@ -3057,7 +3056,7 @@ func TestOnClaimStaleClearResidueFailsInSecretPhase(t *testing.T) {
 	}
 }
 
-// TestJobCreateStepTraceAtDebug (AC-10, TC-tech-observability-03 步骤 5): at
+// TestJobCreateStepTraceAtDebug: at
 // FOREMAN_LOG_LEVEL=debug the claim chain traces its five steps in order, each
 // with its own duration and without repeating the failure's error field.
 func TestJobCreateStepTraceAtDebug(t *testing.T) {
@@ -3109,7 +3108,7 @@ func TestJobCreateStepTraceIncludesFailedStep(t *testing.T) {
 	}
 }
 
-// TestJobCreateStepSilentAtInfoLevel (AC-10, TC-tech-observability-03 步骤 4):
+// TestJobCreateStepSilentAtInfoLevel:
 // the step trace is debug-only — the default level keeps it out of the log
 // while the job.created line (the positive anchor) still lands.
 func TestJobCreateStepSilentAtInfoLevel(t *testing.T) {
@@ -3293,7 +3292,7 @@ func TestOnClaimDropsAffinityForSaturatedNode(t *testing.T) {
 	}
 }
 
-// TestTaskEventsCarryIdentity (AC-10, TC-tech-observability-02): every task
+// TestTaskEventsCarryIdentity: every task
 // event row carries task_id, job_name and daemon_id, so one task's chain can
 // be followed by its identifier alone. The daemon identity is a key even when
 // unknown (empty value), never an absent one.

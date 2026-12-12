@@ -86,7 +86,7 @@ const (
 )
 
 // forwardEndpoints pre-initializes the forward series so the metric family
-// is visible from process start (TC-tech-observability-01 greps names).
+// is visible from process start (TestMetricsExposeAllDesignedNames pins the names).
 var forwardEndpoints = []string{
 	"start", "progress", "messages", "usage", "complete", "fail",
 	"cancel-ack", "session", "wait-local-directory", ForwardAgentAPI,

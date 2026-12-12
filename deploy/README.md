@@ -967,7 +967,7 @@ a deployer should plan for:
   providers;
 - two Jobs of the same workspace on one node no longer contend for a profile
   directory: each has its own volume, so the same-node concurrency that
-  `TC-tech-cache-02` exercises is available again.
+  `TC11` exercises is available again.
 
 The credential volume is now the profile's bound. The reference template sizes
 it `512Mi`, up from `16Mi` while the profile lived on the node: the old bound

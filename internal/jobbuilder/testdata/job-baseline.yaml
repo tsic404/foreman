@@ -1,23 +1,23 @@
-# TC-tech-job-01 / AC-20 的权威回归基线；**其 Job 文档 = 随仓发布的参考模板内容的唯一权威源**
+# 参考模板的权威回归基线（逐字比对见 tests/acceptance/regression_job_01_baseline_test.go）；**其 Job 文档 = 随仓发布的参考模板内容的唯一权威源**
 # （部署清单把本文件的 Job 文档发布为 ConfigMap `foreman-job-template` 的 `job-overlay.yaml`；模板为必选部署物，ADR-030）。
 # 参考模板内容的逐条约定：
 #   · `<job-image>` **逐字保留**在三处容器 `image`（agent / omp / prepare；消费面见 02-contracts.md §8.3）；
 #   · `omp` 由 `omp` init 容器在启动期按架构下载并校验后落到 `agent-bin` 卷，agent 容器以单文件挂载取到
 #     `MULTICA_OMP_PATH` 取值处（镜像不再内置 omp；init 耗时计入 FOREMAN_JOB_BOOT_TIMEOUT）；
-#   · `<preferred node>` **识别位属参考模板内容**（软亲和的取值/删除对象；缺该位则 AC-25 / AC-26 无判定对象）——
-#     由 TC-tech-job-01 步骤 3a 的「CM 内容自证」断言。
+#   · `<preferred node>` **识别位属参考模板内容**（软亲和的取值/删除对象；缺该位则软亲和判据无判定对象）——
+#     由 tests/acceptance/regression_job_01_baseline_test.go 的「CM 内容自证」断言。
 #   · `metadata.name` 是**名字格式**（模板表达，ADR-034）：参考模板取 `fm-<task_id>`，A1.2 在副本上写终值；
 #     名字不承担身份——`foreman.tsic.top/daemon-id`（pod 标签）才是 `MULTICA_DAEMON_ID` 的 fieldRef 来源。
 # 占位符替换规则见 02-contracts.md §8.3。**条件块不在基线内**：触发上下文注解（issue-id /
 # issue-identifier / autopilot-run-id / chat-session-id）由 A1.2 先清 `foreman.tsic.top/*` 域再按字段增删 ⇒ CM 写不写都不影响产物，
-# 故基线（= CM 字面）不含；归一化时从实际对象删除，形状由 TC-tech-job-01（issue 触发分支）与 TC-tech-job-04（**首跑**分支）单独断言。
-# **软亲和项在渲染面上的取舍（取值 → 恰一项 / 不满足条件 → 删项并上收空结构）由 TC-tech-job-01 步骤 3b 与 TC-tech-cache-05/06 断言（ADR-015）。**
+# 故基线（= CM 字面）不含；归一化时从实际对象删除，形状由 tests/acceptance/regression_job_01_baseline_test.go（issue 触发分支）与 TC03（**首跑**分支）单独断言。
+# **软亲和项在渲染面上的取舍（取值 → 恰一项 / 不满足条件 → 删项并上收空结构）由 tests/acceptance/regression_job_01_baseline_test.go 与 TC09 断言（ADR-015）。**
 # `prepare` 的 chown 目标含 `/state/workspaces`（ADR-011 / AC-13 的属主面；由 tests/acceptance/tc_job_11_permission_boundary_test.go 的字面断言锁定）。
 # **daemon profile 归每个 Job 独占**（ADR-059）：profile 目录建在该 Job 的凭据卷里，节点 home 面不出现 profile 目录与令牌；
 # profile 相对状态不跨任务续用。该事实的固定声明同时出现在部署说明（deploy/README.md）与本模板 prepare 的启动输出（每个任务 Job 的启动日志）里，两处逐字相同。
 # prepare 仍自愈节点面的两个目录位（`.multica` 与其 `profiles` 挂载点父目录）：它们不在凭据卷内，被普通文件占用时 agent 容器的挂载建不起来；
 # prepare 在 agent 容器创建前运行、又不挂该路径，是唯一能修的位置。
-# 修订参考模板时：基线夹具与部署清单两处必须同 PR 同步（同一份字面，AC-20 断言逐字一致）。
+# 修订参考模板时：基线夹具与部署清单两处必须同 PR 同步（同一份字面，基线断言逐字一致）。
 # 末段 Secret 文档是该夹具的**凭据回归面**，不是模板内容（模板 = 单份 `batch/v1 Job`）。
 apiVersion: batch/v1
 kind: Job
@@ -66,7 +66,7 @@ spec:
       tolerations:
         - { key: unreachable, operator: Exists, effect: NoExecute }
         - { key: maybe_unreachable, operator: Exists, effect: NoExecute }
-      affinity:                                   # 参考模板内容的一部分：软亲和识别位（TC-tech-job-01 步骤 3a 自证）
+      affinity:                                   # 参考模板内容的一部分：软亲和识别位（基线比对自证）
         nodeAffinity:
           preferredDuringSchedulingIgnoredDuringExecution:
             - weight: 100
