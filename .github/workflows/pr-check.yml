@@ -3,16 +3,18 @@
 # the only thing that publishes anything — a release run never waits on this
 # workflow, and editing this file can never change what a release does.
 #
-# Two jobs, parallel and independent. `check` is the gate the owner asked for
-# (build + tests); `image` proves the Containerfile and the two-platform build
-# still work before merge. Kept apart so that a slow emulated arm64 leg, or a
-# registry hiccup while pulling the base image, cannot hide a failing unit
-# test — and so a failing test cannot hide a broken image build.
+# Three jobs, parallel and independent. `check` is the gate the owner asked for
+# (build + tests); `coverage` turns the statement-coverage floor into a verdict
+# instead of a number a person has to read; `image` proves the Containerfile and
+# the two-platform build still work before merge. Kept apart so that a slow
+# emulated arm64 leg, or a registry hiccup while pulling the base image, cannot
+# hide a failing unit test — and so a failing test cannot hide a broken image
+# build.
 #
 # The workflow is read-only: `contents: read` is the whole permission surface,
 # no step logs in anywhere, and the image step has no delivery output, so a PR
 # check cannot publish even by accident (a PR check holds no credential to
-# publish with). That is also why both jobs run on hosted runners: unreviewed
+# publish with). That is also why every job runs on a hosted runner: unreviewed
 # PR code does not execute inside the tailnet. If an image build ever has to
 # run there, switch `runs-on` to the release line's runner variable
 # (vars.FOREMAN_RELEASE_RUNNER).
@@ -74,6 +76,95 @@ jobs:
         # lists unformatted files, so it would gate on something else than the
         # build + tests asked for here.
         run: go test -race ./...
+
+  coverage:
+    # The PR-side half of the coverage work: a change must show the statement
+    # coverage it gains or loses, and a number below the floor must fail this
+    # check rather than be read off a green log by a person. The command is the
+    # one frozen for local use (TSI-5116), so a contributor's local number and
+    # this job's number come from the same packages, the same mode and the same
+    # exclusions.
+    name: Coverage
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Measure statement coverage
+        # Production packages only — `./cmd/...` plus `./internal/...`, never
+        # `./...`: `tests/acceptance` drives a real cluster, which a hosted
+        # runner has no access to, so it must not be on this path. `-count=1`
+        # keeps a cached test binary from answering for this commit.
+        #
+        # A failing test fails this step and therefore the job: the exit status
+        # is the whole failure signal, with no `continue-on-error` and no
+        # `|| true` anywhere in this job.
+        run: |
+          set -euo pipefail
+          go test ./cmd/... ./internal/... \
+            -covermode=count \
+            -coverpkg=./cmd/...,./internal/... \
+            -coverprofile=cov.out \
+            -count=1
+
+      - name: Enforce the statement-coverage floor
+        # The ratio is computed from the profile, not from `go tool cover -func`'s
+        # printed total: the gate has to leave out the two test-support packages
+        # (`internal/catalog/catalogtest`, `internal/environment/environmenttest`;
+        # 116 statements when the scope was frozen) and a printed percentage
+        # cannot be carved that way. A test-support package added later has to be
+        # added to that list too, or it silently joins the ratio.
+        #
+        # With `-coverpkg` the profile carries one block per test binary that
+        # reaches it, so the same `file:range` appears many times and the counts
+        # add up. Summing the lines as they come would count one statement once
+        # per binary; each block identity is folded once here instead.
+        #
+        # The verdict is integer arithmetic — `covered*100 >= total*80` — so an
+        # exact 80.0% passes, 79.99% fails, and no rounding step can turn a
+        # sub-floor number green.
+        run: |
+          set -euo pipefail
+          floor=80
+          status=0
+          awk -v floor="$floor" '
+            $1 ~ /^mode:/ { next }
+            $1 ~ /^github\.com\/tsic404\/foreman\/internal\/(catalog\/catalogtest|environment\/environmenttest)\// {
+              support[$1] = $2
+              next
+            }
+            {
+              statements[$1] = $2
+              count[$1] += $3
+            }
+            END {
+              for (block in statements) {
+                total += statements[block]
+                if (count[block] > 0) covered += statements[block]
+              }
+              for (block in support) excluded += support[block]
+              if (total == 0) {
+                print "::error title=Coverage::the profile measured no in-scope statements"
+                exit 1
+              }
+              printf "excluded packages (test support only): internal/catalog/catalogtest, internal/environment/environmenttest\n"
+              printf "excluded statements: %d\n", excluded
+              printf "covered statements: %d\n", covered
+              printf "statements in scope: %d\n", total
+              printf "statement coverage: %.2f%% (floor %d%%)\n", covered * 100 / total, floor
+              if (covered * 100 < total * floor) {
+                printf "::error title=Coverage below the floor::%d of %d statements = %.2f%%, below %d%%\n", covered, total, covered * 100 / total, floor
+                exit 1
+              }
+              printf "verdict: at or above the %d%% floor\n", floor
+            }
+          ' cov.out >coverage-report.txt || status=$?
+          cat coverage-report.txt
+          { printf '### Statement coverage\n\n```\n'; cat coverage-report.txt; printf '```\n'; } >>"$GITHUB_STEP_SUMMARY"
+          exit "$status"
 
   image:
     name: Image build (no push)

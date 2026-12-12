@@ -19,6 +19,7 @@ Outside the release path, a pull request into `main` is checked by
 | Job | What it decides |
 |---|---|
 | `check` | `go build ./...`, the acceptance-matrix census, and `go test -race ./...` |
+| `coverage` | statement coverage of `./cmd/...` and `./internal/...` is at least 80% (test-support packages excluded); a failing test also fails the job |
 | `image` | the Containerfile builds for both platforms; nothing is pushed (`--output type=cacheonly`) |
 | `carrier` | the pinned rsbx digest is the code default and the carrier still carries the musl runtime its CLIs link |
 
