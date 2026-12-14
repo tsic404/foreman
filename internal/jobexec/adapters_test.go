@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/tsic404/foreman/internal/attempt"
+	"github.com/tsic404/foreman/internal/jobgit"
 )
 
 // writeTLSMaterial writes one environment's projected material: a trust
@@ -791,6 +792,77 @@ func TestRenderSessionConfigNamesTheAgentBackend(t *testing.T) {
 		if got != want {
 			t.Errorf("backend %q launcher variable = %q, want %q", backend, got, want)
 		}
+	}
+}
+
+// TestSessionEnvNamesTheGitRuntimeLibraries pins the loader path the Job's git
+// runtime needs: the tree is built for musl with its libraries beside it, so a
+// session started without naming that directory cannot start git.real at all.
+// The inherited loader path, when there is one, stays in charge and the tree's
+// directory is searched after it.
+func TestSessionEnvNamesTheGitRuntimeLibraries(t *testing.T) {
+	settings := Settings{CLIDir: "/run/foreman/clis", Home: "/run/foreman/home"}
+	settings.SessionDir = t.TempDir()
+	binding := testBinding(t)
+
+	t.Setenv(jobgit.EnvLibDir, "")
+	for _, entry := range sessionEnv(binding, settings, "") {
+		if strings.HasPrefix(entry, "LD_LIBRARY_PATH=") {
+			t.Fatalf("a Job without a git runtime names a loader path: %q", entry)
+		}
+	}
+
+	t.Setenv(jobgit.EnvLibDir, "/run/foreman/runtime/git/lib")
+	t.Setenv("LD_LIBRARY_PATH", "/opt/agent/lib")
+	var got string
+	for _, entry := range sessionEnv(binding, settings, "") {
+		if strings.HasPrefix(entry, "LD_LIBRARY_PATH=") {
+			got = strings.TrimPrefix(entry, "LD_LIBRARY_PATH=")
+		}
+	}
+	if got != "/opt/agent/lib:/run/foreman/runtime/git/lib" {
+		t.Errorf("LD_LIBRARY_PATH = %q, want the inherited path and then the git runtime's libraries", got)
+	}
+}
+
+// TestStartSessionHandsTheGitRuntimeLibrariesToTheSessionProcess judges the
+// value the session process actually receives, not the helper's own return:
+// naming the directory in sessionEnv is worth nothing if startSession does not
+// hand it to the process that starts the daemon.
+func TestStartSessionHandsTheGitRuntimeLibrariesToTheSessionProcess(t *testing.T) {
+	env := adapterEnv(t, recordingSessionCarrier)
+	envFile := filepath.Join(t.TempDir(), "session-env")
+	env["FOREMAN_TEST_SESSION_ENV"] = envFile
+	env[jobgit.EnvLibDir] = "/run/foreman/runtime/git/lib"
+	withEnv(t, env)
+
+	settings, err := LoadSettings()
+	if err != nil {
+		t.Fatalf("LoadSettings: %v", err)
+	}
+	binding := testBinding(t)
+	target, err := resolveSessionTarget(binding, settings)
+	if err != nil {
+		t.Fatalf("resolveSessionTarget: %v", err)
+	}
+	record, started, err := startSession(binding, settings, target, "generation-1")
+	if err != nil || !started {
+		t.Fatalf("startSession: started=%v err=%v", started, err)
+	}
+	t.Cleanup(func() { _ = stopProcess(record.PID, 5*time.Second) })
+
+	var got string
+	for _, line := range waitForLines(t, envFile) {
+		if strings.HasPrefix(line, "LD_LIBRARY_PATH=") {
+			got = strings.TrimPrefix(line, "LD_LIBRARY_PATH=")
+		}
+	}
+	last := got
+	if i := strings.LastIndex(got, ":"); i >= 0 {
+		last = got[i+1:]
+	}
+	if last != "/run/foreman/runtime/git/lib" {
+		t.Fatalf("the session process's LD_LIBRARY_PATH = %q, want it to reach %q", got, "/run/foreman/runtime/git/lib")
 	}
 }
 

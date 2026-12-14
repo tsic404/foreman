@@ -28,6 +28,7 @@ func ageTree(t *testing.T, root string, at time.Time) {
 
 func TestTechMultiWS04NodeStatePartitioned(t *testing.T) {
 	root := t.TempDir()
+	sealNodeRoot(t, root)
 	old := time.Now().Add(-2 * time.Hour)
 	fresh := time.Now()
 
@@ -164,6 +165,7 @@ func TestTechMultiWS04SymlinkDoesNotCrossWorkspaces(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
+			sealNodeRoot(t, root)
 			writeAt(t, root, "workspaces/ws-b/task-old/work/file.txt", time.Now().Add(-tc.age))
 			ageTree(t, filepath.Join(root, "workspaces/ws-b/task-old"), time.Now().Add(-tc.age))
 
@@ -207,6 +209,7 @@ func TestTechMultiWS04SymlinkDoesNotCrossWorkspaces(t *testing.T) {
 // an entry of the workspace the link resolves to.
 func TestTechMultiWS04TaskRootsLinkDoesNotCrossWorkspaces(t *testing.T) {
 	root := t.TempDir()
+	sealNodeRoot(t, root)
 	old := time.Now().Add(-400 * time.Hour)
 	// The target is ws-b's partitioned home: no other rule reclaims it, so
 	// only a task-root deletion through the link could remove it.
@@ -247,6 +250,7 @@ func TestTechMultiWS04TaskRootsLinkDoesNotCrossWorkspaces(t *testing.T) {
 // the other workspace nor the rest of its own rules.
 func TestTechMultiWS04QuiesceIsPerWorkspace(t *testing.T) {
 	root := t.TempDir()
+	sealNodeRoot(t, root)
 	old := time.Now().Add(-1000 * time.Hour)
 	for _, ws := range []string{"ws-a", "ws-b"} {
 		writeAt(t, root, "workspaces/"+ws+"/task-old/work/file.txt", old)

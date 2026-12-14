@@ -169,3 +169,27 @@ its own non-success class — only a read-back that shows the requested runtime
 is reported as applied (02-contracts.md V2-C02, V2-C16).
 Re-verify when upstream changes these routes, the `AgentResponse` binding
 fields, or the `UpdateAgentRequest` runtime field.
+
+## Node task root and linked worktrees (V2-C31, TC09, TC11)
+
+Premise: the task's environment root under the daemon's workspaces root is
+discoverable from the daemon's own index, so an observation can name the
+attempt's environment without deriving a directory name; and the attempt's
+repository is a linked worktree registered in the shared bare repo. Verified
+against `multica-ai/multica@35b54a37` (`v0.13.0`).
+
+| Fact | Anchor |
+|---|---|
+| `ResolveRootDir` freezes the task's environment root in `<WorkspacesRoot>/.task_roots/<sha256(workspaceID + "\x00" + taskID)[:32]>/root.json`, whose record carries `workspace_id`, `task_id` and the resolved `relative_path`; the proposal is `<workspace slug>-<taskKey(workspaceID)>/<issue identifier>-<taskKey(taskID)>`, but the record is authoritative when readable labels change | `server/internal/daemon/execenv/root_identity.go` → `ResolveRootDir`, `taskRootRecord`, `readTaskRootRecord`, `validateTaskRootRecord` |
+| `taskKey` is the **last 12 hex chars** of the id without dashes (`taskKeyLen`), and `readablePathSegment` bounds the label at 23 characters before appending `-<key>`; an environment root is therefore a readable prefix plus a short id, never the raw task id | `server/internal/daemon/execenv/git.go` → `taskKey`, `shortID`; `server/internal/daemon/execenv/execenv.go` → `readablePathSegment`, `PredictRootDir` |
+| A prepared environment's workdir is `<env root>/workdir`; a repo checkout materialises as a linked worktree at `<workdir>/<repo-name>` whose `.git` names `<bare repo>/worktrees/<entry>`, and that entry's `commondir` resolves to the bare repo | `server/internal/daemon/execenv/execenv.go` → `Prepare` (the `workDir` assignment); `server/internal/daemon/repocache/cache.go` → the `worktree add` invocation |
+| The `worktree add` argument list is `<worktreePath> <baseRef>`: the worktree path is the first positional after the subcommand, and the last argument is the base ref | `server/internal/daemon/repocache/cache.go` → the `worktree add` invocation |
+| The daemon removes a clone destination on its own error paths after the git process returns, outside any lock a Job-side wrapper could hold | `server/internal/daemon/repocache/cache.go` → the clone error cleanup path |
+
+**Scope of the premise.** These anchors let an observation find the attempt's
+environment and its registration. They do not make the directory name an
+identity: two tasks can share a proposed prefix, and the record is the only
+statement of the resolved path. A missing or unreadable record therefore
+blocks the judgement rather than falling back to a name.
+Re-verify when upstream changes the task-root index, the readable segment
+rule, or the worktree layout.

@@ -35,6 +35,7 @@ type tcCache07Event struct {
 func tcCache07Config(root string, maxBytes int64) gc.Config {
 	return gc.Config{
 		StateRoot:     root,
+		Node:          "node-1",
 		CacheTTL:      720 * time.Hour,
 		TaskDirTTL:    168 * time.Hour,
 		CacheMaxBytes: maxBytes,
@@ -138,6 +139,7 @@ func tcCache07TreeBytes(t *testing.T, path string) int64 {
 // on disk after the reclaim — not the pre-reclaim scan total.
 func TestCache07ReportsBytesAfterLRU(t *testing.T) {
 	root := t.TempDir()
+	sealNodeRoot(t, root)
 	tcCache07Write(t, root, map[string]string{
 		"workspaces/.repos/ws-1/old.git/HEAD":   "0123456789", // 10 bytes, least recently used
 		"workspaces/.repos/ws-1/young.git/HEAD": "abcdefghij", // 10 bytes
@@ -171,6 +173,7 @@ func TestCache07ReportsBytesAfterLRU(t *testing.T) {
 // measurement, and it says zero.
 func TestCache07EmptyCacheIsMeasuredZero(t *testing.T) {
 	root := t.TempDir()
+	sealNodeRoot(t, root)
 	tcCache07Age(t, root, 2*time.Hour) // outside the quiesce window
 
 	_, event := tcCache07Round(t, root, gc.DefaultCacheMaxBytes)
@@ -187,6 +190,7 @@ func TestCache07EmptyCacheIsMeasuredZero(t *testing.T) {
 // zero as an empty cache.
 func TestCache07SkippedRoundIsNotMeasured(t *testing.T) {
 	root := t.TempDir()
+	sealNodeRoot(t, root)
 	tcCache07Write(t, root, map[string]string{
 		"workspaces/.repos/ws-1/a.git/HEAD": "0123456789",
 	})
@@ -216,6 +220,7 @@ func TestCache07IncompleteScanIsNotMeasured(t *testing.T) {
 		t.Skip("an unreadable cache entry cannot fail a root-owned walk")
 	}
 	root := t.TempDir()
+	sealNodeRoot(t, root)
 	tcCache07Write(t, root, map[string]string{
 		"workspaces/.repos/ws-1/good.git/HEAD":           "0123456789",            // 10 bytes, readable
 		"workspaces/.repos/ws-1/broken.git/HEAD":         "0123456789",            // 10 bytes, readable
@@ -258,6 +263,7 @@ func TestCache07IncompleteScanIsNotMeasured(t *testing.T) {
 // byte total it produced is a lower bound, not a measurement.
 func TestCache07CancelledScanIsNotMeasured(t *testing.T) {
 	root := t.TempDir()
+	sealNodeRoot(t, root)
 	tcCache07Write(t, root, map[string]string{
 		"workspaces/.repos/ws-1/a.git/HEAD": "0123456789",
 		"workspaces/.repos/ws-1/b.git/HEAD": "abcdefghij",

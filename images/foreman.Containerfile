@@ -47,6 +47,38 @@ RUN set -eux; \
     g++ -O2 -o /probe /probe.cc; \
     /probe --version
 
+# The fixed Job's daemon execs git itself, and the pinned rsbx carrier carries
+# no git (the Carrier runtime job in pr-check.yml records that). The Job
+# therefore ships its own git tree. The carrier is an Alpine musl runtime, so
+# this stage is Alpine whatever the control-plane base becomes: it collects the
+# binary, its subcommands and the libraries they need for that musl runtime.
+# The Job's init container copies the tree into the runtime volume;
+# internal/jobgit routes only the daemon's own calls into it.
+#
+# Alpine wires the tree's programs to a sibling bin/git. In the Job that name is
+# the wrapper (PATH's git), so a program that still names it runs the wrapper
+# instead of the real binary, and the carrier, which carries no git, answers the
+# exec with nothing. Every program is therefore pointed at git.real: the tree
+# resolves its own subcommands and transport helpers locally, never through PATH
+# and never through a binary the carrier does not have. The two checks after the
+# retarget fail the build if a program escapes the tree again.
+FROM alpine:3.20 AS jobgit
+RUN set -eux; \
+    apk add --no-cache git; \
+    mkdir -p /out/bin /out/libexec /out/lib; \
+    cp /usr/bin/git /out/bin/git.real; \
+    cp -a /usr/libexec/git-core /out/libexec/git-core; \
+    for program in /out/libexec/git-core/*; do \
+      if [ -L "$program" ] && [ "$(readlink "$program")" = "../../bin/git" ]; then \
+        ln -sfn ../../bin/git.real "$program"; \
+      fi; \
+    done; \
+    test "$(readlink -f /out/libexec/git-core/git-index-pack)" = /out/bin/git.real; \
+    test "$(readlink -f /out/libexec/git-core/git-upload-pack)" = /out/bin/git.real; \
+    cp -aL /usr/lib/. /out/lib/; \
+    cp -aL /lib/. /out/lib/
+
+
 FROM ${BASE_IMAGE}
 
 ARG TARGETARCH
@@ -87,6 +119,8 @@ COPY rsbx-remote-linux-${TARGETARCH} /usr/local/bin/rsbx-remote
 COPY foreman-job-register-linux-${TARGETARCH} /usr/local/bin/foreman-job-register
 COPY foreman-job-runner-linux-${TARGETARCH} /usr/local/bin/foreman-job-runner
 COPY foreman-job-slots-linux-${TARGETARCH} /usr/local/bin/foreman-job-slots
+COPY foreman-job-git-linux-${TARGETARCH} /usr/local/bin/foreman-job-git
+COPY --from=jobgit /out /usr/local/lib/foreman-git
 
 USER 1000:1000
 ENTRYPOINT ["/usr/local/bin/foreman"]

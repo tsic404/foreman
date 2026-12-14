@@ -104,7 +104,7 @@ jobs:
           # Job adapters ride the same image; the Job carrier is rsbx and
           # carries none of them.
           for arch in amd64 arm64; do
-            for cmd in foreman foreman-job foreman-gc foreman-job-cli rsbx-remote foreman-job-register foreman-job-runner foreman-job-slots; do
+            for cmd in foreman foreman-job foreman-gc foreman-job-cli rsbx-remote foreman-job-register foreman-job-runner foreman-job-slots foreman-job-git; do
               CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath \
                 -ldflags "-s -w -X main.version=$VERSION" \
                 -o "dist/${cmd}-linux-${arch}" "./cmd/${cmd}"

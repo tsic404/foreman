@@ -51,17 +51,36 @@ type Config struct {
 // Binding is the immutable input snapshot one fixed Job starts from. It
 // carries references, never Secret values.
 type Binding struct {
-	AttemptID      string `json:"attempt_id"`
-	TaskID         string `json:"task_id"`
-	SourceID       string `json:"source_id,omitempty"`
-	WorkspaceID    string `json:"workspace_id"`
-	AgentID        string `json:"agent_id"`
-	DaemonID       string `json:"daemon_id"`
-	JobRuntimeID   string `json:"job_runtime_id"`
-	EnvironmentID  string `json:"environment_id"`
-	Endpoint       string `json:"endpoint"`
-	TLSRef         string `json:"tls_ref,omitempty"`
-	StateRoot      string `json:"state_root"`
+	AttemptID     string `json:"attempt_id"`
+	TaskID        string `json:"task_id"`
+	SourceID      string `json:"source_id,omitempty"`
+	WorkspaceID   string `json:"workspace_id"`
+	AgentID       string `json:"agent_id"`
+	DaemonID      string `json:"daemon_id"`
+	JobRuntimeID  string `json:"job_runtime_id"`
+	EnvironmentID string `json:"environment_id"`
+	Endpoint      string `json:"endpoint"`
+	TLSRef        string `json:"tls_ref,omitempty"`
+	StateRoot     string `json:"state_root"`
+	// SchemaVersion is the binding schema this claim froze. Zero is the
+	// pre-upgrade binding every released renderer and supervisor accepts; 2
+	// adds the node cache projection and the frozen supervisor image, which
+	// those older components reject by field. A scheduler crosses the boundary
+	// only when the deployment declares the supervisors already upgraded
+	// (FOREMAN_FIXED_BINDING_SCHEMA, V2-C08).
+	SchemaVersion int `json:"schema_version,omitempty"`
+	// NodeStateRoot is the node state root this attempt's Job projects for the
+	// shared bare-repo cache and its attempts' worktrees (V2-C31). It is frozen
+	// at claim time with the rest of the binding (V2-C08): a persisted attempt
+	// re-rendered on another instance or after the deployment moved its root
+	// keeps this projection, and only a new attempt takes the new value. It is
+	// a separate authorization from StateRoot, the environment's remote root.
+	NodeStateRoot string `json:"node_state_root,omitempty"`
+	// RuntimeImage is the Job supervisor image this claim froze when the node
+	// cache is projected. It is an input, not a rendering-instance setting: a
+	// rollback that repoints the deployment cannot make an older supervisor
+	// run a spec it does not know.
+	RuntimeImage   string `json:"runtime_image,omitempty"`
 	EnvironmentGen string `json:"environment_generation,omitempty"`
 	// EnvironmentIdentity is the target identity the environment's verification
 	// observed. The Job-side ready check must match it against a fresh read of
@@ -125,6 +144,12 @@ func ValidDigest(digest string) bool {
 
 // Validate checks the closure the fixed Job relies on. The two CLIs are the
 // whole preparation set: one Multica CLI and the selected Agent's CLI.
+//
+// NodeStateRoot is deliberately not required. A binding persisted before the
+// node cache projection existed carries none, and V2-C08 freezes inputs rather
+// than backfilling them: such an attempt renders the pre-upgrade layout (no
+// hostPath, no MULTICA_WORKSPACES_ROOT) instead of being re-frozen with the
+// renderer's current configuration. Every newly frozen binding sets it.
 func (b Binding) Validate() error {
 	for name, value := range map[string]string{
 		"attempt id": b.AttemptID, "task id": b.TaskID, "workspace id": b.WorkspaceID,
@@ -136,6 +161,14 @@ func (b Binding) Validate() error {
 		if strings.TrimSpace(value) == "" {
 			return fmt.Errorf("%s is required", name)
 		}
+	}
+	switch {
+	case b.SchemaVersion >= 2 && strings.TrimSpace(b.NodeStateRoot) == "":
+		return fmt.Errorf("binding schema %d projects the node cache but names no node state root", b.SchemaVersion)
+	case b.SchemaVersion >= 2 && strings.TrimSpace(b.RuntimeImage) == "":
+		return fmt.Errorf("binding schema %d projects the node cache but freezes no supervisor image", b.SchemaVersion)
+	case b.SchemaVersion < 2 && strings.TrimSpace(b.NodeStateRoot) != "":
+		return fmt.Errorf("binding schema %d carries a node state root the released renderer and supervisor reject", b.SchemaVersion)
 	}
 	if len(b.CLIs) != 2 {
 		return fmt.Errorf("exactly two CLI artifacts are required, got %d", len(b.CLIs))

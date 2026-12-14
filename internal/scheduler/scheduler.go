@@ -952,8 +952,11 @@ func (s *Scheduler) onClaimFor(ctx context.Context, sourceID, workspaceID string
 		e.EnvironmentID = binding.EnvironmentID
 		e.EnvironmentSlotID = binding.SlotID
 		environmentReserved = true
+		// The node cache projection is a schema gate, not a default: until the
+		// deployment declares its supervisors upgraded, a new claim freezes
+		// the pre-upgrade layout every released component accepts (V2-C08).
 		spec, fixed, specErr := fixedAttemptSpec(e, binding,
-			s.cfg.JobImage, s.cfg.JobServerURL, s.cfg.CLIBudgetBytes)
+			s.cfg.JobImage, s.cfg.JobRuntimeImage, s.cfg.JobServerURL, s.cfg.CLIBudgetBytes, s.cfg.FixedNodeStateRoot())
 		if specErr != nil {
 			s.log.WarnContext(ctx, "task.fixed_placement_incomplete",
 				"task_id", e.TaskID, "environment_id", binding.EnvironmentID, "err", specErr.Error())
@@ -3804,6 +3807,7 @@ func jobbuilderEntry(e registry.TaskEntry) jobbuilder.TaskEntry {
 		RuntimeProfileID:  profileID,
 		ClaimedAt:         e.ClaimedAt,
 		Attempt:           e.Attempt,
+		JobName:           e.JobName,
 		PriorSessionID:    e.PriorSessionID,
 		AgentName:         e.AgentName,
 		ProjectID:         e.ProjectID,

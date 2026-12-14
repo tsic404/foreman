@@ -33,10 +33,16 @@ spec:
       tolerations:
         - operator: Exists
       terminationGracePeriodSeconds: 30
+      # The collector reclaims what the Job wrote. A fixed-render Job runs its
+      # carrier as UID 0 and creates the domain lock 0600, so a collector with
+      # another identity could neither open the lock nor remove the tree it
+      # guards; the default deployment therefore collects as the writing
+      # identity. DAC_OVERRIDE and FOWNER stay for trees a legacy template Job
+      # wrote under another user.
       securityContext:
-        runAsNonRoot: true
-        runAsUser: 1000
-        runAsGroup: 1000
+        runAsNonRoot: false
+        runAsUser: 0
+        runAsGroup: 0
         seccompProfile:
           type: RuntimeDefault
       containers:
@@ -90,12 +96,13 @@ spec:
               cpu: 500m
               memory: 256Mi
           securityContext:
-            runAsNonRoot: true
-            runAsUser: 1000
+            runAsNonRoot: false
+            runAsUser: 0
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
             capabilities:
               drop: ["ALL"]
+              add: ["DAC_OVERRIDE", "FOWNER"]
           volumeMounts:
             - name: state
               mountPath: /state

@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/tsic404/foreman/internal/attempt"
+	"github.com/tsic404/foreman/internal/jobgit"
 	"github.com/tsic404/foreman/internal/rsbxendpoint"
 )
 
@@ -266,22 +267,50 @@ func renderProbeConfig(settings Settings, binding attempt.Binding, target sessio
 	return b.String()
 }
 
-// carrierEnv gives the carrier the resolved trust bundle. It inherits the
-// process environment because the ssh transport resolves the deployer's own
-// configuration from it.
+// carrierEnv gives the carrier the resolved trust bundle and the Job's git
+// runtime library path. It inherits the process environment because the ssh
+// transport resolves the deployer's own configuration from it.
+//
+// The library path is the Job's own git tree, which the job builder projects
+// into the Pod as FOREMAN_JOB_GIT_LIBDIR. That tree's binaries are built for
+// musl with their libraries beside them, and the loader finds them only when a
+// session process names the directory. Without it the session cannot start
+// git.real at all: it exits during start-up, so the shared bare repo is never
+// taken (V2-C31).
 func carrierEnv(tlsPath string) []string {
 	env := os.Environ()
+	if libDir := strings.TrimSpace(os.Getenv(jobgit.EnvLibDir)); libDir != "" {
+		env = withPath(env, "LD_LIBRARY_PATH", libDir)
+	}
 	if tlsPath == "" {
 		return env
 	}
 	return append(env, "SSL_CERT_FILE="+tlsPath)
 }
 
-// sessionEnv is the real session's carrier environment: the trust bundle plus
-// the selected Agent backend's launcher path. The daemon runs as the local
-// entry and starts the Agent itself, so without this it searches PATH in the
-// Pod, where the downloaded artifact has no such name, and exits with "no
-// agent CLI found".
+// withPath returns env with value appended to the existing list for name, or
+// added when the variable is absent. A repeated variable is read from its first
+// occurrence, so the inherited value stays in charge and the added directory is
+// only searched later — the session keeps the Pod's own loader path and can
+// still reach the git tree's libraries.
+func withPath(env []string, name, value string) []string {
+	prefix := name + "="
+	for i, entry := range env {
+		if !strings.HasPrefix(entry, prefix) {
+			continue
+		}
+		merged := append([]string(nil), env[:i+1]...)
+		merged[i] = prefix + entry[len(prefix):] + ":" + value
+		return append(merged, env[i+1:]...)
+	}
+	return append(env, prefix+value)
+}
+
+// sessionEnv is the real session's carrier environment: the trust bundle, the
+// Job's git runtime library path and the selected Agent backend's launcher
+// path. The daemon runs as the local entry and starts the Agent itself, so
+// without the launcher it searches PATH in the Pod, where the downloaded
+// artifact has no such name, and exits with "no agent CLI found".
 func sessionEnv(binding attempt.Binding, settings Settings, tlsPath string) []string {
 	env := carrierEnv(tlsPath)
 	if name, value, ok := agentBackendEnv(binding, settings); ok {

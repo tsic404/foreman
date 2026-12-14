@@ -12,6 +12,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -63,6 +64,101 @@ func main() {
 	}
 }
 
+// undecidableSchema marks a binding the reader cannot interpret. It is not a
+// version: no renderer may treat the claim as compatible.
+const undecidableSchema = -1
+
+// pendingRow is one non-terminal claim the rollback drain check must see. A
+// claim is persisted before its Job exists, so the Job list alone cannot prove
+// that no schema-2 claim is left.
+type pendingRow struct {
+	TaskID string         `json:"task_id"`
+	State  registry.State `json:"state"`
+	Schema int            `json:"schema_version"`
+}
+
+// pendingProjection reduces the registry's entries to the claims that are not
+// terminal, with the schema their fixed binding froze.
+func pendingProjection(entries []registry.TaskEntry) []pendingRow {
+	rows := make([]pendingRow, 0, len(entries))
+	for _, entry := range entries {
+		if entry.State == registry.StateTerminal {
+			continue
+		}
+		// A claim with no binding predates the frozen render (schema 0). A
+		// frozen binding without a schema discriminator is a released claim, so
+		// it is schema 1: the released bytes carry no schema field and must
+		// stay continuable. Only a binding that does not identify its own claim
+		// is undecidable.
+		schema := 0
+		if len(entry.FixedAttempt) > 0 {
+			schema = 1
+			var probe struct {
+				SchemaVersion int    `json:"schema_version"`
+				DaemonID      string `json:"daemon_id"`
+				TaskID        string `json:"task_id"`
+			}
+			switch err := json.Unmarshal(entry.FixedAttempt, &probe); {
+			case err != nil:
+				schema = undecidableSchema
+			case probe.DaemonID == "":
+				schema = undecidableSchema
+			case probe.TaskID != "" && probe.TaskID != entry.TaskID:
+				schema = undecidableSchema
+			case probe.SchemaVersion > 1:
+				schema = probe.SchemaVersion
+			}
+		}
+		rows = append(rows, pendingRow{TaskID: entry.TaskID, State: entry.State, Schema: schema})
+	}
+	return rows
+}
+
+// runPending prints the non-terminal claims and the number that froze a schema-2
+// binding. It reads the shared state face, which is where a claim exists before
+// its Job does.
+func runPending(getenv func(string) string, out io.Writer) error {
+	stateCfg, err := state.LoadConfig(getenv)
+	if err != nil {
+		return err
+	}
+	if stateCfg.URL == "" {
+		return errors.New("FOREMAN_STATE_URL is required to read pending claims: a claim without a Job exists only in the shared state")
+	}
+	store, err := state.New(stateCfg)
+	if err != nil {
+		return err
+	}
+	entries, err := store.ListEntries(context.Background())
+	if err != nil {
+		return fmt.Errorf("list pending claims: %w", err)
+	}
+	encoder := json.NewEncoder(out)
+	encoder.SetIndent("", "  ")
+	return encoder.Encode(pendingReport(entries))
+}
+
+// pendingReport is the document the rollback drain check reads: the pending
+// claims, how many froze a schema-2 binding, and the claims behind the count.
+func pendingReport(entries []registry.TaskEntry) any {
+	rows := pendingProjection(entries)
+	schema2, undecidable := 0, 0
+	for _, row := range rows {
+		switch {
+		case row.Schema == undecidableSchema:
+			undecidable++
+		case row.Schema >= 2:
+			schema2++
+		}
+	}
+	return struct {
+		Pending        int          `json:"pending"`
+		Schema2Pending int          `json:"schema2_pending"`
+		Undecidable    int          `json:"undecidable"`
+		Items          []pendingRow `json:"items"`
+	}{Pending: len(rows), Schema2Pending: schema2, Undecidable: undecidable, Items: rows}
+}
+
 func run() error {
 	listen := flag.String("listen", ":8080", "HTTP address for the Job daemon face")
 	opsListen := flag.String("ops-listen", ":8081",
@@ -70,6 +166,9 @@ func run() error {
 	flag.Parse()
 
 	getenv := os.Getenv
+	if flag.Arg(0) == "pending" {
+		return runPending(getenv, os.Stdout)
+	}
 	started := time.Now()
 
 	// Configuration. Every loader is fail-fast: a bad value must be

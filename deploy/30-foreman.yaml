@@ -220,6 +220,13 @@ spec:
             # --- node-local state (ADR-005) ---
             - name: FOREMAN_STATE_ROOT
               value: "/var/lib/foreman"
+            # Which fixed binding a new claim freezes. "v1" is the pre-upgrade
+            # layout every released renderer and supervisor accepts; "v2" adds
+            # the node cache projection and the frozen supervisor image. The
+            # upgrade order and the rollback steps are in README
+            # "Release, upgrade and rollback".
+            - name: FOREMAN_FIXED_BINDING_SCHEMA
+              value: "v2"
             - name: FOREMAN_PREFER_NODE_REUSE
               value: "true"
             - name: FOREMAN_MAX_JOBS_PER_NODE

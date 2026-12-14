@@ -186,6 +186,8 @@ func TestResumeBinding__KeepsTheRemoteSessionEmpty(t *testing.T) {
 		WorkspaceID: "core", AgentID: "dev", DaemonID: "fm-" + attemptID,
 		JobRuntimeID: "runtime-job-1", EnvironmentID: frozen.EnvironmentID,
 		Endpoint: choice.Endpoint, TLSRef: choice.TLSRef, StateRoot: choice.StateRoot,
+		SchemaVersion: 2, NodeStateRoot: "/var/lib/foreman",
+		RuntimeImage:   "ghcr.io/tsic404/foreman@sha256:" + strings.Repeat("4", 64),
 		EnvironmentGen: choice.Generation, ResumeSessionID: priorSession,
 		SlotID: frozen.SlotID,
 		Image:  "ghcr.io/tsic404/rsbx", ImageDigest: "sha256:" + strings.Repeat("1", 64),

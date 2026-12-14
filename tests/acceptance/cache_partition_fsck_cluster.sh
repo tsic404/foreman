@@ -29,7 +29,7 @@
 # window begins at the Job's creation instant; a started task's begins at
 # `started_at`. The end of both is the `task.terminal` instant in Foreman's log.
 #
-#   TASK1=<id> TASK2=<id> [NODE=n] ./tc11_cache_02_cluster.sh
+#   TASK1=<id> TASK2=<id> [NODE=n] ./cache_partition_fsck_cluster.sh
 # Run it right after triggering the second task: it polls while the window is
 # open, which is the only moment the failing pod's log and exit code are
 # observable. A later run still judges from the projections, and reports the
@@ -57,6 +57,46 @@ POLL_SECONDS=${POLL_SECONDS:-5}
 # looks (settlement deletes the Job), so no capture overwrites another — the
 # verdict reads the richest set afterwards.
 EVIDENCE_DIR=${FOREMAN_CACHE_EVIDENCE:-$HOME/.foreman-cache-02-evidence}
+# The attempt's own environment, read from the daemon's frozen task root:
+# <domain>/.task_roots/<key>/root.json names the task and the relative path it
+# resolved, and the linked worktree lives at <env root>/workdir/<repo-name>.
+# The directory name is a readable prefix plus a short id, so it is never
+# guessed from the task id. Every failure is reported, never read as "no
+# worktree": a partial answer must not become evidence.
+TASK_WORKTREES_REMOTE=$(cat <<'REMOTE'
+M=/run/foreman/workspaces
+task=${1-}
+[ -n "$task" ] || { echo 'no task id was passed' >&2; exit 1; }
+[ -d "$M" ] || { echo 'the domain is not mounted at /run/foreman/workspaces' >&2; exit 1; }
+[ -d "$M/.task_roots" ] || { echo 'the task-root index is not on the domain' >&2; exit 1; }
+records=$(find "$M/.task_roots" -mindepth 2 -maxdepth 2 -name root.json -type f 2>/dev/null) ||
+  { echo 'cannot list the task-root index' >&2; exit 1; }
+rel=
+matches=0
+for record in $records; do
+  id=$(sed -n 's/.*"task_id"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$record") ||
+    { echo "cannot read $record" >&2; exit 1; }
+  [ "$id" = "$task" ] || continue
+  path=$(sed -n 's/.*"relative_path"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$record") ||
+    { echo "cannot read $record" >&2; exit 1; }
+  [ -n "$path" ] || { echo "$record names no relative path" >&2; exit 1; }
+  rel=$path
+  matches=$((matches + 1))
+done
+[ "$matches" -eq 1 ] || { echo "the task-root index names this attempt $matches times (want exactly one)" >&2; exit 1; }
+root=$M/$rel
+[ -d "$root/workdir" ] || { echo "the attempt's workdir $root/workdir is missing" >&2; exit 1; }
+files=$(find "$root/workdir" -mindepth 2 -maxdepth 2 -name .git -type f 2>/dev/null) ||
+  { echo "cannot list $root/workdir" >&2; exit 1; }
+[ -n "$files" ] || { echo "no linked worktree under $root/workdir" >&2; exit 1; }
+for file in $files; do
+  body=$(cat "$file") || { echo "cannot read $file" >&2; exit 1; }
+  path=${file#"$M"/}
+  path=${path%/.git}
+  printf '%s\t%s\n' "$path" "$body"
+done
+REMOTE
+)
 # The fixture's CLI wrapper: the server-side run record is the one failed-task
 # fact that outlives the Job. Optional — without it the carrier still judges
 # and says the record is unavailable.
@@ -127,6 +167,53 @@ capture_task() {
 			kubectl -n "$JOB_NS" logs "$_pod" -c "$_c" --tail=200 2>/dev/null || true
 		done
 	} >"$EVIDENCE_DIR/$1.pod.$(date +%s%N)" 2>/dev/null || return 0
+	# The partition the attempt actually ran on. Settlement deletes the pod,
+	# so the fact is kept while it is still observable; a later look never
+	# overwrites a captured value with an empty one.
+	_domain=$(printf '%s' "$_pods" | jq -r --arg p "$_pod" '
+		.items[] | select(.metadata.name == $p) | .spec.volumes[]? |
+		select(.name=="workspaces") | .hostPath.path' 2>/dev/null | head -1)
+	if [ -n "$_domain" ]; then
+		printf '%s\n' "$_domain" >"$EVIDENCE_DIR/$1.domain" 2>/dev/null || true
+	fi
+	# The attempt's own environment names the object it fetched: the daemon
+	# creates the worktree under <workdir>/<repo-name> and records the shared
+	# bare repo in it. Settlement deletes the pod, so the fact is kept while it
+	# is observable; the registration's path names the repo, not the task.
+	# A successful sample is kept: a later empty or failed look must not erase the
+	# one that observed the attempt's fetch.
+	_sample=
+	_sample_rc=0
+	_sample=$(kubectl -n "$JOB_NS" exec "$_pod" -- sh -c "$TASK_WORKTREES_REMOTE" _ "$1" 2>/dev/null) || _sample_rc=$?
+	if [ "$_sample_rc" -eq 0 ] && [ -n "$_sample" ]; then
+		printf '%s\n' "$_sample" >"$EVIDENCE_DIR/$1.worktrees.$_pod" 2>/dev/null || true
+	fi
+}
+
+# worktree_targets <task-id>: one "<repo suffix> <worktree entry>" line per
+# linked worktree the attempt's own pod registered. The .git points at
+# <bare>/worktrees/<entry>, so the bare repo is the part before that segment; the
+# entry keeps the two attempts' worktrees distinct.
+worktree_targets() {
+	for _f in "$EVIDENCE_DIR/$1".worktrees.*; do
+		[ -r "$_f" ] || continue
+		while IFS="	" read -r _path _body; do
+			case $_body in gitdir:*) ;; *) continue ;; esac
+			_entry=${_body#gitdir: }
+			_entry=${_entry%% *}
+			case $_entry in */worktrees/*) ;; *) continue ;; esac
+			_bare=${_entry%/worktrees/*}
+			case $_bare in /run/foreman/workspaces/*) ;; *) continue ;; esac
+			_rel=${_bare#/run/foreman/workspaces/}
+			case $_rel in
+			.repos/* | .repo-store/*) ;;
+			*) continue ;;
+			esac
+			_wt=$_path
+			[ -n "$_wt" ] || continue
+			printf '%s %s %s\n' "$_rel" "${_entry##*/worktrees/}" "$_wt"
+		done <"$_f"
+	done
 }
 
 # print_evidence <task-id> <projection>: the failed task's observable record —
@@ -267,30 +354,104 @@ fi
 # object database is the failure this case exists to catch. The debug container
 # needs an explicit image and stdin (-i attaches); an empty answer blocks rather
 # than counting as a clean fsck.
+# The partition the window used is a fact about both attempts, not about one of
+# them: the case claims the two tasks shared a partition, so both pods must name
+# the same one. A missing value, or two different values, blocks rather than
+# judging whichever side happened to still exist.
+# The partitions were captured while the pods stood (settlement deletes them),
+# and both attempts must name one: judging one side, or a path derived from the
+# task ids, cannot prove that these two tasks shared a cache.
+domain1=$(cat "$EVIDENCE_DIR/$TASK1.domain" 2>/dev/null || true)
+domain2=$(cat "$EVIDENCE_DIR/$TASK2.domain" 2>/dev/null || true)
+[ -n "$domain1" ] ||
+	blocked "no node cache partition was captured for TASK1 while its pod stood — the window's partition cannot be named"
+[ -n "$domain2" ] ||
+	blocked "no node cache partition was captured for TASK2 while its pod stood — the window's partition cannot be named"
+[ "$domain1" = "$domain2" ] ||
+	blocked "TASK1 ran on '$domain1' and TASK2 on '$domain2' — the window did not share one node cache partition"
+domain="$domain2"
+expects=
+per_attempt=
+for _t in "$TASK1" "$TASK2"; do
+	worktree_targets "$_t" >"$EVIDENCE_DIR/$_t.targets" 2>/dev/null || true
+	_count=$(grep -c . "$EVIDENCE_DIR/$_t.targets" 2>/dev/null) || true
+	_count=${_count:-0}
+	[ "$_count" = 1 ] ||
+		blocked "$_t's Pod reported $_count linked worktrees of a node cache repository (want exactly one): the attempt's fetch is not attributable"
+	read -r _repo _entry _wt <"$EVIDENCE_DIR/$_t.targets" || true
+	[ -n "$_repo" ] && [ -n "$_entry" ] && [ -n "$_wt" ] ||
+		blocked "$_t's Pod reported no linked worktree of a node cache repository — the fetch is not observable"
+	per_attempt="$per_attempt $_t=$_repo|$_entry|$_wt"
+done
+targets=$(printf '%s\n' $per_attempt | sed 's/^[^=]*=//')
+first=$(printf '%s\n' "$targets" | sed -n '1p')
+second=$(printf '%s\n' "$targets" | sed -n '2p')
+[ -n "$first" ] && [ -n "$second" ] ||
+	blocked "the attempts' Pods reported no repository target — the fetch of this window is not observable"
+observe "worktree_targets=$targets"
+observe "cache_domain=$domain"
+
+# The node side checks each attempt's own registration before it runs fsck:
+# both worktrees must resolve into the same stored object, each entry must
+# exist there, its commondir must resolve to the object and its gitdir must
+# point back at that attempt's worktree. Only then is the shared object fsck'd.
+remote_fsck=$(cat <<'REMOTE'
+D=$1
+first=$2
+second=$3
+[ -n "$D" ] || { echo 'QA_BLOCKED: the tested attempts named no node cache partition' >&2; exit 2; }
+[ -d "/host$D" ] && D="/host$D"
+command -v git >/dev/null 2>&1 || { echo 'QA_BLOCKED: git is not available in the debug image' >&2; exit 2; }
+resolve() {
+  _t=$1
+  _repo=${_t%%|*}
+  _rest=${_t#*|}
+  _entry=${_rest%%|*}
+  _wt=${_rest#*|}
+  case "$_repo" in '' | *..*) echo "FAIL: a worktree names a path outside the domain: $_repo" >&2; exit 1 ;; esac
+  case "$_entry" in '' | */*) echo "FAIL: a worktree names an invalid registration: $_entry" >&2; exit 1 ;; esac
+  [ -n "$_wt" ] || { echo "FAIL: a worktree names no path" >&2; exit 1; }
+  _obj="$D/$_repo"
+  [ -d "$_obj" ] ||
+    { echo "QA_BLOCKED: $_repo does not match this window's observed worktrees on this node" >&2; exit 2; }
+  _edir="$_obj/worktrees/$_entry"
+  [ -d "$_edir" ] || { echo "FAIL: the registration $_entry is not in $_repo" >&2; exit 1; }
+  _cm=$(cat "$_edir/commondir" 2>/dev/null) || { echo "FAIL: cannot read $_edir/commondir" >&2; exit 1; }
+  _cm=$(printf '%s' "$_cm" | tr -d '[:space:]')
+  [ "$_cm" = "../.." ] || { echo "FAIL: $_entry's commondir is '$_cm', not the shared object" >&2; exit 1; }
+  _gd=$(cat "$_edir/gitdir" 2>/dev/null) || { echo "FAIL: cannot read $_edir/gitdir" >&2; exit 1; }
+  _gd=$(printf '%s' "$_gd" | tr -d '[:space:]')
+  _want="/run/foreman/workspaces/$_wt/.git"
+  [ "$_gd" = "$_want" ] || { echo "FAIL: $_entry points at '$_gd', not at the attempt's worktree $_want" >&2; exit 1; }
+  echo "$_obj"
+}
+obj1=$(resolve "$first") || exit $?
+obj2=$(resolve "$second") || exit $?
+ino1=$(stat -c '%d:%i' "$obj1" 2>/dev/null) || { echo "FAIL: cannot read $obj1's identity" >&2; exit 1; }
+ino2=$(stat -c '%d:%i' "$obj2" 2>/dev/null) || { echo "FAIL: cannot read $obj2's identity" >&2; exit 1; }
+[ "$ino1" = "$ino2" ] ||
+  { echo "FAIL: the attempts' worktrees name different objects ($obj1 $ino1 vs $obj2 $ino2)" >&2; exit 1; }
+e1=${first#*|}; e1=${e1%%|*}
+e2=${second#*|}; e2=${e2%%|*}
+[ "$e1" != "$e2" ] ||
+  { echo "FAIL: both attempts report the same registration $e1; independent worktrees were not observed" >&2; exit 1; }
+echo "bind repo=$obj1 entry1=$e1 entry2=$e2 inode=$ino1"
 rc=0
-fsck=$(kubectl debug "node/$NODE" --profile=sysadmin --image="$NODE_DEBUG_IMAGE" -i -q -- sh -c "
-  [ -d /host ] || { echo 'QA_BLOCKED: the node filesystem is not mounted at /host' >&2; exit 2; }
-  command -v git >/dev/null 2>&1 || { echo 'QA_BLOCKED: git is not available in the debug image' >&2; exit 2; }
-  R='/host$STATE_ROOT'
-  [ -d \"\$R\" ] || R='$STATE_ROOT'
-  repos=\$(find \"\$R/workspaces/.repos\" -mindepth 2 -maxdepth 2 -name '*.git' -type d 2>/dev/null)
-  [ -n \"\$repos\" ] || { echo 'QA_BLOCKED: no bare repo on the node' >&2; exit 2; }
-  rc=0
-  for repo in \$repos; do
-    echo \"repo=\$repo\"
-    out=\$(git -C \"\$repo\" fsck --no-progress 2>&1) || rc=1
-    printf '%s\n' \"\$out\" | sed 's/^/fsck: /'
-    printf '%s\n' \"\$out\" | grep -qiE 'error|fatal|corrupt|bad object' && rc=1
-  done
-  echo \"fsck_rc=\$rc\"
-  exit \$rc
-") || rc=$?
+out=$(git -C "$obj1" fsck --no-progress 2>&1) || rc=1
+printf '%s\n' "$out" | sed 's/^/fsck: /'
+printf '%s\n' "$out" | grep -qiE 'error|fatal|corrupt|bad object' && rc=1
+echo "fsck_rc=$rc"
+exit $rc
+REMOTE
+)
+rc=0
+fsck=$(kubectl debug "node/$NODE" --profile=sysadmin --image="$NODE_DEBUG_IMAGE" -i -q -- sh -c "$remote_fsck" _ "$domain" "$first" "$second" 2>&1) || rc=$?
 [ -n "$fsck" ] || blocked "the node-side fsck returned no output (image $NODE_DEBUG_IMAGE not attached?)"
 printf '%s\n' "$fsck" | while IFS= read -r line; do observe "$line"; done
-case $fsck in
-*QA_BLOCKED*) blocked "the bare-cache fsck face could not be constructed" ;;
-esac
-printf '%s\n' "$fsck" | grep -q '^repo=' || blocked "no repo= line in the fsck output — the node side was not reached"
+why=$(printf '%s\n' "$fsck" | sed -n 's/^QA_BLOCKED: //p' | head -1)
+[ -z "$why" ] || blocked "$why"
+printf '%s\n' "$fsck" | grep -q '^bind ' ||
+	fail "the attempts' worktrees were not bound to one shared object: $(printf '%s\n' "$fsck" | sed -n 's/^FAIL: //p' | head -1)"
 printf '%s\n' "$fsck" | grep -q '^fsck_rc=' || blocked "no fsck_rc= line in the output — the fsck result is unknown, never a pass"
 [ "$rc" -eq 0 ] || fail "git fsck reported a corrupt shared cache (exit $rc)"
 

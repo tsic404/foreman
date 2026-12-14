@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -17,11 +18,30 @@ import (
 // timeouts and the rsbx entry are the reference adapter's own knobs, so a
 // deployment that keeps the default adapters can tune them without rebuilding.
 const (
-	EnvControlURL      = "FOREMAN_JOB_CONTROL_URL"
-	EnvProxyURL        = "FOREMAN_JOB_PROXY_URL"
-	EnvTokenFile       = "FOREMAN_JOB_TOKEN_FILE"
-	EnvCLIDir          = "FOREMAN_JOB_CLI_DIR"
-	EnvCLIBudget       = "FOREMAN_JOB_CLI_BUDGET_BYTES"
+	EnvControlURL = "FOREMAN_JOB_CONTROL_URL"
+	EnvProxyURL   = "FOREMAN_JOB_PROXY_URL"
+	EnvTokenFile  = "FOREMAN_JOB_TOKEN_FILE"
+	EnvCLIDir     = "FOREMAN_JOB_CLI_DIR"
+	EnvCLIBudget  = "FOREMAN_JOB_CLI_BUDGET_BYTES"
+	// EnvWorkspacesRoot is MULTICA_WORKSPACES_ROOT: the in-Pod path the fixed
+	// render mounts the attempt's node cache domain on. The daemon writes its
+	// worktree and .repos cache there, so the adapter must (a) keep that path
+	// in the carrier's local writable view, (b) run the daemon's git locally
+	// so a fetch and a worktree write land on the node root instead of the
+	// remote tree (V2-C31), and (c) hold the domain's advisory lock for the
+	// session's lifetime so the node collector skips it.
+	EnvWorkspacesRoot = "MULTICA_WORKSPACES_ROOT"
+	// EnvGitPath names the git entry point the session runs locally. The
+	// render points it at the Job's own wrapper, never at the carrier image's
+	// git: the daemon's bare-repo preparation and worktree operations exec
+	// git from PATH, and the wrapper decides which calls write the node cache
+	// and which are business commands (V2-C31).
+	EnvGitPath = "FOREMAN_JOB_GIT_PATH"
+	// EnvGitTree is the directory the wrapper's git lives in. It is added to
+	// the carrier's local program snapshot as a directory, because git's
+	// subcommands (git-remote-https and friends) are separate executables in
+	// the same tree and an unlisted one is routed to the remote host.
+	EnvGitTree         = "FOREMAN_JOB_GIT_TREE"
 	EnvSessionDir      = "FOREMAN_JOB_SESSION_DIR"
 	EnvRsbxBinary      = "FOREMAN_JOB_RSBX_BIN"
 	EnvRsbxEntry       = "FOREMAN_JOB_RSBX_ENTRY"
@@ -71,6 +91,10 @@ type Settings struct {
 	// Home is the Job container's HOME: the daemon resolves its profile
 	// under <Home>/.multica/profiles/<profile>, inside the per-Job volume.
 	Home string
+	// WorkspacesRoot is the projected node cache domain (V2-C31). Empty means
+	// the deployment does not project one (a non-fixed Job): no local path is
+	// added and no domain lock is taken, so that layout keeps its own rules.
+	WorkspacesRoot string
 	// RsbxEntry overrides the session entry; empty runs the official
 	// Multica CLI daemon from CLIDir.
 	RsbxEntry         []string
@@ -81,6 +105,13 @@ type Settings struct {
 	SessionStopGrace  time.Duration
 	ReadyTimeout      time.Duration
 	TLSDir            string
+	// GitPath is the git entry point the session must run on the client side,
+	// and GitTree is the directory whose subcommands must run there too.
+	// Empty means the render projected no node cache (the pre-upgrade
+	// layout); a projected domain without them is refused by startSession
+	// instead of letting the fetch fall back to the remote tree (V2-C31).
+	GitPath string
+	GitTree string
 }
 
 // LoadSettings resolves the adapter configuration from the process
@@ -115,7 +146,10 @@ func LoadSettings() (Settings, error) {
 		ReadyTimeout:      defaultReadyTimeout,
 		TLSDir:            defaultTLSDir,
 		Home:              strings.TrimSpace(os.Getenv("HOME")),
+		WorkspacesRoot:    strings.TrimSpace(os.Getenv(EnvWorkspacesRoot)),
 	}
+	settings.GitPath = resolveGitPath()
+	settings.GitTree = strings.TrimSpace(os.Getenv(EnvGitTree))
 	if settings.ProxyURL == "" {
 		settings.ProxyURL = settings.ControlURL
 	}
@@ -192,6 +226,23 @@ func LoadSettings() (Settings, error) {
 		settings.RsbxEntry = entry
 	}
 	return settings, nil
+}
+
+// resolveGitPath names the git executable the session must run on the client
+// side. A projected node cache is written by the daemon's own git, and the
+// carrier routes an unlisted program to the remote tree; naming the resolved
+// file keeps the fetch and the worktree on the node root (V2-C31). An explicit
+// override wins so a deployment that installs git elsewhere does not depend on
+// PATH.
+func resolveGitPath() string {
+	if raw := strings.TrimSpace(os.Getenv(EnvGitPath)); raw != "" {
+		return raw
+	}
+	path, err := exec.LookPath("git")
+	if err != nil {
+		return ""
+	}
+	return path
 }
 
 // Control builds the projection client for the control-facing adapters. An

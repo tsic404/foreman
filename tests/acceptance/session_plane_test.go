@@ -24,15 +24,15 @@ import (
 	"github.com/tsic404/foreman/internal/rsbxendpoint"
 )
 
-const tcJob11Platform = "linux/amd64"
+const fixedSessionPlanePlatform = "linux/amd64"
 
-// TestTCJob11FixedRenderCarriesTheSessionPlane asserts the two halves a fixed
+// TestFixedSessionPlaneRenderCarriesTheSocketAndTLSProjection asserts the two halves a fixed
 // attempt needs to reach a real rsbxd: the device and privilege the carrier
 // client mounts its sandbox with, and the frozen endpoint/TLS material
 // projection. It also pins that the management surface and the Job render
 // accept the same endpoint forms, which is what makes a registered target
 // usable at all.
-func TestTCJob11FixedRenderCarriesTheSessionPlane(t *testing.T) {
+func TestFixedSessionPlaneRenderCarriesTheSocketAndTLSProjection(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		endpoint   string
@@ -69,10 +69,10 @@ func TestTCJob11FixedRenderCarriesTheSessionPlane(t *testing.T) {
 				t.Fatalf("the carrier refused the frozen endpoint %q: %v", tc.endpoint, err)
 			}
 
-			job := tcJob11Build(t, tc.endpoint)
+			job := fixedSessionPlaneBuild(t, tc.endpoint)
 			spec := job.Spec.Template.Spec
 
-			fuse := tcJob11Volume(t, spec.Volumes, "fuse")
+			fuse := fixedSessionPlaneVolume(t, spec.Volumes, "fuse")
 			if fuse.HostPath == nil || fuse.HostPath.Path != "/dev/fuse" ||
 				fuse.HostPath.Type == nil || *fuse.HostPath.Type != corev1.HostPathCharDev {
 				t.Fatalf("fuse volume = %+v, want the /dev/fuse device", fuse.VolumeSource)
@@ -97,14 +97,14 @@ func TestTCJob11FixedRenderCarriesTheSessionPlane(t *testing.T) {
 				}
 			}
 
-			projected := tcJob11Volume(t, spec.Volumes, tcJob11ProjectionName(tc.wantSecret))
+			projected := fixedSessionPlaneVolume(t, spec.Volumes, fixedSessionPlaneProjectionName(tc.wantSecret))
 			if tc.wantSecret != "" && (projected.Secret == nil || projected.Secret.SecretName != tc.wantSecret) {
 				t.Fatalf("TLS projection = %+v, want Secret %q", projected.VolumeSource, tc.wantSecret)
 			}
-			if !tcJob11HasMount(agent.VolumeMounts, tcJob11ProjectionName(tc.wantSecret), tc.wantMount) {
+			if !fixedSessionPlaneHasMount(agent.VolumeMounts, fixedSessionPlaneProjectionName(tc.wantSecret), tc.wantMount) {
 				t.Fatalf("agent mounts = %+v, want %q", agent.VolumeMounts, tc.wantMount)
 			}
-			if tc.wantSecret == "" && tcJob11MountsADirectoryOf(agent.VolumeMounts, tc.wantMount) {
+			if tc.wantSecret == "" && fixedSessionPlaneMountsADirectoryOf(agent.VolumeMounts, tc.wantMount) {
 				t.Fatalf("agent mounts = %+v, want the socket itself, not its directory", agent.VolumeMounts)
 			}
 
@@ -119,23 +119,23 @@ func TestTCJob11FixedRenderCarriesTheSessionPlane(t *testing.T) {
 	}
 }
 
-func tcJob11ProjectionName(secret string) string {
+func fixedSessionPlaneProjectionName(secret string) string {
 	if secret == "" {
 		return "rsbxd-socket"
 	}
 	return "env-tls"
 }
 
-func tcJob11Build(t *testing.T, endpoint string) *batchv1.Job {
+func fixedSessionPlaneBuild(t *testing.T, endpoint string) *batchv1.Job {
 	t.Helper()
-	job, _ := tcJob11Render(t, endpoint)
+	job, _ := fixedSessionPlaneRender(t, endpoint)
 	return job
 }
 
-// tcJob11Render builds the fixed Job for one endpoint and returns the frozen
+// fixedSessionPlaneRender builds the fixed Job for one endpoint and returns the frozen
 // binding the Job would run with, so a case can drive the adapter with exactly
 // the input the render carries.
-func tcJob11Render(t *testing.T, endpoint string) (*batchv1.Job, attempt.Binding) {
+func fixedSessionPlaneRender(t *testing.T, endpoint string) (*batchv1.Job, attempt.Binding) {
 	t.Helper()
 	builder, err := jobbuilder.NewBuilder(jobbuilder.Config{
 		JobNamespace:    "multica-agents",
@@ -149,7 +149,7 @@ func tcJob11Render(t *testing.T, endpoint string) (*batchv1.Job, attempt.Binding
 	if err != nil {
 		t.Fatalf("NewBuilder: %v", err)
 	}
-	entry := tcJob11Entry(t, endpoint)
+	entry := fixedSessionPlaneEntry(t, endpoint)
 	job, _, _, err := builder.Build(entry)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
@@ -161,7 +161,7 @@ func tcJob11Render(t *testing.T, endpoint string) (*batchv1.Job, attempt.Binding
 	return job, binding
 }
 
-func tcJob11Entry(t *testing.T, endpoint string) jobbuilder.TaskEntry {
+func fixedSessionPlaneEntry(t *testing.T, endpoint string) jobbuilder.TaskEntry {
 	t.Helper()
 	entry := jobbuilder.TaskEntry{
 		TaskID:            "task-job-11",
@@ -179,15 +179,18 @@ func tcJob11Entry(t *testing.T, endpoint string) jobbuilder.TaskEntry {
 		DaemonID:     jobbuilder.DaemonIDForInScope(entry.TaskID, entry.SourceID, entry.WorkspaceID),
 		JobRuntimeID: entry.JobRuntimeID, EnvironmentID: entry.EnvironmentID,
 		Endpoint: endpoint, TLSRef: "ref/build-a",
-		StateRoot: "/srv/rsbx/build-a", EnvironmentGen: "tree-1",
+		StateRoot:     "/srv/rsbx/build-a",
+		SchemaVersion: 2, NodeStateRoot: "/var/lib/foreman",
+		RuntimeImage:        "ghcr.io/tsic404/foreman@sha256:" + strings.Repeat("4", 64),
+		EnvironmentGen:      "tree-1",
 		EnvironmentIdentity: "identity-1", SlotID: entry.EnvironmentSlotID,
 		Image: "ghcr.io/tsic404/rsbx", ImageDigest: "sha256:" + strings.Repeat("1", 64),
-		Platform: tcJob11Platform, ProxyURL: "http://foreman.foreman.svc.cluster.local:8080",
+		Platform: fixedSessionPlanePlatform, ProxyURL: "http://foreman.foreman.svc.cluster.local:8080",
 		CLIs: []attempt.CLI{
-			{Kind: attempt.KindMultica, Version: "0.11.1", Platform: tcJob11Platform,
+			{Kind: attempt.KindMultica, Version: "0.11.1", Platform: fixedSessionPlanePlatform,
 				Digest:      "sha256:" + strings.Repeat("2", 64),
 				DownloadURL: "http://foreman.foreman.svc.cluster.local:8080/cli/multica/0.11.1/linux/amd64"},
-			{Kind: attempt.KindAgent, Backend: "omp", Version: "19.0.1", Platform: tcJob11Platform,
+			{Kind: attempt.KindAgent, Backend: "omp", Version: "19.0.1", Platform: fixedSessionPlanePlatform,
 				Digest:      "sha256:" + strings.Repeat("3", 64),
 				DownloadURL: "http://foreman.foreman.svc.cluster.local:8080/cli/agent/19.0.1/linux/amd64?backend=omp"},
 		},
@@ -200,7 +203,7 @@ func tcJob11Entry(t *testing.T, endpoint string) jobbuilder.TaskEntry {
 	return entry
 }
 
-func tcJob11Volume(t *testing.T, volumes []corev1.Volume, name string) corev1.Volume {
+func fixedSessionPlaneVolume(t *testing.T, volumes []corev1.Volume, name string) corev1.Volume {
 	t.Helper()
 	for _, volume := range volumes {
 		if volume.Name == name {
@@ -211,10 +214,10 @@ func tcJob11Volume(t *testing.T, volumes []corev1.Volume, name string) corev1.Vo
 	return corev1.Volume{}
 }
 
-// tcJob11MountsADirectoryOf reports whether some mount shadows the socket's
+// fixedSessionPlaneMountsADirectoryOf reports whether some mount shadows the socket's
 // parent directory, which is how a runtime socket beside it would enter the
 // Pod.
-func tcJob11MountsADirectoryOf(mounts []corev1.VolumeMount, socketPath string) bool {
+func fixedSessionPlaneMountsADirectoryOf(mounts []corev1.VolumeMount, socketPath string) bool {
 	dir := path.Dir(socketPath)
 	for _, mount := range mounts {
 		if mount.MountPath == dir {
@@ -224,7 +227,7 @@ func tcJob11MountsADirectoryOf(mounts []corev1.VolumeMount, socketPath string) b
 	return false
 }
 
-func tcJob11HasMount(mounts []corev1.VolumeMount, name, path string) bool {
+func fixedSessionPlaneHasMount(mounts []corev1.VolumeMount, name, path string) bool {
 	for _, mount := range mounts {
 		if mount.Name == name && mount.MountPath == path {
 			return true
@@ -233,7 +236,7 @@ func tcJob11HasMount(mounts []corev1.VolumeMount, name, path string) bool {
 	return false
 }
 
-// TestTCJob11SessionRelaySocketFitsSunPath is the cross-layer check for the
+// TestFixedSessionPlaneRelaySocketFitsTheSunPath is the cross-layer check for the
 // session plane: the render names the store file, the adapter derives the
 // session root from it, and the carrier binds its relay under
 // <root>/<attempt>/cache/session-<random>/broker/daemon.sock. That address is
@@ -242,13 +245,13 @@ func tcJob11HasMount(mounts []corev1.VolumeMount, name, path string) bool {
 //
 // A claim's attempt id is a task id plus the attempt number, so a UUID task id
 // spends 38 bytes before the root. That shape is what the relay must survive.
-func TestTCJob11SessionRelaySocketFitsSunPath(t *testing.T) {
+func TestFixedSessionPlaneRelaySocketFitsTheSunPath(t *testing.T) {
 	const sunPathLimit = 107
 	// The shape a real claim produces, and the root the render names.
 	taskID := "6f1e2b40-5c7a-4d2e-9b3a-1c8d7e6f5a4b"
 	attemptID := registry.AttemptID(taskID, 1)
 
-	job := tcJob11Build(t, "unix:///var/lib/foreman/workspaces/.rsbxd/rsbxd.sock")
+	job := fixedSessionPlaneBuild(t, "unix:///var/lib/foreman/workspaces/.rsbxd/rsbxd.sock")
 	container := job.Spec.Template.Spec.Containers[0]
 	sessionRoot := ""
 	for _, env := range container.Env {
@@ -282,7 +285,7 @@ func TestTCJob11SessionRelaySocketFitsSunPath(t *testing.T) {
 	}
 }
 
-// TestTCJob11ReadyProbeSurvivesAStateRootTheCarrierCannotSee is the guard for
+// TestFixedSessionPlaneReadyProbeSurvivesAStateRootTheCarrierCannotSee is the guard for
 // the ready probe's observation: the fixed render names the deployer's state
 // root as the frozen tree identity, and the carrier answers an unmatched path
 // from the daemon's own filesystem. A probe that asks its sandbox to open that
@@ -294,8 +297,8 @@ func TestTCJob11SessionRelaySocketFitsSunPath(t *testing.T) {
 // fixture stands in for the daemon's view: the state root named by the render
 // does not exist here either, so a reintroduced directory check fails exactly
 // as it did on the cluster.
-func TestTCJob11ReadyProbeSurvivesAStateRootTheCarrierCannotSee(t *testing.T) {
-	_, binding := tcJob11Render(t, "unix:///var/lib/foreman/workspaces/.rsbxd/rsbxd.sock")
+func TestFixedSessionPlaneReadyProbeSurvivesAStateRootTheCarrierCannotSee(t *testing.T) {
+	_, binding := fixedSessionPlaneRender(t, "unix:///var/lib/foreman/workspaces/.rsbxd/rsbxd.sock")
 	if _, err := os.Stat(binding.StateRoot); err == nil {
 		t.Fatalf("the fixture has %s, so it cannot reproduce a state root the carrier cannot see", binding.StateRoot)
 	}
@@ -325,7 +328,7 @@ func TestTCJob11ReadyProbeSurvivesAStateRootTheCarrierCannotSee(t *testing.T) {
 		t.Fatalf("write the carrier: %v", err)
 	}
 	// The session root must leave room for the relay socket's AF_UNIX path.
-	sessionRoot := tcJob11ShortTempDir(t, "fes-")
+	sessionRoot := fixedSessionPlaneShortTempDir(t, "fes-")
 
 	// The Job face answers the verified tree identity the frozen binding
 	// names; the generation is proven there, not by the probe.
@@ -394,9 +397,9 @@ func mustJSON(t *testing.T, value any) []byte {
 	return body
 }
 
-// tcJob11ShortTempDir allocates a directory short enough to leave room for the
+// fixedSessionPlaneShortTempDir allocates a directory short enough to leave room for the
 // relay socket's AF_UNIX address under it.
-func tcJob11ShortTempDir(t *testing.T, prefix string) string {
+func fixedSessionPlaneShortTempDir(t *testing.T, prefix string) string {
 	t.Helper()
 	base := os.TempDir()
 	if info, err := os.Stat("/tmp"); err == nil && info.IsDir() && len("/tmp") < len(base) {
