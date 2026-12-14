@@ -177,6 +177,8 @@ semantics and the CI checks are in [`docs/release.md`](docs/release.md).
 | Release policy: image tags, manifest list, PR checks | [`docs/release.md`](docs/release.md) |
 | How a Job is built and bootstrapped | [`docs/job-carrier.md`](docs/job-carrier.md) |
 | The acceptance test environment | [`docs/test-environment.md`](docs/test-environment.md) |
+| The single-node k3d + rsbxd serving fixture (SCN-7) | [`docs/serving-fixture.md`](docs/serving-fixture.md) |
+| Implementation status against the design, source/test mapping and gaps | [`docs/implementation-status.md`](docs/implementation-status.md) |
 | Unit tests, the acceptance matrix census and PR checks | `make test`, `make acceptance-census`; [`.github/workflows/pr-check.yml`](.github/workflows/pr-check.yml) |
 
 ## Status
