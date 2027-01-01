@@ -670,52 +670,14 @@ assert_runtime_gate() {
 	[ "$_owned" -eq 1 ] && [ "$_total" -eq 1 ]
 }
 
-# Apply the agent-config revision reset.sh recorded. Foreman reads revisions
-# only from its admin surface and only at startup, so this runs after the
-# instance is up: restore the saved facts, port-forward the ops Service, write
-# the revision, restart the container in place, and read back both the revision
-# and the upstream runtime. The port-forward is local to this function and
-# always torn down; the deployment-wide token travels in a private curl config,
-# never in argv.
-apply_agent_config() {
-	[ -r "$AGENT_CONFIG_FIXTURE" ] ||
-		die "no agent-config fixture at $AGENT_CONFIG_FIXTURE — run ./reset.sh first"
-	fixture_server=$(jq -er .server_url "$AGENT_CONFIG_FIXTURE") ||
-		die "agent-config fixture has no server_url"
-	fixture_ws=$(jq -er .workspace_id "$AGENT_CONFIG_FIXTURE") ||
-		die "agent-config fixture has no workspace_id"
-	[ "$(canonical_url "$fixture_server")" = "$(canonical_url "$ACCESS_URL")" ] ||
-		die "agent-config fixture names $fixture_server, not $ACCESS_URL — rerun ./reset.sh"
-	[ "$fixture_ws" = "$(workspace_id)" ] ||
-		die "agent-config fixture names workspace $fixture_ws, not $(workspace_id) — rerun ./reset.sh"
-	fixture_profile_id=$(jq -er '.profile // ""' "$AGENT_CONFIG_FIXTURE") ||
-		die "agent-config fixture has no profile"
-	case $fixture_profile_id in
-	'' | *[!0-9a-f-]*) die "agent-config fixture has no valid runtime profile id" ;;
-	esac
-	[ "${#fixture_profile_id}" -eq 36 ] ||
-		die "agent-config fixture has no valid runtime profile id"
-	restore_instance_state
-	# The catalog and release registries are loaded once at process start, and
-	# the restore above writes their files underneath a process that started
-	# with an empty emptyDir. Restart before asking the admin surface for the
-	# source, or it answers with the pre-restore (empty) registry.
-	restart_instance_container
-	info "restarted the $INSTANCE_NS/$INSTANCE container to load the restored facts"
-	# A rerun finds the row the previous pass registered: scaling to zero does
-	# not delete it upstream. Record what it looked like before this round
-	# registers, so the readback can require this round's own registration
-	# rather than accepting the row the previous pass left (offline, with the
-	# old last_seen_at).
-	# wire.sh captured this at entry, before the first restart moves the
-	# heartbeat. Re-reading here would let this round's own process define the
-	# baseline and disable the freshness comparison.
-	[ -n "${WIRE_BASELINE_SEEN+x}" ] ||
-		die "no wire.sh entry runtime baseline — refusing to register without a prior-row boundary"
-	prior_runtime_seen=$WIRE_BASELINE_SEEN
-	if [ -z "$prior_runtime_seen" ]; then
-		info "no prior runtime row for this fixture — a cold start is expected"
-	fi
+# ops_surface <callback> [args...]
+#
+# Open a channel-proof tunnel to the instance's management surface and run the
+# callback in a subshell with `ops_authenticated` available. The callback can
+# send only to FOREMAN_OPS_URL through the run's own port-forward; the
+# deployment-wide token stays in a private curl config and never in argv. The
+# caller supplies `work`, the 0700 scratch directory its temp files live in.
+ops_surface() {
 	ops_token=$(k -n "$INSTANCE_NS" get secret "$INSTANCE_SECRET" \
 		-o jsonpath='{.data.FOREMAN_OPS_TOKEN}' | base64 -d) ||
 		die "cannot read the instance's operations token"
@@ -738,6 +700,8 @@ import sys
 import time
 
 body_path, status_path, config_path, port_text, owner_text = sys.argv[1:6]
+timeout = float(sys.argv[6]) if len(sys.argv) > 6 else 5.0
+deadline = time.monotonic() + timeout
 port = int(port_text)
 owner = int(owner_text)
 target = "127.0.0.1"
@@ -757,6 +721,15 @@ def refuse(reason):
         handle.write(reason + "\n")
     sys.stderr.write(reason + "\n")
     raise SystemExit(75)
+
+
+def timeout_refuse(reason):
+    with open(status_path, "w", encoding="ascii") as handle:
+        handle.write("000")
+    with open(body_path, "w", encoding="utf-8") as handle:
+        handle.write(reason + "\n")
+    sys.stderr.write(reason + "\n")
+    raise SystemExit(76)
 
 
 def rows(*args):
@@ -815,8 +788,11 @@ def dechunk(payload):
 if not listening():
     refuse("channel lost after preflight")
 
+connect_timeout = min(5.0, timeout) if timeout > 0 else 5.0
 try:
-    connection = socket.create_connection((target, port), timeout=5)
+    connection = socket.create_connection((target, port), timeout=connect_timeout)
+except (TimeoutError, socket.timeout):
+    timeout_refuse("channel connect timed out after %.0fs" % timeout)
 except OSError as error:
     refuse("channel connect failed: %s" % error)
 
@@ -825,10 +801,17 @@ if not accepted(time.monotonic() + 2, peer):
     connection.close()
     refuse("this connection was not accepted by the run's forward")
 
+remaining = deadline - time.monotonic()
+if remaining <= 0:
+    connection.close()
+    timeout_refuse("the operations response timed out after %.0fs" % timeout)
+connection.settimeout(remaining)
+
 method = os.environ.get("OPS_AUTH_METHOD", "GET")
 raw_url = os.environ["OPS_AUTH_URL"]
 path = "/" + raw_url.split("://", 1)[-1].split("/", 1)[1]
 request_body = os.environ.get("OPS_AUTH_BODY", "")
+body_bytes = request_body.encode()
 content_type = os.environ.get("OPS_AUTH_CONTENT_TYPE", "")
 lines = [
     "%s %s HTTP/1.1" % (method, path),
@@ -839,20 +822,28 @@ lines = [
 ]
 if content_type:
     lines.append("Content-Type: %s" % content_type)
-if request_body:
-    lines.append("Content-Length: %d" % len(request_body.encode()))
+if body_bytes or method in ("POST", "PUT", "PATCH"):
+    lines.append("Content-Length: %d" % len(body_bytes))
 if header:
     lines.append(header)
 request = ("\r\n".join(lines) + "\r\n\r\n" + request_body).encode()
 try:
     connection.sendall(request)
-    connection.shutdown(socket.SHUT_WR)
+    # kubectl port-forward closes the remote stream on a local half-close, so
+    # leaving the write side open is what keeps a slow response reachable.
+    # Content-Length already delimits the request.
     response = b""
     while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            timeout_refuse("the operations response timed out after %.0fs" % timeout)
+        connection.settimeout(remaining)
         chunk = connection.recv(65536)
         if not chunk:
             break
         response += chunk
+except (TimeoutError, socket.timeout):
+    timeout_refuse("the operations response timed out after %.0fs" % timeout)
 except OSError as error:
     connection.close()
     refuse("the verified channel failed while reading the response: %s" % error)
@@ -892,101 +883,170 @@ OPS_AUTH_REQUEST_EOF
 			# Send the bearer through the socket this run already owns. The helper
 			# rechecks the listening socket after connect but before sending any
 			# header, and takes the response from that same connection. Exit 75
-			# is a channel loss: fatal. HTTP statuses are returned for retry logic.
-			_body_file=$1
-			_status_file=$2
+			# is a channel loss and exit 76 is a response timeout: both fatal.
+			# HTTP statuses are returned for retry logic. The callback shares this
+			# shell's scope, so these names stay unique to the auth caller: a
+			# generic `_url` would overwrite the artifact URL a caller is holding.
+			_ops_body_file=$1
+			_ops_status_file=$2
 			shift 2
-			_method=GET
-			_url=
-			_request_body=
-			_content_type=
+			_ops_method=GET
+			_ops_url=
+			_ops_request_body=
+			_ops_content_type=
+			_ops_timeout=5
 			while [ $# -gt 0 ]; do
 				case $1 in
-				-X) _method=$2; shift 2 ;;
-				-o) _body_file=$2; shift 2 ;;
-				-w) _status_file=$2; shift 2 ;;
+				-X) _ops_method=$2; shift 2 ;;
+				-o) _ops_body_file=$2; shift 2 ;;
+				-w) _ops_status_file=$2; shift 2 ;;
 				--config) shift 2 ;;
-				-sS|-fsS|-m|--noproxy|--proxy|--no-location|-q) shift ;;
-				-H) _content_type=$2; shift 2 ;;
-				-d) _request_body=$2; shift 2 ;;
-				*://*) _url=$1; shift ;;
+				-m|--max-time) _ops_timeout=$2; shift 2 ;;
+				-sS|-fsS|--noproxy|--proxy|--no-location|-q) shift ;;
+				-H) _ops_content_type=$2; shift 2 ;;
+				-d) _ops_request_body=$2; shift 2 ;;
+				*://*) _ops_url=$1; shift ;;
 				*) shift ;;
 				esac
 			done
-			case $_url in
+			case $_ops_url in
 			"$FOREMAN_OPS_URL"/*) ;;
-			*) die "refusing authenticated request to $_url — only $FOREMAN_OPS_URL is permitted" ;;
+			*) die "refusing authenticated request to $_ops_url — only $FOREMAN_OPS_URL is permitted" ;;
 			esac
-			if OPS_AUTH_METHOD=$_method OPS_AUTH_URL=$_url \
-				OPS_AUTH_BODY=$_request_body OPS_AUTH_CONTENT_TYPE=$_content_type \
+			case $_ops_timeout in
+			'' | *[!0-9]*) die "invalid operations request timeout '$_ops_timeout'" ;;
+			esac
+			if OPS_AUTH_METHOD=$_ops_method OPS_AUTH_URL=$_ops_url \
+				OPS_AUTH_BODY=$_ops_request_body OPS_AUTH_CONTENT_TYPE=$_ops_content_type \
 				python3 "$auth_request" \
-				"$_body_file" "$_status_file" "$curl_config" \
-				"$FOREMAN_OPS_PORT" "$pf"; then
-				_channel_status=0
+				"$_ops_body_file" "$_ops_status_file" "$curl_config" \
+				"$FOREMAN_OPS_PORT" "$pf" "$_ops_timeout"; then
+				_ops_channel_status=0
 			else
-				_channel_status=$?
+				_ops_channel_status=$?
 			fi
-			if [ "$_channel_status" -ne 0 ]; then
+			if [ "$_ops_channel_status" -eq 76 ]; then
 				cat "$log" >&2
-				cat "$_body_file" >&2
+				cat "$_ops_body_file" >&2
+				die "the operations request timed out after ${_ops_timeout}s waiting for a verified response — refusing to retry"
+			fi
+			if [ "$_ops_channel_status" -ne 0 ]; then
+				cat "$log" >&2
+				cat "$_ops_body_file" >&2
 				die "the operations channel was lost or failed before a verified response — refusing to retry"
 			fi
 		}
-		probe_body=$work/probe.body
-		probe_status=$work/probe.status
-		attempt=0
-		while :; do
-			# The first source probe carries the deployment-wide bearer too. It
-			# must pass the same per-request proof as every later call: a live
-			# listener alone cannot show this request went through the tunnel.
-			ops_authenticated "$probe_body" "$probe_status" -sS -m 5 \
-				--config "$curl_config" "$FOREMAN_OPS_URL/admin/servers"
-			status=$(cat "$probe_status")
-			[ "$status" = 200 ] && break
-			attempt=$((attempt + 1))
-			retries=${TEST_MULTICA_OPS_PROBE_RETRIES:-60}
-			if [ "$attempt" -ge "$retries" ]; then
-				cat "$log" >&2
-				die "cannot reach $FOREMAN_OPS_URL/admin/servers"
-			fi
-			sleep 1
-		done
-		servers_body=$work/servers.body
-		servers_status=$work/servers.status
-		ops_authenticated "$servers_body" "$servers_status" -fsS -m 30 \
-			--config "$curl_config" "$FOREMAN_OPS_URL/admin/servers" ||
-			die "cannot list sources at $FOREMAN_OPS_URL"
-		servers=$(cat "$servers_body")
-		server_id=$(printf '%s' "$servers" | jq -r \
-			--arg url "$(canonical_url "$ACCESS_URL")" \
-			'[.[] | select(((.url // .URL // "") | rtrimstr("/")) == $url)][0].server_id // ""')
-		[ -n "$server_id" ] ||
-			die "no registered source for $ACCESS_URL — restore or register the source before ./wire.sh"
-		body=$(jq -nc --arg profile "$fixture_profile_id" \
-			'{profile:$profile,file_name:"config.json",secret_ref:"foreman-test-agent-config",config:{}}') ||
-			die "could not encode the agent-config body"
-		put_body=$work/put.body
-		put_status=$work/put.status
-		ops_authenticated "$put_body" "$put_status" -sS -m 60 \
-			--config "$curl_config" -X PUT \
-			"$FOREMAN_OPS_URL/admin/agent-configs/$server_id/$(workspace_id)/omp" \
-			-H 'Content-Type: application/json' -d "$body" ||
-			die "cannot reach $FOREMAN_OPS_URL/admin/agent-configs"
-		status=$(cat "$put_status")
-		[ "$status" = 200 ] || die "agent-config registration failed (HTTP $status)"
-		readback_body=$work/readback.body
-		readback_status=$work/readback.status
-		ops_authenticated "$readback_body" "$readback_status" -fsS -m 30 \
-			--config "$curl_config" \
-			"$FOREMAN_OPS_URL/admin/agent-configs/$server_id/$(workspace_id)/omp?profile=$fixture_profile_id" ||
-			die "cannot read back the agent-config revision"
-		readback=$(cat "$readback_body")
-		revision=$(printf '%s' "$readback" | jq -er .revision) ||
-			die "agent-config read-back carries no revision"
-		[ "$revision" -ge 1 ] ||
-			die "agent-config read-back revision is $revision, want at least 1"
-		info "agent-config registered: source $server_id, workspace $(workspace_id), profile $fixture_profile_id (revision $revision)"
+		"$@"
 	)
+}
+
+# apply_agent_config_surface is the admin-surface half of apply_agent_config:
+# probe the source, resolve the registered source id, write the revision and
+# read it back. It runs inside ops_surface.
+apply_agent_config_surface() {
+	probe_body=$work/probe.body
+	probe_status=$work/probe.status
+	attempt=0
+	while :; do
+		# The first source probe carries the deployment-wide bearer too. It
+		# must pass the same per-request proof as every later call: a live
+		# listener alone cannot show this request went through the tunnel.
+		ops_authenticated "$probe_body" "$probe_status" -sS -m 5 \
+			--config "$curl_config" "$FOREMAN_OPS_URL/admin/servers"
+		status=$(cat "$probe_status")
+		[ "$status" = 200 ] && break
+		attempt=$((attempt + 1))
+		retries=${TEST_MULTICA_OPS_PROBE_RETRIES:-60}
+		if [ "$attempt" -ge "$retries" ]; then
+			cat "$log" >&2
+			die "cannot reach $FOREMAN_OPS_URL/admin/servers"
+		fi
+		sleep 1
+	done
+	servers_body=$work/servers.body
+	servers_status=$work/servers.status
+	ops_authenticated "$servers_body" "$servers_status" -fsS -m 30 \
+		--config "$curl_config" "$FOREMAN_OPS_URL/admin/servers" ||
+		die "cannot list sources at $FOREMAN_OPS_URL"
+	servers=$(cat "$servers_body")
+	server_id=$(printf '%s' "$servers" | jq -r \
+		--arg url "$(canonical_url "$ACCESS_URL")" \
+		'[.[] | select(((.url // .URL // "") | rtrimstr("/")) == $url)][0].server_id // ""')
+	[ -n "$server_id" ] ||
+		die "no registered source for $ACCESS_URL — restore or register the source before ./wire.sh"
+	body=$(jq -nc --arg profile "$fixture_profile_id" \
+		'{profile:$profile,file_name:"config.json",secret_ref:"foreman-test-agent-config",config:{}}') ||
+		die "could not encode the agent-config body"
+	put_body=$work/put.body
+	put_status=$work/put.status
+	ops_authenticated "$put_body" "$put_status" -sS -m 60 \
+		--config "$curl_config" -X PUT \
+		"$FOREMAN_OPS_URL/admin/agent-configs/$server_id/$(workspace_id)/omp" \
+		-H 'Content-Type: application/json' -d "$body" ||
+		die "cannot reach $FOREMAN_OPS_URL/admin/agent-configs"
+	status=$(cat "$put_status")
+	[ "$status" = 200 ] || die "agent-config registration failed (HTTP $status)"
+	readback_body=$work/readback.body
+	readback_status=$work/readback.status
+	ops_authenticated "$readback_body" "$readback_status" -fsS -m 30 \
+		--config "$curl_config" \
+		"$FOREMAN_OPS_URL/admin/agent-configs/$server_id/$(workspace_id)/omp?profile=$fixture_profile_id" ||
+		die "cannot read back the agent-config revision"
+	readback=$(cat "$readback_body")
+	revision=$(printf '%s' "$readback" | jq -er .revision) ||
+		die "agent-config read-back carries no revision"
+	[ "$revision" -ge 1 ] ||
+		die "agent-config read-back revision is $revision, want at least 1"
+	info "agent-config registered: source $server_id, workspace $(workspace_id), profile $fixture_profile_id (revision $revision)"
+}
+
+apply_agent_config() {
+	# Apply the agent-config revision reset.sh recorded. Foreman reads revisions
+	# only from its admin surface and only at startup, so this runs after the
+	# instance is up: restore the saved facts, port-forward the ops Service, write
+	# the revision, restart the container in place, and read back both the revision
+	# and the upstream runtime. The port-forward is local to this function and
+	# always torn down; the deployment-wide token travels in a private curl config,
+	# never in argv.
+	[ -r "$AGENT_CONFIG_FIXTURE" ] ||
+		die "no agent-config fixture at $AGENT_CONFIG_FIXTURE — run ./reset.sh first"
+	fixture_server=$(jq -er .server_url "$AGENT_CONFIG_FIXTURE") ||
+		die "agent-config fixture has no server_url"
+	fixture_ws=$(jq -er .workspace_id "$AGENT_CONFIG_FIXTURE") ||
+		die "agent-config fixture has no workspace_id"
+	[ "$(canonical_url "$fixture_server")" = "$(canonical_url "$ACCESS_URL")" ] ||
+		die "agent-config fixture names $fixture_server, not $ACCESS_URL — rerun ./reset.sh"
+	[ "$fixture_ws" = "$(workspace_id)" ] ||
+		die "agent-config fixture names workspace $fixture_ws, not $(workspace_id) — rerun ./reset.sh"
+	fixture_profile_id=$(jq -er '.profile // ""' "$AGENT_CONFIG_FIXTURE") ||
+		die "agent-config fixture has no profile"
+	case $fixture_profile_id in
+	'' | *[!0-9a-f-]*) die "agent-config fixture has no valid runtime profile id" ;;
+	esac
+	[ "${#fixture_profile_id}" -eq 36 ] ||
+		die "agent-config fixture has no valid runtime profile id"
+	restore_instance_state
+	# The catalog and release registries are loaded once at process start, and
+	# the restore above writes their files underneath a process that started
+	# with an empty emptyDir. Restart before asking the admin surface for the
+	# source, or it answers with the pre-restore (empty) registry.
+	restart_instance_container
+	info "restarted the $INSTANCE_NS/$INSTANCE container to load the restored facts"
+	# A rerun finds the row the previous pass registered: scaling to zero does
+	# not delete it upstream. Record what it looked like before this round
+	# registers, so the readback can require this round's own registration
+	# rather than accepting the row the previous pass left (offline, with the
+	# old last_seen_at).
+	# wire.sh captured this at entry, before the first restart moves the
+	# heartbeat. Re-reading here would let this round's own process define the
+	# baseline and disable the freshness comparison.
+	[ -n "${WIRE_BASELINE_SEEN+x}" ] ||
+		die "no wire.sh entry runtime baseline — refusing to register without a prior-row boundary"
+	prior_runtime_seen=$WIRE_BASELINE_SEEN
+	if [ -z "$prior_runtime_seen" ]; then
+		info "no prior runtime row for this fixture — a cold start is expected"
+	fi
+	ops_surface apply_agent_config_surface
 	# The revision lives on the Pod's emptyDir, so a Deployment rollout would
 	# delete the Pod and the revision with it. Restart the container in place
 	# instead: the emptyDir survives, and the new process reads the revision at

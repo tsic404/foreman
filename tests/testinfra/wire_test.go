@@ -556,17 +556,24 @@ listener.listen(8)
 def relay(source):
     try:
         with socket.create_connection(("127.0.0.1", receiver_port), timeout=5) as target:
-            while True:
-                chunk = source.recv(65536)
-                if not chunk:
-                    break
-                target.sendall(chunk)
-            target.shutdown(socket.SHUT_WR)
-            while True:
-                chunk = target.recv(65536)
-                if not chunk:
-                    break
-                source.sendall(chunk)
+            def pump(reader, writer):
+                try:
+                    while True:
+                        chunk = reader.recv(65536)
+                        if not chunk:
+                            break
+                        writer.sendall(chunk)
+                except OSError:
+                    pass
+                try:
+                    writer.shutdown(socket.SHUT_WR)
+                except OSError:
+                    pass
+            forward = threading.Thread(target=pump, args=(source, target), daemon=True)
+            backward = threading.Thread(target=pump, args=(target, source), daemon=True)
+            forward.start()
+            backward.start()
+            backward.join()
     except OSError:
         pass
     finally:

@@ -21,6 +21,7 @@ itself, one face per consumer (see §Addresses).
 | `deploy.sh` | Deployment entry: picks the model source, renders the entry origin, creates the Secret, applies, waits for the rollout |
 | `reset.sh` | Reset entry: stops the instance under test, wipes runtime/task rows, rebuilds the test objects, drops a stale pin and its witness, binds the test agent's model source (endpoint triple when supplied, else the selected local source), runs the environment gate |
 | `wire.sh` | Wiring entry: points the instance under test at the access point and starts it |
+| `publish-cli.sh` | CLI release entry: serves the tested `multica` binary and the `omp` Agent CLI from a read-only in-cluster HTTP source, registers the catalog source and both CLI lines at the access point, publishes them and reads `GET /admin/cli` back without restarting the instance |
 | `bind-agent.sh` | Binds the test agent to the runtime the instance registers (the step between "the instance is up" and "tasks can be dispatched") |
 | `pin-node.sh` | Placement entry: writes the job policy's nodeSelector axis so the test agent's Jobs land on one node (the same-node window the TC11 cache case needs), rolls the instance and verifies the loaded file's hash; when the instance is stopped it records the expected startup line as a witness and exits 3, and `./wire.sh` (or `./pin-node.sh --verify`) checks it after start; `--off` restores the no-axis deployment |
 | `recycle.sh` | Recycle entry: deletes the namespace, nothing else |
@@ -161,11 +162,37 @@ agent to the `provider=omp` runtime it registers. The full round is:
 
 ```
 ./deploy.sh                    # the test cluster itself
+kubectl apply -f deploy/       # the real foreman Deployment (deploy/README.md), if not applied yet
 ./reset.sh                     # stop, wipe, rebuild objects, gate ①②③④⑤
-./wire.sh                      # MULTICA_SERVER_URL → the access point, start
+./wire.sh --no-agent-config    # first round on an empty deployment: wire and start at the access point
+./publish-cli.sh               # serve + publish multica and omp CLIs; does not restart the instance
+./wire.sh                      # snapshot the published facts, apply agent-config, wait for provider=omp
 ./bind-agent.sh                # agent ← the omp runtime the instance registered
 <technical acceptance cases>
 ```
+
+On a fresh environment the first `./reset.sh` stops at ① — the Deployment
+still carries the production address from `deploy/` — and `./wire.sh` is what
+fixes it. The Deployment also has no catalog source or published CLIs yet, so
+`./wire.sh --no-agent-config` starts the instance without waiting for a
+runtime; `./publish-cli.sh` then registers the source at the access point and
+publishes the two CLI lines while the Pod is up. The second `./wire.sh`
+snapshots that state, restores it into the rebuilt Pod, registers the
+agent-config revision and waits for the `provider=omp` runtime. Under the
+legacy `MULTICA_*` wiring the publish hook only logs
+`runtime.redeclare_empty` (no catalog `SourceID`), so the runtime appears on
+that next start; `publish-cli.sh` itself never rolls or restarts the instance.
+Once the source, CLI releases and agent-config exist, `./wire.sh` alone keeps
+working for later rounds.
+
+`publish-cli.sh` takes the `omp` artifact only from explicit input:
+`TEST_MULTICA_OMP_BINARY` (a locally verified file) or a version-pinned
+`TEST_MULTICA_OMP_URL` with an independently trusted `TEST_MULTICA_OMP_SHA256`
+(optional `TEST_MULTICA_OMP_VERSION` must match the probe's version token). It
+never fetches upstream `latest`, and a `latest` URL or digest mismatch aborts
+before the binary is executed on the host or published. Each release request
+waits up to `TEST_MULTICA_CLI_RELEASE_TIMEOUT` seconds (default 180) because
+`/release` verifies and caches the artifact synchronously.
 
 `reset.sh` and `wire.sh` both run `./selfcheck.sh` — the environment gate
 ①②③④⑤ — while the instance is stopped: ① it points at the access point (never
@@ -177,10 +204,6 @@ image's daemon can start `omp` (the gate runs the image's own `multica
 version`, because a tag is not evidence). Any failure is `QA_BLOCKED` (exit 2);
 once the instance runs, ②'s assertion becomes "exactly one `provider=omp`
 runtime", which TC03 judges.
-
-On a fresh environment the first `reset.sh` stops at ① — the Deployment still
-carries the production address from `deploy/` — and `./wire.sh` is what fixes
-it; from then on the round above runs through.
 
 ### Reset semantics
 

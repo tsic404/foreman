@@ -3,7 +3,7 @@
 # the test environment (`README.md`), between ./reset.sh and
 # ./bind-agent.sh.
 #
-#   ./wire.sh
+#   ./wire.sh [--no-agent-config]
 #
 # What it does, in order:
 #
@@ -25,6 +25,13 @@
 #      started instance's log must carry the expected line (the policy file is
 #      read once at startup, so this is the only moment it can be checked).
 #
+# --no-agent-config stops after step 4: the instance is running at the test
+# access point, but no runtime profile config has been registered yet. Use it
+# on an empty deployment so ./publish-cli.sh can register the catalog source
+# and publish both CLI lines while the instance is up; a second ./wire.sh
+# then snapshots those facts, applies the agent-config and waits for the
+# provider=omp runtime.
+#
 # The Deployment object itself is not created here: it comes from
 # `kubectl apply -f deploy/` (deploy/README.md), whose MULTICA_SERVER_URL is
 # the production address — this entry is what points it at the test cluster.
@@ -40,12 +47,14 @@ need curl
 need jq
 need base64
 
+agent_config=1
 for arg in "$@"; do
 	case $arg in
 	-h | --help)
-		sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'
+		sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//'
 		exit 0
 		;;
+	--no-agent-config) agent_config=0 ;;
 	*) die "unknown argument: $arg" ;;
 	esac
 done
@@ -136,7 +145,9 @@ info "started $INSTANCE_NS/$INSTANCE"
 # The agent-config revision reset.sh recorded has to exist before startup
 # discovery runs, so apply it now and restart once. This is also the only point
 # the ops surface is reachable (the reset step runs with the instance stopped).
-apply_agent_config
+if [ "$agent_config" -eq 1 ]; then
+	apply_agent_config
+fi
 
 # A pin written while the instance was stopped could not be verified then; the
 # startup log is the evidence that the file was loaded, and this is the first
@@ -147,4 +158,8 @@ printf '\n'
 printf 'access point: %s\n' "$ACCESS_URL"
 printf 'workspace:    %s\n' "$ws"
 printf 'token:        profile %s\n' "$PROFILE"
-printf 'next:         ./bind-agent.sh   # binds the test agent to the runtime the instance registered\n'
+if [ "$agent_config" -eq 1 ]; then
+	printf 'next:         ./bind-agent.sh   # binds the test agent to the runtime the instance registered\n'
+else
+	printf 'next:         ./publish-cli.sh   # registers the source and publishes both CLI lines\n'
+fi
