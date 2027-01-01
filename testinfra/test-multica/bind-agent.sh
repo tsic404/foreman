@@ -62,7 +62,7 @@ while :; do
 		break
 	fi
 	[ "$(date +%s)" -lt "$deadline" ] ||
-		die "expected exactly 1 provider=omp runtime, found $count — is the Foreman deployment up?"
+		die "expected exactly 1 provider=omp runtime, found $count — publish both CLI lines first (./publish-cli.sh), make sure the agent-config is registered (./wire.sh), and check that the Foreman deployment is up"
 	info "waiting for the omp runtime ($count present)"
 	sleep 5
 done

@@ -182,7 +182,11 @@ declaration was empty registers its runtime as soon as the Agent CLI is
 published, without a restart. A refused or timed-out registration retries with
 backoff, and republishing the same version is a retry signal for a declaration
 that never landed. A source already serving is not re-registered; its new
-pointer takes effect on the next start, which the impact preview describes.
+pointer takes effect on the next start, which the impact preview describes. A
+source wired only by the legacy `MULTICA_WORKSPACE_ID`/`FOREMAN_DAEMON_ID`/
+`MULTICA_TOKEN` triple has no catalog `SourceID`, so its publish hook finds no
+client to re-declare (`runtime.redeclare_empty`) and the runtime appears on
+the next start.
 
 The Agent configuration surface is a prototype boundary: it validates a
 fictional JSON document, records the digest/size/revision and never creates a
@@ -808,9 +812,20 @@ fallback.
 Verification also limits one downloaded artifact, but that limit is an
 implementation choice of this build, not a capacity guarantee: do not size
 other components against it, and expect it to move with the implementation.
-The reference Deployment requests 512 MiB and limits the container to 1 GiB
-because verification buffers one artifact before it enters the cache. Treat
-both figures as this deployment's own resource recommendation, not as part of
+The bound probe that turns a published Agent CLI into a trusted runtime holds
+the verified bytes in memory and writes them to `$TMPDIR` for the executable
+probe, so its peak is roughly twice the artifact size. The reference
+Deployment requests 512 MiB and limits the container to 1 GiB to cover a
+200–300 MiB Agent CLI artifact plus the rest of the server. A 380 MB `omp`
+build is not inevitably OOMKilled: the reference manifest mounts `/tmp` as an
+`emptyDir` without `medium: Memory`, so its writes are normally disk-backed
+page cache that can be reclaimed. OOM remains a risk when the node's container
+storage is tmpfs-backed (those writes count as cgroup shared memory and cannot
+be reclaimed) or when the 1 GiB limit leaves too little headroom for the
+artifact plus the rest of the server. Measure the node's memory headroom and
+storage backing before publishing, size the limit for the artifacts you intend
+to publish, or pin a 200–300 MiB test Agent CLI. Treat these figures as this
+deployment's own resource recommendation, not as part of
 the CLI release contract.
 
 **The attempt-state volume carries a second copy of those artifacts.** The

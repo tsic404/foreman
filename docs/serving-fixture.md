@@ -116,9 +116,13 @@ then check these values:
 
 For an empty first deployment, open the management surface first, then
 register, publish and read back the catalog source (step 4 of the design
-checklist). `wire.sh` needs a catalog source registered at that address, and
-the agent is bound only after the matching `omp` profile appears online. The
-five environment self-checks do not replace those gates.
+checklist): register the catalog source at the access point, publish the
+Multica CLI and the sample `omp` Agent CLI for that same `server_id`, and
+register the workspace's `omp` agent-config revision. `wire.sh` needs the
+catalog source registered at that address, and the agent is bound only after
+the matching `omp` profile appears online. The five environment self-checks do
+not replace those gates; [Publish the CLIs for the source](#publish-the-clis-for-the-source)
+lists the fresh-round order and the exact publication rules.
 
 On the test machine, set `QA_RSBX_IMAGE` to the verified
 `ghcr.io/tsic404/rsbx@sha256:…` reference this round's `FOREMAN_JOB_IMAGE`
@@ -383,6 +387,161 @@ spec:
       - name: qa-socket
         hostPath: {path: /run/foreman-qa/rsbxd.sock, type: Socket}
 ```
+
+## Publish the CLIs for the source
+
+Step 4 of the serving checklist continues only after the Multica CLI and an
+Agent CLI (sample `omp`) are published for the same catalog source and the
+source's Workspace/backend/profile configuration exists. Publishing is an
+admin-surface action against the running Pod: it must not roll or restart the
+Deployment. The catalog source, the CLI release registry, the verified
+artifact cache and the agent-config revision all live in the Pod's `emptyDir`,
+so a rollout would delete them.
+
+The clean round on an empty deployment is:
+
+```sh
+./deploy.sh                    # test cluster itself (testinfra/test-multica)
+kubectl apply -f deploy/       # the real foreman manifests (deploy/README.md); on a fresh apply, wait for deploy/foreman to be Ready
+./reset.sh                     # first run stops at gate ①; creates the PAT, profile and agent-config fixture, leaves the instance stopped
+./wire.sh --no-agent-config    # wires the access point, runs gate ①②③④⑤, starts the Pod; no runtime is declared yet
+./publish-cli.sh               # catalog source + both CLI lines + current readback; leaves the Pod untouched
+./wire.sh                      # snapshots the published facts, registers agent-config, restarts the container in place, waits for provider=omp
+./bind-agent.sh                # binds the test agent to that runtime
+```
+
+The second `./wire.sh` is required under the fixture's legacy wiring
+(`MULTICA_WORKSPACE_ID`/`FOREMAN_DAEMON_ID`/`MULTICA_TOKEN`): a publish does
+not redeclare a runtime by itself (see [Legacy wiring and restart](#legacy-wiring-and-restart)).
+`publish-cli.sh` is idempotent and can be re-run on an already running Pod;
+`./reset.sh` and `./wire.sh` keep their existing defaults, so a round that
+already has the source and the agent-config can still use `./wire.sh` alone.
+
+### Publication rules
+
+- **Lines.** For the source resolved from `GET /admin/servers` by canonical
+  `ACCESS_URL`, register `cli_id` `multica` (`kind=multica`) and `cli_id` `omp`
+  (`kind=agent`, `adapter=omp`). `required_platforms` and every artifact
+  `platform` must contain **only** `os` and `arch` (`linux/amd64` on the
+  fixture's amd64 node). The API compares `Platform.Key()` on both sides, so a
+  definition and candidate whose keys both carry `libc` match as `os/arch/libc`
+  and are accepted at `/versions`; only when the required platforms and the
+  candidate's artifact keys disagree does `/release` answer `422` with
+  `no artifact for <key>`. The fixture still declares two-segment keys because
+  libc classification is done by the verifier from the ELF interpreter, not
+  declared in the platform.
+- **Artifacts.** Each artifact is a bare ELF reachable over absolute `http(s)`.
+  `file://`, host paths and cluster-only paths are rejected; the control plane
+  fetches each URL itself (at most 512 MiB per artifact), checks its `sha256`,
+  declared `size`, ELF machine and libc against the configured client libcs,
+  and caches the bytes before the `current` pointer moves. A failed check
+  leaves the previous `current` pointer unchanged.
+- **Version strings.** The Agent CLI `version` must equal the token printed by
+  the bound probe's `--version` output exactly: `omp/19.4.0` or `omp 19.4.0`
+  publishes as `19.4.0`, and `omp models ls --help` must advertise `--json`
+  and `--no-extensions`. The Multica CLI version is `multica version --output
+  json`'s `.version`. Any other version string is rejected when the bound
+  probe compares the actual binary with the candidate.
+- **Sequence and readback.** `POST /admin/cli` defines the line (the fixture
+  script tolerates `already registered` on a rerun), `POST
+  /admin/cli/{id}/versions` stores the candidate (every call increments
+  `check_generation`), and `POST /admin/cli/{id}/release` with
+  `{"version":…,"expected_generation":<check_generation>,"expected_release_generation":<current_generation, 0 when none>}`
+  returns `200` with `result=published`, `409` on a stale generation, or `422`
+  with `reasons` when verification fails. Confirm with `GET /admin/cli` (or
+  `GET /admin/cli/{id}`) that each line's `current_version` equals the
+  published version and `current_generation >= 1`. Republishing the identical
+  version and artifacts converges on the existing pointer and keeps
+  `current_generation`; only a new version (or different artifacts, which the
+  service rejects as immutable) moves it. Each release request waits
+  up to `TEST_MULTICA_CLI_RELEASE_TIMEOUT` seconds (default 180) for `/release`
+  to answer because that call synchronously downloads, verifies and caches
+  the artifact; a lost channel is reported differently from a response
+  timeout so the request is not blindly retried.
+
+### Artifact sources and serving
+
+The tested test-server backend image ships the `multica` CLI beside the
+server, so `publish-cli.sh` extracts that binary from `deploy/backend` and
+takes its version from the image itself. The sample Agent CLI is `omp`, and
+`publish-cli.sh` never fetches upstream `latest` on its own: select it with
+`TEST_MULTICA_OMP_BINARY` (a locally verified file) or with a version-pinned
+`TEST_MULTICA_OMP_URL` plus `TEST_MULTICA_OMP_SHA256` from an independently
+trusted source (optional `TEST_MULTICA_OMP_VERSION` must match the probe's
+version token); a `latest` URL or a digest mismatch aborts before the binary
+is executed on this host or published. Both binaries are served by a
+read-only HTTP source inside the test cluster, which is the only fetchable
+form for the control plane:
+
+`publish-cli.sh` writes the binaries to `$(state_root)/cli-source` on the
+schedulable node through a one-shot seed Pod, then applies a single-replica
+Deployment and Service `test-multica-cli-source` (`nginx:1.27-alpine`, host
+path mounted read-only, port `80`). Their URLs are
+`http://test-multica-cli-source.multica-test.svc/multica-<version>` and
+`http://test-multica-cli-source.multica-test.svc/omp-<version>`. The script
+also creates the optional `foreman-catalog-credentials` Secret in `foreman`
+when its key is missing (key = `credential_ref`, value = the test profile's
+PAT), registers the catalog source at `ACCESS_URL` when absent, and asserts
+after publication that the instance Pod's name, UID and container restart
+counts did not change. If the Pod started before the optional Secret existed,
+registration retries until kubelet syncs the file (`TEST_MULTICA_CATALOG_SYNC_RETRIES`,
+default 90).
+
+Manual equivalent on the running Pod (the operations token and port-forward
+from [Register and verify the environment](#register-and-verify-the-environment)):
+
+```sh
+curl -sS -H "Authorization: Bearer $TOKEN" "$FOREMAN_OPS_URL/admin/cli" \
+  | jq '.[] | {cli_id, current_version, current_generation}'
+# POST /admin/cli with {cli_id:"omp", kind:"agent", adapter:"omp", server_id:<id>,
+#   required_platforms:[{os:"linux",arch:"amd64"}]} — no libc key
+# POST /admin/cli/omp/versions with
+#   {version:"<omp --version token>", artifacts:[{platform:{os:"linux",arch:"amd64"},
+#    url:"http://<http-source>/omp-<version>", sha256:"<sha256sum>", size:<bytes>}]}
+# POST /admin/cli/omp/release with
+#   {version:"<version>", expected_generation:<check_generation>, expected_release_generation:0}
+```
+
+### Legacy wiring and restart
+
+The fixture wires the instance with the legacy triple
+`MULTICA_WORKSPACE_ID`/`FOREMAN_DAEMON_ID`/`MULTICA_TOKEN`, so the client has
+no catalog binding and `SourceID()` is empty. The publish hook is dispatched
+by the catalog `server_id`, and discovery skips clients whose `SourceID()`
+does not match that id: after a publish the Pod log records only
+`runtime.redeclare_empty`, not a newly declared runtime. An already-serving
+declaration is likewise never re-registered (`runtime.redeclare_skipped`);
+the new pointer takes effect on the next start. This is a documented limit of
+this wiring, not something the fixture works around in product code.
+
+On this fixture the runtime and the adapter trust therefore appear when the
+container starts with the published facts in place: `./wire.sh`'s
+`apply_agent_config` snapshots the published state, restores it into the
+rebuilt Pod, restarts the container in place (so the `emptyDir` survives) and
+waits for the unique fresh online `provider=omp` runtime. Startup discovery
+also needs a registered agent-config revision for the source/Workspace/adapter
+(`PUT /admin/agent-configs/<server_id>/<workspace>/omp`); without it
+`configuredProfiles` is empty, the Pod logs `runtime.configuration_unavailable`
+and no runtime is declared, so `bind-agent.sh` cannot find `provider=omp`.
+After the verified bound probe succeeds, the log carries
+`discovery.adapter name=omp status=trusted reason="verified published artifact <version>"`
+and `GET /admin/discovery/adapters` lists `omp` with `trusted=true`.
+
+### Memory for a large Agent CLI
+
+The bound probe (`verifyBound`) keeps the artifact bytes in anonymous memory
+and writes them to `$TMPDIR` for the executable probe — roughly **2× the
+artifact size** at peak. The reference `deploy/30-foreman.yaml` container
+requests 512 MiB, limits 1 GiB, and mounts `/tmp` as a disk-backed `emptyDir`
+(no `medium: Memory`); its writes are normally reclaimable page cache. OOM is
+a risk that depends on actual memory headroom, not an inevitable outcome for a
+380 MB `omp` build: it happens when the node's container storage is
+tmpfs-backed (emptyDir writes then count as cgroup shared memory and cannot be
+reclaimed) or when the limit is too close to the artifact size plus the rest
+of the server. Measure the node's memory headroom and storage backing before
+publishing, prefer a 200–300 MiB build via `TEST_MULTICA_OMP_BINARY`, or raise
+the limit as described in
+[`deploy/README.md`](../deploy/README.md) capacity advice.
 
 ## Register and verify the environment
 

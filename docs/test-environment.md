@@ -13,6 +13,7 @@ under test at it.
 | `reset.sh` | stop the instance under test, wipe runtime/task rows, rebuild the test objects, bind the test agent's model source |
 | `recycle.sh` | delete the test namespace |
 | `wire.sh` | point the instance under test at the test server and start it |
+| `publish-cli.sh` | serve the tested `multica` binary and the `omp` Agent CLI from a read-only in-cluster HTTP source and publish both CLI release lines for the catalog source at the test access point |
 | `bind-agent.sh` | bind the test agent to the runtime the instance registers |
 | `pin-node.sh` | write the job policy's node selector so the test agent's Jobs land on one node |
 
