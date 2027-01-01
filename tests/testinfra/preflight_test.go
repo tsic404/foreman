@@ -23,6 +23,7 @@ var preflightEntries = []struct {
 	{"wire.sh", []string{"kubectl", "curl", "jq", "base64"}},
 	{"publish-cli.sh", []string{"kubectl", "curl", "jq", "base64", "python3", "awk", "sed", "sha256sum", "wc"}},
 	{"bind-agent.sh", []string{"curl", "jq"}},
+	{"project-agent-config.sh", []string{"kubectl", "curl", "jq", "base64", "sha256sum", "cut", "sed"}},
 }
 
 // recordingStub stands in for one external command and records that it ran.

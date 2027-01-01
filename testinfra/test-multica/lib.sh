@@ -35,6 +35,9 @@ ACCESS_URL=${TEST_MULTICA_ACCESS_URL:-http://test-multica-server.$NS.svc:8080}
 INSTANCE_NS=${TEST_MULTICA_INSTANCE_NS:-foreman}
 INSTANCE=${TEST_MULTICA_INSTANCE:-foreman}
 INSTANCE_SECRET=${TEST_MULTICA_INSTANCE_SECRET:-foreman-secret}
+# Foreman creates the task Jobs in this namespace; the project script writes
+# the per-attempt agent-config Secret where the Job's kubelet can mount it.
+JOB_NAMESPACE=${TEST_MULTICA_JOB_NAMESPACE:-multica-agents}
 # Names of the test workspace's objects. The reset entry rebuilds these.
 WORKSPACE_NAME=${TEST_MULTICA_WORKSPACE_NAME:-Foreman Test}
 WORKSPACE_SLUG=${TEST_MULTICA_WORKSPACE_SLUG:-foreman-test}
@@ -944,6 +947,41 @@ OPS_AUTH_REQUEST_EOF
 # probe the source, resolve the registered source id, write the revision and
 # read it back. It runs inside ops_surface.
 apply_agent_config_surface() {
+	server_id=$(ops_agent_config_source) || exit 1
+	document=$work/agent-config-document.json
+	agent_config_document >"$document" || die "could not build the agent-config document"
+	chmod 600 "$document"
+	body=$(jq -nc --arg profile "$fixture_profile_id" \
+		--slurpfile config "$document" \
+		'{profile:$profile,file_name:"config.json",secret_ref:"foreman-test-agent-config",config:$config[0]}') ||
+		die "could not encode the agent-config body"
+	put_body=$work/put.body
+	put_status=$work/put.status
+	ops_authenticated "$put_body" "$put_status" -sS -m 60 \
+		--config "$curl_config" -X PUT \
+		"$FOREMAN_OPS_URL/admin/agent-configs/$server_id/$(workspace_id)/omp" \
+		-H 'Content-Type: application/json' -d "$body" ||
+		die "cannot reach $FOREMAN_OPS_URL/admin/agent-configs"
+	status=$(cat "$put_status")
+	[ "$status" = 200 ] || die "agent-config registration failed (HTTP $status)"
+	readback_body=$work/readback.body
+	readback_status=$work/readback.status
+	ops_authenticated "$readback_body" "$readback_status" -fsS -m 30 \
+		--config "$curl_config" \
+		"$FOREMAN_OPS_URL/admin/agent-configs/$server_id/$(workspace_id)/omp?profile=$fixture_profile_id" ||
+		die "cannot read back the agent-config revision"
+	readback=$(cat "$readback_body")
+	revision=$(printf '%s' "$readback" | jq -er .revision) ||
+		die "agent-config read-back carries no revision"
+	[ "$revision" -ge 1 ] ||
+		die "agent-config read-back revision is $revision, want at least 1"
+	info "agent-config registered: source $server_id, workspace $(workspace_id), profile $fixture_profile_id (revision $revision)"
+}
+
+# ops_agent_config_source resolves the fixture's registered source id in the
+# management surface. It runs inside ops_surface; the leading probe proves the
+# tunnel carries this run's bearer before the real list is requested.
+ops_agent_config_source() {
 	probe_body=$work/probe.body
 	probe_status=$work/probe.status
 	attempt=0
@@ -974,40 +1012,49 @@ apply_agent_config_surface() {
 		'[.[] | select(((.url // .URL // "") | rtrimstr("/")) == $url)][0].server_id // ""')
 	[ -n "$server_id" ] ||
 		die "no registered source for $ACCESS_URL — restore or register the source before ./wire.sh"
-	body=$(jq -nc --arg profile "$fixture_profile_id" \
-		'{profile:$profile,file_name:"config.json",secret_ref:"foreman-test-agent-config",config:{}}') ||
-		die "could not encode the agent-config body"
-	put_body=$work/put.body
-	put_status=$work/put.status
-	ops_authenticated "$put_body" "$put_status" -sS -m 60 \
-		--config "$curl_config" -X PUT \
-		"$FOREMAN_OPS_URL/admin/agent-configs/$server_id/$(workspace_id)/omp" \
-		-H 'Content-Type: application/json' -d "$body" ||
-		die "cannot reach $FOREMAN_OPS_URL/admin/agent-configs"
-	status=$(cat "$put_status")
-	[ "$status" = 200 ] || die "agent-config registration failed (HTTP $status)"
-	readback_body=$work/readback.body
-	readback_status=$work/readback.status
-	ops_authenticated "$readback_body" "$readback_status" -fsS -m 30 \
-		--config "$curl_config" \
-		"$FOREMAN_OPS_URL/admin/agent-configs/$server_id/$(workspace_id)/omp?profile=$fixture_profile_id" ||
-		die "cannot read back the agent-config revision"
-	readback=$(cat "$readback_body")
-	revision=$(printf '%s' "$readback" | jq -er .revision) ||
-		die "agent-config read-back carries no revision"
-	[ "$revision" -ge 1 ] ||
-		die "agent-config read-back revision is $revision, want at least 1"
-	info "agent-config registered: source $server_id, workspace $(workspace_id), profile $fixture_profile_id (revision $revision)"
+	printf '%s' "$server_id"
 }
 
-apply_agent_config() {
-	# Apply the agent-config revision reset.sh recorded. Foreman reads revisions
-	# only from its admin surface and only at startup, so this runs after the
-	# instance is up: restore the saved facts, port-forward the ops Service, write
-	# the revision, restart the container in place, and read back both the revision
-	# and the upstream runtime. The port-forward is local to this function and
-	# always torn down; the deployment-wide token travels in a private curl config,
-	# never in argv.
+# project_agent_config_surface writes the attempt's bound projection to the
+# path given by the caller. The projection route binds an unbound attempt to
+# the scope's current revision, so callers must only invoke it after the
+# attempt's Job proves the claim froze the binding.
+project_agent_config_surface() {
+	_attempt_id=$1
+	_view=$2
+	server_id=$(ops_agent_config_source) || exit 1
+	body_file=$work/agent-config-view.body
+	status_file=$work/agent-config-view.status
+	ops_authenticated "$body_file" "$status_file" -fsS -m 30 \
+		--config "$curl_config" \
+		"$FOREMAN_OPS_URL/admin/agent-configs/$server_id/$(workspace_id)/omp/projection?profile=$fixture_profile_id&attempt_id=$_attempt_id" ||
+		die "cannot read the attempt's agent-config projection"
+	status=$(cat "$status_file")
+	[ "$status" = 200 ] ||
+		die "agent-config projection read-back failed (HTTP $status)"
+	cat "$body_file" >"$_view"
+}
+
+# agent_config_attempt_binding <attempt-id> <out>: read the persistent
+# binding before the projection GET. The GET binds an unbound attempt to the
+# current revision as a side effect, so a missing binding must be refused
+# here rather than proved by the GET itself.
+agent_config_attempt_binding() {
+	_attempt_id=$1
+	_out=$2
+	_state_file=$(instance_env FOREMAN_AGENT_CONFIG_STATE_FILE 2>/dev/null || true)
+	[ -n "$_state_file" ] || _state_file=/var/lib/foreman/agent-configs.json
+	_pod=$(instance_pod) || exit 1
+	_state=$(k -n "$INSTANCE_NS" exec "pod/$_pod" -- cat "$_state_file" 2>/dev/null) ||
+		die "cannot read the agent-config state from $INSTANCE_NS/$_pod at $_state_file"
+	printf '%s' "$_state" | jq -e --arg id "$_attempt_id" \
+		'.attempts[]? | select(.attempt_id == $id)' >"$_out" ||
+		die "attempt $_attempt_id is not bound to an agent-config revision — wait for the claim to bind it; refusing to let the projection GET create that binding"
+}
+
+# load_agent_config_fixture validates the fixture reset.sh wrote and exposes
+# fixture_server, fixture_ws and fixture_profile_id to the calling script.
+load_agent_config_fixture() {
 	[ -r "$AGENT_CONFIG_FIXTURE" ] ||
 		die "no agent-config fixture at $AGENT_CONFIG_FIXTURE — run ./reset.sh first"
 	fixture_server=$(jq -er .server_url "$AGENT_CONFIG_FIXTURE") ||
@@ -1025,6 +1072,17 @@ apply_agent_config() {
 	esac
 	[ "${#fixture_profile_id}" -eq 36 ] ||
 		die "agent-config fixture has no valid runtime profile id"
+}
+
+apply_agent_config() {
+	# Apply the agent-config revision reset.sh recorded. Foreman reads revisions
+	# only from its admin surface and only at startup, so this runs after the
+	# instance is up: restore the saved facts, port-forward the ops Service, write
+	# the revision, restart the container in place, and read back both the revision
+	# and the upstream runtime. The port-forward is local to this function and
+	# always torn down; the deployment-wide token travels in a private curl config,
+	# never in argv.
+	load_agent_config_fixture
 	restore_instance_state
 	# The catalog and release registries are loaded once at process start, and
 	# the restore above writes their files underneath a process that started
@@ -1339,6 +1397,53 @@ model_provider_document() {
 	printf '    models:\n'
 	printf '      - id: %s\n' "$(yaml_scalar "$MODEL_ID")"
 	printf '        name: %s\n' "$(yaml_scalar "$(model_selector)")"
+}
+
+# model_provider_json is the same registration as one compact, key-sorted JSON
+# object. The agent-config admin surface accepts only a JSON object and records
+# the digest of its canonical form, so the fixture emits the object in the
+# shape encoding/json produces: sorted keys, HTML-safe `<`, `>` and `&`, and
+# escaped U+2028/U+2029 separators. The credential travels on stdin so it never
+# reaches jq's argv.
+model_provider_json() {
+	_key=$(model_api_key) || die "model endpoint credential is missing"
+	_json=$(printf '%s' "$_key" | jq -Rs -cS \
+		--arg provider "$MODEL_PROVIDER" \
+		--arg baseUrl "$MODEL_BASE_URL" \
+		--arg api "$MODEL_API" \
+		--arg id "$MODEL_ID" \
+		--arg name "$(model_selector)" \
+		'. as $apiKey | {providers: {($provider): {baseUrl: $baseUrl, apiKey: $apiKey, api: $api, models: [{id: $id, name: $name}]}}}' |
+		sed -e 's/&/\\u0026/g' -e 's/</\\u003c/g' -e 's/>/\\u003e/g' \
+			-e 's/\xe2\x80\xa8/\\u2028/g' -e 's/\xe2\x80\xa9/\\u2029/g') ||
+		die "could not encode the model provider registration"
+	printf '%s' "$_json"
+}
+
+# agent_config_document is the document the round registers as its agent-config
+# revision and the per-attempt projection Secret carries. Foreman keeps only
+# the revision's digest, so the fixture rebuilds the same document from the
+# round's model source instead of storing it a second time. The ollama source
+# has no provider registration file (omp uses its built-in provider), so its
+# revision carries an empty object.
+agent_config_document() {
+	_source=$(model_source) || die "cannot resolve the model source"
+	case $_source in
+	endpoint)
+		model_provider_json
+		;;
+	scripted)
+		scripted_model_backend ||
+			die "Deployment $NS/$SCRIPTED_BACKEND_DEPLOY is missing — deploy the scripted backend before applying agent-config"
+		scripted_model_endpoint "$scripted_model_id"
+		model_provider_json
+		;;
+	ollama)
+		local_model_backend ||
+			die "Deployment $NS/$MODEL_BACKEND_DEPLOY is missing — deploy the ollama backend before applying agent-config"
+		printf '{}'
+		;;
+	esac
 }
 
 # state_root: the node path the Job home is mounted from. The instance under

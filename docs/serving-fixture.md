@@ -417,6 +417,13 @@ not redeclare a runtime by itself (see [Legacy wiring and restart](#legacy-wirin
 `./reset.sh` and `./wire.sh` keep their existing defaults, so a round that
 already has the source and the agent-config can still use `./wire.sh` alone.
 
+Before a dispatched task's Job can mount its agent-config file, create the
+per-attempt projection Secret with `./project-agent-config.sh <task-id>
+[attempt]` once the task is claimed and its Job exists ([Project the
+agent-config Secret for a task attempt](#project-the-agent-config-secret-for-a-task-attempt)). The
+revision and the Secret's content come from the same round model source; the
+step is idempotent and does not roll or restart the Pod.
+
 ### Publication rules
 
 - **Lines.** For the source resolved from `GET /admin/servers` by canonical
@@ -523,6 +530,11 @@ also needs a registered agent-config revision for the source/Workspace/adapter
 (`PUT /admin/agent-configs/<server_id>/<workspace>/omp`); without it
 `configuredProfiles` is empty, the Pod logs `runtime.configuration_unavailable`
 and no runtime is declared, so `bind-agent.sh` cannot find `provider=omp`.
+The revision's document is the round's model provider registration: the same
+provider document `./reset.sh` installs (`providers.<provider>` with `baseUrl`,
+`apiKey`, `api` and one model), or `{}` for the ollama source, which has no
+registration file. Foreman records only its digest and size; it never stores
+or creates Secret content.
 After the verified bound probe succeeds, the log carries
 `discovery.adapter name=omp status=trusted reason="verified published artifact <version>"`
 and `GET /admin/discovery/adapters` lists `omp` with `trusted=true`.
@@ -629,6 +641,101 @@ Submit an authorized task from the original Multica Issue, following SCN-7's
 serving checklist. The rule preview must select the same environment and the
 Issue must show that it can be accepted; a `201` from a create route does not
 prove dispatch.
+
+## Project the agent-config Secret for a task attempt
+
+Foreman validates an agent-config revision, freezes it to the attempt when the
+claim runs and computes the per-attempt mount description, but it never creates
+the Secret (`deploy/README.md` §Agent configuration surface). The fixture's
+projection step creates that Secret from the attempt's bound projection:
+
+```sh
+./project-agent-config.sh <task-id> [attempt]   # attempt defaults to 1
+```
+
+The input is the task id once the control plane has created the task, and the
+attempt number when a new claim retries it (the first claim is `1`; the Job's
+`foreman.tsic.top/attempt` annotation carries the number). The script requires
+exactly one Job for that task and attempt in the Job namespace, then checks
+the Job's frozen projection facts before it reads the side-effecting
+projection route:
+
+- The Job's `cred` Secret must exist and its `attempt.json` must freeze the
+  same task/attempt/workspace and the same resolved `config.secret_ref`,
+  `config.secret_name`, `config.file_name`, `config.mount_path`, `config.revision`
+  and `config.sha256`.
+- The Job's `agent-config` volume must reference that `config.secret_name`,
+  select `config.file_name` as both item key and path, and set
+  `FOREMAN_JOB_AGENT_CONFIG` to `config.mount_path`.
+- The instance state (`FOREMAN_AGENT_CONFIG_STATE_FILE`, default
+  `/var/lib/foreman/agent-configs.json`) must already contain an attempt
+  binding for the attempt id. This check happens before the projection GET,
+  because that GET would bind an unbound attempt to the scope's current
+  revision.
+
+If the Job is absent, has no valid projection volume/credential config, or
+the attempt has no persisted binding, the script refuses without calling the
+projection route or writing a Secret. The script derives and creates:
+
+- **Attempt id:** `<task-id>-<attempt>`, matching
+  `registry.AttemptID(taskID, attempt)`.
+- **Secret name:** `fm-<slug>-agent-config`, matching
+  `agentconfig.SecretNameForAttempt(attemptID)`. When the attempt id is at
+  most 40 characters the slug is the attempt id as-is; otherwise it is the
+  first 32 characters, `-`, and the first 4 bytes of `sha256(attemptID)` in
+  hex.
+- **Namespace:** the Job namespace, `multica-agents` by default (the
+  instance's `FOREMAN_JOB_NAMESPACE`, overridable with
+  `TEST_MULTICA_JOB_NAMESPACE`).
+- **Key:** the bound revision's `file_name` from `GET
+  /admin/agent-configs/<server_id>/<workspace>/omp/projection?profile=<profile>&attempt_id=<attemptID>`,
+  normally `config.json`. The Job volume selects that exact key, so it must not
+  be hard-coded when a deployment registers another name.
+- **Content:** the same model registration document that round registered —
+  the endpoint triple when supplied, else the selected local source
+  (`providers.<provider>` with `baseUrl`, `apiKey`, `api`, one model; `{}` for
+  ollama, whose built-in provider has no registration file). Foreman retains
+  only the revision digest, so the script rebuilds the document from the same
+  model-source environment in the admin surface's canonical bytes (including
+  HTML and U+2028/U+2029 escaping) and refuses to create the Secret when its
+  sha256 differs from the bound revision digest.
+
+After the persisted binding proves the attempt is bound, the projection route
+returns that attempt's revision even if the scope has since registered a newer
+one. The script then requires the projection's `secret_ref`, `secret_name`,
+`file_name`, `revision`, `sha256` and `mount_path` to agree with the Job's
+frozen config; a disagreement refuses before any create/apply because the Job
+would mount the other revision. If the local model source differs from that
+bound revision, the digest check fails and no Secret is written. The script
+renders the Secret with
+`kubectl create secret generic --dry-run=client -o yaml` and applies that
+manifest with `kubectl apply`, so re-running the same task and attempt converges
+on the same object without restarting the Foreman Deployment.
+
+### Dependency and timing
+
+- **Registered revision first.** `./wire.sh` must have registered the
+  agent-config revision for this source, Workspace and `omp` backend
+  (`apply_agent_config`); a missing registration is an error. The script also
+  needs the same model-source environment and deployed backend as that round,
+  or the digest check fails.
+- **Task id and claim binding before projection.** The task id exists only
+  after the task is dispatched from its authorized source (see [Publish the
+  scoped rule and dispatch](#publish-the-scoped-rule-and-dispatch)); the claim
+  then creates the attempt's Job and freezes its revision before this step
+  runs. Read the task id from the control plane, wait for the Job to exist,
+  then run the script. Kubelet retries mounting the missing Secret, so a Job
+  that starts first stays in `Init:0/1` with `secret "..." not found` only
+  until this step creates the object.
+- **Mount shape.** The Job mounts the Secret's `file_name` key read-only at
+  `/run/foreman/agent-config/<file_name>`; for `omp` the same key is also a
+  SubPath at `$HOME/.omp/agent/models.yml`. The Secret must therefore live in
+  the Job's namespace and carry exactly that key.
+- **Repeat and retry.** Repeating the same task and attempt is idempotent and
+  requires no Foreman Deployment restart. A duplicate claim increments the
+  attempt number and needs a new Secret for that new attempt id; keep the same
+  registered revision or re-run `./wire.sh` before projecting the new attempt,
+  and wait for the new attempt's Job before running the script.
 
 ## Required observations
 

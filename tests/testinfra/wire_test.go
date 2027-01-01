@@ -54,6 +54,54 @@ case " $* " in
 *" get deploy $TEST_MULTICA_INSTANCE -o jsonpath={.spec.selector.matchLabels} "*)
 	printf '{"app.kubernetes.io/name":"foreman"}'
 	;;
+*" get deploy $TEST_MULTICA_INSTANCE -o jsonpath="*FOREMAN_AGENT_CONFIG_STATE_FILE*)
+	printf '/var/lib/foreman/agent-configs.json'
+	;;
+*" get deploy $TEST_MULTICA_INSTANCE -o jsonpath="*FOREMAN_STATE_ROOT*)
+	printf '/var/lib/foreman'
+	;;
+*" get deploy test-multica-scripted -o jsonpath="*)
+	printf 'fixture:deterministic'
+	;;
+*" create secret generic "*)
+	secret_name= secret_ns= from= dry_run=0
+	while [ $# -gt 0 ]; do
+		case $1 in
+		-n) secret_ns=$2; shift 2 ;;
+		--from-file=*) from=${1#--from-file=}; shift ;;
+		--dry-run=client) dry_run=1; shift ;;
+		-o) shift 2 ;;
+		create|secret|generic) shift ;;
+		-*) shift ;;
+		*) secret_name=$1; shift ;;
+		esac
+	done
+	if [ "$dry_run" -ne 1 ]; then
+		marker="$STUB_STATE/created-secret-$secret_ns-$secret_name"
+		if [ -f "$marker" ]; then
+			printf 'Error from server (AlreadyExists): secrets "%s" already exists\n' "$secret_name" >&2
+			exit 1
+		fi
+		: >"$marker"
+		printf 'secret/%s created\n' "$secret_name"
+		exit 0
+	fi
+	key=${from%%=*}
+	path=${from#*=}
+	cp "$path" "$STUB_STATE/projected-secret-document"
+	printf '%s' "$secret_name" >"$STUB_STATE/projected-secret-name"
+	printf '%s' "$secret_ns" >"$STUB_STATE/projected-secret-namespace"
+	printf '%s' "$key" >"$STUB_STATE/projected-secret-key"
+	printf 'apiVersion: v1\nkind: Secret\nmetadata:\n  name: %s\n  namespace: %s\ntype: Opaque\ndata:\n  %s: %s\n' \
+		"$secret_name" "$secret_ns" "$key" "$(base64 -w0 "$path")"
+	;;
+*" apply -f "*)
+	prev=
+	for arg in "$@"; do
+		if [ "$prev" = -f ]; then cp "$arg" "$STUB_STATE/projected-secret-manifest"; fi
+		prev=$arg
+	done
+	;;
 *" get pod -l app.kubernetes.io/name=foreman -o name "*)
 	if [ -f "$STUB_STATE/started" ]; then
 		printf 'pod/foreman-new\n'
@@ -61,8 +109,22 @@ case " $* " in
 		printf 'pod/foreman-old\n'
 	fi
 	;;
+*" get jobs -l foreman.tsic.top/task-id="*)
+	if [ -f "$STUB_STATE/jobs.json" ]; then
+		cat "$STUB_STATE/jobs.json"
+	else
+		printf '{"items":[]}'
+	fi
+	;;
 *" exec pod/foreman-old -- cat /var/lib/foreman/catalog-sources.json"*)
 	printf '[{"ID":"test-multica","URL":"http://test-multica-server.multica-test.svc:8080","CredentialRef":"test-multica"}]'
+	;;
+*" exec pod/foreman-new -- cat /var/lib/foreman/agent-configs.json"*|*" exec pod/foreman-old -- cat /var/lib/foreman/agent-configs.json"*)
+	if [ -f "$STUB_STATE/agent-config-state.json" ]; then
+		cat "$STUB_STATE/agent-config-state.json"
+	else
+		printf '{"revisions":[],"attempts":[]}'
+	fi
 	;;
 *" exec pod/foreman-old -- sh -c "*|*" exec pod/foreman-new -- sh -c "*)
 	# Run the probe script for real against a stub state root, so the case
@@ -97,12 +159,21 @@ case " $* " in
 *" get secret $TEST_MULTICA_INSTANCE_SECRET -o name "*)
 	printf 'secret/%s\n' "$TEST_MULTICA_INSTANCE_SECRET"
 	;;
+*" get secret "*"-o json"*)
+	if [ -f "$STUB_STATE/job-credential-secret.json" ]; then
+		cat "$STUB_STATE/job-credential-secret.json"
+	else
+		printf '{}'
+	fi
+	;;
 *" scale deploy $TEST_MULTICA_INSTANCE --replicas=0 "*)
 	;;
 *" scale deploy $TEST_MULTICA_INSTANCE --replicas=1 "*)
 	: >"$STUB_STATE/started"
 	;;
 *" rollout status deploy $TEST_MULTICA_INSTANCE "*)
+	;;
+*" rollout restart "*)
 	;;
 *" wait --for=delete pod -l app.kubernetes.io/name=foreman "*|*" wait --for=condition=Ready pod -l app.kubernetes.io/name=foreman "*)
 	;;
@@ -210,11 +281,31 @@ case "$method $url" in
 		printf '[{"server_id":"test-multica","url":"http://test-multica-server.multica-test.svc:8080"}]'
 	fi
 	;;
+*"/projection?profile="*)
+	if [ -f "$STUB_STATE/agent-config-projection.json" ]; then
+		if [ -n "$out" ] && [ "$out" != /dev/null ]; then
+			cat "$STUB_STATE/agent-config-projection.json" >"$out"
+		else
+			cat "$STUB_STATE/agent-config-projection.json"
+		fi
+	else
+		printf '{"error":"agent configuration is not registered"}'
+		if [ -n "$write" ]; then printf '404'; fi
+	fi
+	;;
 *"/admin/agent-configs/test-multica/workspace-1/omp?profile="*)
 	if [ -n "$out" ] && [ "$out" != /dev/null ]; then
-		printf '{"revision":3}' >"$out"
+		if [ -f "$STUB_STATE/agent-config-view.json" ]; then
+			cat "$STUB_STATE/agent-config-view.json" >"$out"
+		else
+			printf '{"revision":3}' >"$out"
+		fi
 	else
-		printf '{"revision":3}'
+		if [ -f "$STUB_STATE/agent-config-view.json" ]; then
+			cat "$STUB_STATE/agent-config-view.json"
+		else
+			printf '{"revision":3}'
+		fi
 	fi
 	;;
 *"/admin/agent-configs/"*)
@@ -250,6 +341,42 @@ case "$method $url" in
 esac
 `
 
+const wireSSStub = `#!/bin/sh
+set -eu
+if [ "${STUB_TUNNEL_FAIL_AFTER_PREFLIGHT:-}" = 1 ]; then
+	if [ ! -f "$STUB_STATE/ss-preflight" ]; then
+		: >"$STUB_STATE/ss-preflight"
+	else
+		exit 0
+	fi
+fi
+if [ "${STUB_TUNNEL_PORT_STOLEN:-}" = 1 ]; then
+	exit 0
+fi
+owner=$(cat "$STUB_STATE/tunnel-pid" 2>/dev/null || printf 0)
+case " $* " in
+*" -lt "*)
+	printf 'LISTEN 0 4096 127.0.0.1:%s 0.0.0.0:* users:(("kubectl",pid=%s,fd=3))\n' "${TEST_MULTICA_FOREMAN_OPS_PORT:-18081}" "$owner"
+	;;
+*)
+	peer=40000
+	for arg in "$@"; do
+		case $arg in
+		*"dport = :"*) peer=${arg#*dport = :}; peer=${peer%% *} ;;
+		esac
+	done
+	if [ "${STUB_TUNNEL_DECOY_CONNECTION:-}" = 1 ]; then
+		if [ "$peer" = 40000 ]; then
+			peer=40001
+		else
+			peer=40000
+		fi
+	fi
+	printf 'ESTAB 0 0 127.0.0.1:%s 127.0.0.1:%s users:(("kubectl",pid=%s,fd=4))\n' "${TEST_MULTICA_FOREMAN_OPS_PORT:-18081}" "$peer" "$owner"
+	;;
+esac
+`
+
 type wireRun struct {
 	err      error
 	stderr   string
@@ -280,6 +407,17 @@ func TestWireColdStartAndRerunInTheSameEnvironment(t *testing.T) {
 	if first.agentCfg["profile"] != "44444444-4444-4444-8444-444444444444" {
 		t.Errorf("agent-config profile = %v, want the profile id\n--- curl calls ---\n%s", first.agentCfg["profile"], first.curlArgs)
 	}
+	config, ok := first.agentCfg["config"].(map[string]any)
+	if !ok {
+		t.Error("agent-config PUT carries no JSON object config")
+	} else if providers, ok := config["providers"].(map[string]any); !ok || providers["scripted"] == nil {
+		t.Error("agent-config PUT does not register the round's model provider")
+	}
+	rawAgentCfg, err := os.ReadFile(filepath.Join(dir, "state", "agent-config.json"))
+	if err != nil {
+		t.Fatalf("read the wire agent-config PUT body: %v", err)
+	}
+	assertWireRegistrationSupportsProjection(t, dir, rawAgentCfg)
 	if !strings.Contains(first.stderr, "runtime registered upstream") {
 		t.Errorf("wire.sh did not read the runtime back:\n%s", first.stderr)
 	}
@@ -328,6 +466,50 @@ func TestWireColdStartAndRerunInTheSameEnvironment(t *testing.T) {
 		t.Errorf("restart count after rerun = %s, want 4 (two per pass)", second.restarts)
 	}
 	assertLegacyDeletes(t, second.patch)
+}
+
+func TestWireKeepsFileCredentialOutOfArgv(t *testing.T) {
+	dir := t.TempDir()
+	sentinel := "sk-wire-sentinel-4d8e6b1a"
+	keyPath := filepath.Join(dir, "model-api-key")
+	if err := os.WriteFile(keyPath, []byte(sentinel), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	run := runWireWithEnv(t, dir, map[string]string{
+		"TEST_MULTICA_MODEL_BASE_URL":     "http://gateway.test/v1",
+		"TEST_MULTICA_MODEL_ID":           "model-wire",
+		"TEST_MULTICA_MODEL_API_KEY":      "",
+		"TEST_MULTICA_MODEL_API_KEY_FILE": keyPath,
+	})
+	if run.err != nil {
+		t.Fatalf("wire.sh failed with a file credential: %v\n--- stderr ---\n%s", run.err, redact(run.stderr, sentinel))
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, "state", "agent-config.json"))
+	if err != nil {
+		t.Fatal("wire.sh did not store the agent-config PUT body")
+	}
+	if !bytes.Contains(raw, []byte(sentinel)) {
+		t.Fatal("wire PUT document does not carry the file credential")
+	}
+	var put struct {
+		Config json.RawMessage `json:"config"`
+	}
+	if err := json.Unmarshal(raw, &put); err != nil {
+		t.Fatal("wire PUT body is not valid JSON")
+	}
+	var doc modelsDocument
+	if err := json.Unmarshal(put.Config, &doc); err != nil {
+		t.Fatal("wire PUT config is not a valid model document")
+	}
+	if doc.Providers["foreman-test"].APIKey != sentinel {
+		t.Fatal("wire PUT does not carry the file credential verbatim")
+	}
+	for _, name := range []string{"external-argv.log", "kubectl.calls", "curl.calls"} {
+		body, _ := os.ReadFile(filepath.Join(dir, name))
+		if bytes.Contains(body, []byte(sentinel)) {
+			t.Fatalf("an external command argv in %s contained the file credential", name)
+		}
+	}
 }
 
 // TestWireRefusesToSendCredentialsBeforeTheTunnelConfirms: when the forward
@@ -488,7 +670,7 @@ while True:
     conn.close()
 `
 
-const stubServerScript = `import socket, sys, os, threading
+const stubServerScript = `import socket, sys, os, threading, json
 port, state = int(sys.argv[1]), sys.argv[2]
 listener = socket.socket()
 listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -507,6 +689,7 @@ def serve(conn):
     head, _, rest = body.partition(b"\r\n\r\n")
     first = head.split(b"\r\n", 1)[0].decode("ascii", "replace")
     target = first.split()[1] if len(first.split()) > 1 else ""
+    method = first.split()[0] if first.split() else ""
     length = 0
     for line in head.split(b"\r\n")[1:]:
         name, _, value = line.partition(b":")
@@ -517,13 +700,26 @@ def serve(conn):
         if not chunk:
             break
         rest += chunk
+    def record(name):
+        with open(os.path.join(state, name), "w", encoding="utf-8") as handle:
+            json.dump({"method": method, "target": target, "body": rest[:length].decode("utf-8", "replace")}, handle)
     response = b"[]"
     status = "200"
     if target.startswith("/admin/servers"):
         response = b'[{"server_id":"test-multica","url":"http://test-multica-server.multica-test.svc:8080"}]'
+    elif "/projection?profile=" in target:
+        record("projection-request.json")
+        projection_path = os.path.join(state, "agent-config-projection.json")
+        if os.path.exists(projection_path):
+            response = open(projection_path, "rb").read()
+        else:
+            status = "404"
+            response = b'{"error":"agent configuration is not registered"}'
     elif "profile=" in target:
-        response = b'{"revision":3}'
+        view_path = os.path.join(state, "agent-config-view.json")
+        response = open(view_path, "rb").read() if os.path.exists(view_path) else b'{"revision":3}'
     elif target.startswith("/admin/agent-configs/"):
+        record("put-agent-config-request.json")
         with open(os.path.join(state, "agent-config.json"), "wb") as handle:
             handle.write(rest[:length])
         response = b"{}"
@@ -1029,6 +1225,10 @@ func runWireWithEnv(t *testing.T, dir string, extra map[string]string) wireRun {
 	if _, err := exec.LookPath("sh"); err != nil {
 		t.Skipf("host has no sh: %v", err)
 	}
+	realJQ, err := exec.LookPath("jq")
+	if err != nil {
+		t.Skipf("host has no jq: %v", err)
+	}
 	binDir := filepath.Join(dir, "bin")
 	entryDir := filepath.Join(dir, "test-multica")
 	homeDir := filepath.Join(dir, "home")
@@ -1041,43 +1241,11 @@ func runWireWithEnv(t *testing.T, dir string, extra map[string]string) wireRun {
 	}
 	writeExecutable(t, filepath.Join(binDir, "kubectl"), wireKubectlStub)
 	writeExecutable(t, filepath.Join(binDir, "curl"), wireCurlStub)
+	argvLog := filepath.Join(dir, "external-argv.log")
+	writeExecutable(t, filepath.Join(binDir, "jq"), fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$*\" >>\"$STUB_ARGV_LOG\"\nexec %s \"$@\"\n", shellQuote(realJQ)))
 	// ss reports the listener owner. The stub answers for this run's pid unless
 	// the case drops the forward before connect, when the port has no owner.
-	writeExecutable(t, filepath.Join(binDir, "ss"), `#!/bin/sh
-set -eu
-if [ "${STUB_TUNNEL_FAIL_AFTER_PREFLIGHT:-}" = 1 ]; then
-	if [ ! -f "$STUB_STATE/ss-preflight" ]; then
-		: >"$STUB_STATE/ss-preflight"
-	else
-		exit 0
-	fi
-fi
-if [ "${STUB_TUNNEL_PORT_STOLEN:-}" = 1 ]; then
-	exit 0
-fi
-owner=$(cat "$STUB_STATE/tunnel-pid" 2>/dev/null || printf 0)
-case " $* " in
-*" -lt "*)
-	printf 'LISTEN 0 4096 127.0.0.1:%s 0.0.0.0:* users:(("kubectl",pid=%s,fd=3))\n' "${TEST_MULTICA_FOREMAN_OPS_PORT:-18081}" "$owner"
-	;;
-*)
-	peer=40000
-	for arg in "$@"; do
-		case $arg in
-		*"dport = :"*) peer=${arg#*dport = :}; peer=${peer%% *} ;;
-		esac
-	done
-	if [ "${STUB_TUNNEL_DECOY_CONNECTION:-}" = 1 ]; then
-		if [ "$peer" = 40000 ]; then
-			peer=40001
-		else
-			peer=40000
-		fi
-	fi
-	printf 'ESTAB 0 0 127.0.0.1:%s 127.0.0.1:%s users:(("kubectl",pid=%s,fd=4))\n' "${TEST_MULTICA_FOREMAN_OPS_PORT:-18081}" "$peer" "$owner"
-	;;
-esac
-`)
+	writeExecutable(t, filepath.Join(binDir, "ss"), wireSSStub)
 	for _, name := range []string{"wire.sh", "lib.sh"} {
 		body, err := os.ReadFile(filepath.Join(libDir, name))
 		if err != nil {
@@ -1156,6 +1324,7 @@ esac
 		"STUB_TUNNEL_LOG":                   filepath.Join(stateDir, "tunnel.log"),
 		"STUB_KUBECTL_CALLS":                filepath.Join(dir, "kubectl.calls"),
 		"STUB_CURL_CALLS":                   curlCalls,
+		"STUB_ARGV_LOG":                     argvLog,
 		"TEST_MULTICA_PROFILE":              "test-multica",
 		"TEST_MULTICA_SERVER_URL":           "http://server.test.local:8080",
 		"TEST_MULTICA_ACCESS_URL":           "http://test-multica-server.multica-test.svc:8080/",
