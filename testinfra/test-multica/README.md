@@ -23,6 +23,7 @@ itself, one face per consumer (see §Addresses).
 | `wire.sh` | Wiring entry: points the instance under test at the access point and starts it |
 | `publish-cli.sh` | CLI release entry: serves the tested `multica` binary and the `omp` Agent CLI from a read-only in-cluster HTTP source, registers the catalog source and both CLI lines at the access point, publishes them and reads `GET /admin/cli` back without restarting the instance |
 | `bind-agent.sh` | Binds the test agent to the runtime the instance registers (the step between "the instance is up" and "tasks can be dispatched") |
+| `project-agent-config.sh` | Per-attempt projection entry: requires the claim's Job, reads that attempt's bound agent-config projection and creates the `fm-<slug>-agent-config` Secret in the Job namespace keyed by the bound revision's `file_name`; idempotent and does not restart the instance |
 | `pin-node.sh` | Placement entry: writes the job policy's nodeSelector axis so the test agent's Jobs land on one node (the same-node window the TC11 cache case needs), rolls the instance and verifies the loaded file's hash; when the instance is stopped it records the expected startup line as a witness and exits 3, and `./wire.sh` (or `./pin-node.sh --verify`) checks it after start; `--off` restores the no-axis deployment |
 | `recycle.sh` | Recycle entry: deletes the namespace, nothing else |
 | `selfcheck.sh` | The environment gate ①②③④⑤ — `reset.sh` and `wire.sh` run it at the pre-start moment |
@@ -185,6 +186,19 @@ that next start; `publish-cli.sh` itself never rolls or restarts the instance.
 Once the source, CLI releases and agent-config exist, `./wire.sh` alone keeps
 working for later rounds.
 
+Before a dispatched task's Job can mount its agent-config file, run
+`./project-agent-config.sh <task-id> [attempt]` once the task id is known and
+the claim has created the attempt's Job (`docs/serving-fixture.md` §Project the
+agent-config Secret for a task attempt). The entry checks the Job's frozen
+`attempt.json` config and `agent-config` volume, plus the persisted attempt
+binding, before calling the projection route; it refuses when the Job/projection
+is missing or disagrees, or when the attempt is unbound, so it cannot create a
+binding as a side effect. It creates the `fm-<slug>-agent-config` Secret in the
+Job namespace (`multica-agents`, overridable with
+`TEST_MULTICA_JOB_NAMESPACE`), keyed by the bound revision's `file_name`, with
+the round's model provider registration as content. Repeating the same
+task/attempt converges and does not restart the instance.
+
 `publish-cli.sh` takes the `omp` artifact only from explicit input:
 `TEST_MULTICA_OMP_BINARY` (a locally verified file) or a version-pinned
 `TEST_MULTICA_OMP_URL` with an independently trusted `TEST_MULTICA_OMP_SHA256`
@@ -254,6 +268,7 @@ tasks instead of removing them.
 | Chat entry | chat session `foreman-test-chat` | messages to the agent |
 | Task status query surface | `./multica-test runtime list` / board at the entry origin | runtime, task and cancellation state |
 | Model provider registration | `<provider>/<model id>` in `${FOREMAN_STATE_ROOT}/home/<workspace>/.omp/agent/models.yml`; Secret `test-multica-model-provider` | the test agent's model: the endpoint triple when supplied, else the selected local source (scripted by default) |
+| Per-attempt agent-config projection | Secret `fm-<attempt slug>-agent-config` in `multica-agents`, key = the revision's `file_name` | the task Job's `agent-config` volume (`/run/foreman/agent-config`, and `$HOME/.omp/agent/models.yml` for `omp`), created by `./project-agent-config.sh` |
 
 The repository is the implementation repo, which the acceptance side can write
 to with its own git credentials. The autopilot is created by `bind-agent.sh`
